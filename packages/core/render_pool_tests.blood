@@ -1,0 +1,226 @@
+namespace cutfac.core
+
+// Fake worker driven through the real spawn_io pool. Each mode records pids
+// and output files so tests can prove slot limits, abort cleanup and progress.
+priv const RP_FAKE: str = r#"
+import sys, time, os, fcntl, json
+mode = sys.argv[1]
+if mode == "slot":
+    lane, idx, secs, state, out = sys.argv[2:7]
+    def upd(delta):
+        f = open(state, "a+")
+        fcntl.flock(f, fcntl.LOCK_EX)
+        f.seek(0)
+        raw = f.read()
+        st = json.loads(raw) if raw else {"p": 0, "pm": 0, "s": 0, "sm": 0}
+        st[lane] += delta
+        st[lane + "m"] = max(st[lane + "m"], st[lane])
+        f.seek(0)
+        f.truncate()
+        json.dump(st, f)
+        f.close()
+    with open(out, "wb") as fh:
+        fh.write(b"partial")
+    upd(1)
+    time.sleep(float(secs))
+    upd(-1)
+    with open(out, "ab") as fh:
+        fh.write(b"done")
+elif mode == "fail":
+    secs, out, pidfile = sys.argv[2:5]
+    with open(pidfile, "w") as fh:
+        fh.write(str(os.getpid()))
+    with open(out, "wb") as fh:
+        fh.write(b"partial")
+    time.sleep(float(secs))
+    sys.stderr.write("boom part failed")
+    sys.exit(3)
+elif mode == "sleep":
+    secs, out, pidfile = sys.argv[2:5]
+    with open(pidfile, "w") as fh:
+        fh.write(str(os.getpid()))
+    with open(out, "wb") as fh:
+        fh.write(b"partial")
+    time.sleep(float(secs))
+elif mode == "stop":
+    out, pidfile, marker = sys.argv[2:5]
+    with open(pidfile, "w") as fh:
+        fh.write(str(os.getpid()))
+    with open(out, "wb") as fh:
+        fh.write(b"partial")
+    with open(marker, "w") as fh:
+        fh.write("")
+    time.sleep(30)
+elif mode == "emit":
+    total = int(sys.argv[2])
+    for i in range(1, total + 1):
+        sys.stdout.write("frame=%d\n" % i)
+        sys.stdout.flush()
+        time.sleep(0.04)
+    sys.stdout.write("progress=end\n")
+    sys.stdout.flush()
+"#
+
+priv fn rp_fake_script(ws: Workspace, root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = root.clone()
+    path.push("/fake_worker.py")
+    std.sys.write_text(path.clone(), RP_FAKE.clone())?
+    path
+}
+
+priv fn rp_task(id: str, lane: RenderLane, move args: Vec<str>, output: str, frames: u64) -> RenderTask {
+    RenderTask { id: id.clone(), lane, args, output: output.clone(), frames, progress: false }
+}
+
+test "render pool enforces global picture and sound slots" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("cutfac-pool-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let base = std.test.TempDir.path(td)
+        let root = std.path.join(base.clone(), "studio")
+        let _ = init_workspace(root, "Pool Slots", "claude")?
+        let ws = open_workspace(root)?
+        let script = rp_fake_script(ws, base)?
+        ws.mkdir("out")?
+        let state = std.path.join(base.clone(), "slots.json")
+        let tasks: Vec<RenderTask> = []
+        let i = 0u64
+        while i < 8 {
+            let rel = "out/pic-$i.mp4"
+            let abs = ws.checked_path(rel.clone())?
+            tasks.push(rp_task("pic-$i", RenderLane.Picture, [script.clone(), "slot", "p", "$i", "0.25", state.clone(), abs], rel, 0))
+            i += 1
+        }
+        let s = 0u64
+        while s < 3 {
+            let rel = "out/snd-$s.mp4"
+            let abs = ws.checked_path(rel.clone())?
+            tasks.push(rp_task("snd-$s", RenderLane.Sound, [script.clone(), "slot", "s", "$s", "0.15", state.clone(), abs], rel, 0))
+            s += 1
+        }
+        let done = render_pool_run(ws, tasks, "", "/usr/bin/python3", false, { _ => () })?
+        assert done.len() == 11
+        let text = std.sys.Fs.read_text(state.clone())?
+        let c = std.json.Cursor.new(text)
+        assert c.field("pm")?.as_u64()? == RENDER_PICTURE_SLOTS
+        assert c.field("sm")?.as_u64()? == RENDER_SOUND_SLOTS
+        assert ws.exists("out/pic-7.mp4")?
+        assert ws.exists("out/snd-2.mp4")?
+    }
+}
+
+test "render pool aborts siblings on failure and removes partial outputs" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("cutfac-pool-fail-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let base = std.test.TempDir.path(td)
+        let root = std.path.join(base.clone(), "studio")
+        let _ = init_workspace(root, "Pool Fail", "claude")?
+        let ws = open_workspace(root)?
+        let script = rp_fake_script(ws, base)?
+        ws.mkdir("out")?
+        let stop_rel = ""
+        let sleep_pid = std.path.join(base.clone(), "sleep.pid")
+        let fail_pid = std.path.join(base.clone(), "fail.pid")
+        let sleep_out = ws.checked_path("out/sleep.mp4")?
+        let fail_out = ws.checked_path("out/fail.mp4")?
+        let tasks: Vec<RenderTask> = [
+            rp_task("sleep", RenderLane.Picture, [script.clone(), "sleep", "30", sleep_out.clone(), sleep_pid.clone()], "out/sleep.mp4", 0),
+            rp_task("fail", RenderLane.Picture, [script.clone(), "fail", "0.2", fail_out.clone(), fail_pid.clone()], "out/fail.mp4", 0),
+        ]
+        let started = std.sys.Clock.now()
+        let msg = try {
+            let _ = render_pool_run(ws, tasks, stop_rel, "/usr/bin/python3", false, { _ => () })?
+            "unexpected success"
+        } catch {
+            MediaError.CommandFailed { message, .. } => message.clone()
+            MediaError.ToolUnavailable { tool } => "tool $tool"
+            MediaError.ParseFailed { message } => message.clone()
+            WorkspaceError.NotFound { message } | WorkspaceError.InvalidConfig { message } | WorkspaceError.Io { message } => message.clone()
+            WorkspaceError.PathEscape { path } => "path $path"
+        }
+        let elapsed_ms = (std.sys.Clock.now() - started) / 1_000_000
+        assert msg.contains("boom part failed")
+        assert elapsed_ms < 5000
+        let sleep_pid_n = std.num.parse_u64(std.sys.Fs.read_text(sleep_pid)?.trim()) ?? 0
+        let fail_pid_n = std.num.parse_u64(std.sys.Fs.read_text(fail_pid)?.trim()) ?? 0
+        assert sleep_pid_n > 0 && !run_host_alive(sleep_pid_n)
+        assert fail_pid_n > 0 && !run_host_alive(fail_pid_n)
+        assert !ws.exists("out/sleep.mp4")?
+        assert !ws.exists("out/fail.mp4")?
+    }
+}
+
+test "render pool stop kills children and removes every output" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("cutfac-pool-stop-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let base = std.test.TempDir.path(td)
+        let root = std.path.join(base.clone(), "studio")
+        let _ = init_workspace(root, "Pool Stop", "claude")?
+        let ws = open_workspace(root)?
+        let script = rp_fake_script(ws, base)?
+        ws.mkdir("out")?
+        let stop_rel = ".cutfac/test-stop"
+        let stop_abs = ws.checked_path(stop_rel.clone())?
+        let pids: Vec<str> = []
+        let tasks: Vec<RenderTask> = []
+        let base_dir = base.clone()
+        let i = 0u64
+        while i < 4 {
+            let rel = "out/stop-$i.mp4"
+            let out = ws.checked_path(rel.clone())?
+            let pidfile = std.path.join(base_dir, "stop-$i.pid")
+            tasks.push(rp_task("stop-$i", RenderLane.Picture, [script.clone(), "stop", out.clone(), pidfile.clone(), stop_abs.clone()], rel, 0))
+            pids.push(pidfile)
+            i += 1
+        }
+        let stopped = try {
+            let _ = render_pool_run(ws, tasks, stop_rel, "/usr/bin/python3", false, { _ => () })?
+            false
+        } catch {
+            MediaError.CommandFailed { tool, message } => tool == "render" && message == "Render cancelled"
+            err => fail err
+        }
+        assert stopped
+        let k = 0u64
+        while k < pids.len() {
+            if std.sys.Fs.exists(pids[k].clone()) ?? false {
+                let text = std.sys.Fs.read_text(pids[k].clone())?
+                let pid = std.num.parse_u64(text.trim()) ?? 0
+                assert pid > 0 && !run_host_alive(pid)
+            }
+            assert !ws.exists("out/stop-$k.mp4")?
+            k += 1
+        }
+    }
+}
+
+test "render pool reports monotonic frame progress from child output" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("cutfac-pool-prog-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let base = std.test.TempDir.path(td)
+        let root = std.path.join(base.clone(), "studio")
+        let _ = init_workspace(root, "Pool Progress", "claude")?
+        let ws = open_workspace(root)?
+        let script = rp_fake_script(ws, base)?
+        ws.mkdir("out")?
+        let rel = "out/emit.mp4"
+        let seen: Vec<u64> = []
+        let tasks: Vec<RenderTask> = [
+            rp_task("emit", RenderLane.Picture, [script.clone(), "emit", "10"], rel, 10),
+        ]
+        let done = render_pool_run(ws, tasks, "", "/usr/bin/python3", false, { frames => seen.push(frames) })?
+        assert done.len() == 1
+        assert seen.len() >= 1
+        let i = 0u64
+        let prev: u64 = 0
+        while i < seen.len() {
+            assert seen[i] > prev
+            assert seen[i] <= 10
+            prev = seen[i]
+            i += 1
+        }
+    }
+}

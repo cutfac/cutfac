@@ -1,0 +1,751 @@
+namespace cutfac.core
+
+// One-thread FFmpeg process pool: every child is driven from wait_within
+// slices, so no Tasks effect is needed and stop/failure aborts siblings.
+
+// Measured on 14-core Apple silicon: 5 x264 children (15 threads) were fastest for 1/4/8 concurrent 14 s films; std exposes no cheap core count.
+pub const RENDER_PICTURE_SLOTS: u64 = 5
+pub const RENDER_SOUND_SLOTS: u64 = 1
+
+priv const RP_LOCK_DIR: str = ".cutfac/segments"
+priv const RP_NICE: str = "/usr/bin/nice"
+priv const RP_SLICE_NS: u64 = 2_000_000
+priv const RP_RETRY_NS: u64 = 5_000_000
+priv const RP_REPORT_NS: u64 = 100_000_000
+priv const RP_ERR_CAP: u64 = 65_536
+priv const RP_PROBE_OUT_CAP: u64 = 1_048_576
+priv const RP_PROBE_FORMATS: str = "mov,matroska,webm,wav,mp3,flac,aac,image2,png_pipe,jpeg_pipe,webp_pipe"
+
+@derive(Copy, Eq)
+pub enum RenderLane {
+    Picture,
+    Sound,
+    Mux
+}
+
+pub struct RenderTask {
+    pub id: str
+    pub lane: RenderLane
+    pub args: Vec<str>
+    pub output: str
+    pub frames: u64
+    pub progress: bool
+}
+
+pub struct RenderTaskDone {
+    pub id: str
+    pub code: i64
+}
+
+priv struct PoolActive {
+    index: u64
+    child: std.sys.IoChild
+    lock: Option<std.os.Fd>
+    line: std.bytes.Bytes
+    err: std.bytes.Bytes
+    frames: u64
+}
+
+priv enum PoolPoll {
+    Alive
+    Done
+    Broken { message: str }
+}
+
+priv enum PoolLock {
+    Got { fd: std.os.Fd }
+    Busy
+}
+
+priv fn rp_now_ns() -> u64 {
+    std.sync.wait_clock_ns()
+}
+
+// Only the idle slot-retry path sleeps; active children are waited with
+// wait_within slices. WaitFlag parks without needing a Clock service.
+priv fn rp_sleep_ns(ns: u64) {
+    let flag = std.sync.WaitFlag.new()
+    let _ = std.sync.WaitFlag.wait_timeout(flag, ns)
+}
+
+priv fn pool_exit_code(exit: std.sys.Exit) -> i64 {
+    match exit {
+        .Code { code } => code.to_i64()
+        .Signal { number } => 0i64 - number.to_i64()
+        .Unknown => -1
+    }
+}
+
+priv fn pool_stop_requested(ws: Workspace, stop_rel: str) -> bool needs { std.sys.Fs } {
+    if stop_rel.is_empty() {
+        return false
+    }
+    match try ws.exists(stop_rel) {
+        .Ok(found) => found,
+        .Err(_) => false,
+    }
+}
+
+priv fn pool_bytes_text(move bytes: std.bytes.Bytes) -> str {
+    std.text.from_utf8(std.bytes.Bytes.into_vec(move bytes)) ?? ""
+}
+
+priv fn pool_lock_rel(lane: RenderLane, slot: u64) -> str {
+    match lane {
+        .Picture => "$RP_LOCK_DIR/.picture-$slot.lock"
+        .Sound => "$RP_LOCK_DIR/.sound-$slot.lock"
+        .Mux => ""
+    }
+}
+
+priv fn pool_try_lock(ws: Workspace, lane: RenderLane, slot: u64) -> PoolLock needs { std.sys.Fs } fails { WorkspaceError } {
+    let rel = pool_lock_rel(lane, slot)
+    let full = ws.checked_path(rel.clone())?
+    let fd = try { std.sys.Fs.open(full, std.sys.OpenHow.ReadWriteCreateNoFollow)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .NotFound {
+                fail WorkspaceError.NotFound { message: "Missing render lock folder" }
+            }
+            fail WorkspaceError.Io { message: "Could not open a render slot lock" }
+        }
+    }
+    let st = try { std.sys.Fs.stat_fd(fd)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.close_quiet(move fd)
+            fail WorkspaceError.Io { message: "Could not inspect a render slot lock" }
+        }
+    }
+    if st.kind != .File || st.nlink > 1 {
+        std.sys.Fs.close_quiet(move fd)
+        fail WorkspaceError.PathEscape { path: rel }
+    }
+    let locked = try {
+        std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !locked {
+        std.sys.Fs.close_quiet(move fd)
+        return PoolLock.Busy
+    }
+    PoolLock.Got { fd }
+}
+
+priv fn pool_acquire(ws: Workspace, lane: RenderLane, hint: u64) -> Option<std.os.Fd> needs { std.sys.Fs } fails { WorkspaceError } {
+    let slots = if lane is .Picture { RENDER_PICTURE_SLOTS } else { RENDER_SOUND_SLOTS }
+    let s: u64 = 0
+    while s < slots {
+        let slot_idx = (hint + s) % slots
+        match pool_try_lock(ws, lane, slot_idx)? {
+            .Busy => (),
+            .Got { fd } => return .Some(fd),
+        }
+        s += 1
+    }
+    .None
+}
+
+priv fn pool_acquire_wait(ws: Workspace, lane: RenderLane, hint: u64, stop_rel: str) -> std.os.Fd needs { std.sys.Fs } fails { WorkspaceError, MediaError } {
+    loop {
+        if pool_stop_requested(ws, stop_rel) {
+            fail MediaError.CommandFailed { tool: "render", message: "Render cancelled" }
+        }
+        let got = pool_acquire(ws, lane, hint)?
+        let .Some(fd) = got else {
+            rp_sleep_ns(RP_RETRY_NS)
+            continue
+        }
+        break fd
+    }
+}
+
+priv fn pool_command(tool: str, move task: RenderTask, nice: bool) -> std.sys.Command {
+    let args: Vec<str> = []
+    if nice {
+        args.push("-n")
+        args.push("10")
+        args.push(tool.clone())
+    }
+    if task.progress {
+        args.push("-progress")
+        args.push("pipe:1")
+        args.push("-stats_period")
+        args.push("0.05")
+        args.push("-nostats")
+    }
+    for arg in move task.args {
+        args.push(move arg)
+    }
+    let program = if nice { RP_NICE.clone() } else { tool.clone() }
+    let cmd = std.sys.command(program)
+    for arg in args {
+        std.sys.arg(mut cmd, arg)
+    }
+    cmd
+}
+
+priv fn pool_spawn(tool: str, move task: RenderTask, nice: bool) -> Result<std.sys.IoChild, MediaError> needs { std.sys.Process } {
+    let cmd = pool_command(tool, task, nice)
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = std.sys.StdinMode.Null
+    options.stdout = std.sys.Stream.Capture
+    options.stderr = std.sys.Stream.Capture
+    try {
+        .Ok(std.sys.spawn_io(cmd, options)?)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .NotFound {
+                .Err(MediaError.ToolUnavailable { tool: tool.clone() })
+            } else {
+                .Err(MediaError.CommandFailed { tool: tool.clone(), message: kind.message() })
+            }
+        }
+    }
+}
+
+// Custom Process layers cannot grant native spawning (`spawn_io`). They still
+// drive renders sequentially through `run_status`, which also lets test layers
+// observe encoder invocations.
+priv fn pool_run_blocking(
+    ws: Workspace,
+    move tasks: Vec<RenderTask>,
+    stop_rel: str,
+    tool: str,
+    nice: bool,
+    on_frames: u64 -> (),
+) -> Vec<RenderTaskDone> needs { std.sys.Fs, std.sys.Process } fails { WorkspaceError, MediaError } {
+    let count = tasks.len()
+    let results: Vec<RenderTaskDone> = []
+    ws.mkdir(RP_LOCK_DIR)?
+    let done_frames: u64 = 0
+    let i: u64 = 0
+    while i < count {
+        if pool_stop_requested(ws, stop_rel) {
+            fail MediaError.CommandFailed { tool: "render", message: "Render cancelled" }
+        }
+        let _ = nice
+        let lane = tasks[i].lane
+        let lock_opt: Option<std.os.Fd> = if lane is .Picture | .Sound {
+            .Some(pool_acquire_wait(ws, lane, i, stop_rel)?)
+        } else {
+            .None
+        }
+        let cmd = pool_command(tool, move RenderTask {
+            id: tasks[i].id.clone(),
+            lane,
+            args: tasks[i].args.clone(),
+            output: tasks[i].output.clone(),
+            frames: tasks[i].frames,
+            progress: false,
+        }, false)
+        let out = match try std.sys.Process.run_status(cmd) {
+            .Ok(out) => out,
+            .Err(e) => {
+                pool_release_lock(move lock_opt)
+                if e.kind == .NotFound {
+                    fail MediaError.ToolUnavailable { tool: tool.clone() }
+                }
+                fail MediaError.CommandFailed { tool: tool.clone(), message: e.kind.message() }
+            }
+        }
+        pool_release_lock(move lock_opt)
+        let code = pool_exit_code(out.status)
+        if code != 0 {
+            let r = 0u64
+            while r < count {
+                if tasks[r].output != "" && r >= i {
+                    pool_remove_output(ws, tasks[r].output)
+                }
+                r += 1
+            }
+            let detail = out.stderr.trim()
+            let message = if detail.is_empty() {
+                "$tool exited with code $code"
+            } else {
+                detail.clone()
+            }
+            fail MediaError.CommandFailed { tool: tool.clone(), message }
+        }
+        if tasks[i].frames > 0 {
+            done_frames += tasks[i].frames
+            on_frames(done_frames)
+        }
+        results.push(RenderTaskDone { id: tasks[i].id.clone(), code })
+        i += 1
+    }
+    results
+}
+
+priv fn pool_append_capped(mut buf: std.bytes.Bytes, bytes: [u8], cap: u64) {
+    if buf.len() >= cap {
+        return
+    }
+    let room = cap - buf.len()
+    if bytes.len() <= room {
+        buf.push_bytes(bytes)
+    } else {
+        buf.push_bytes(bytes[0..room])
+    }
+}
+
+priv fn pool_read_frame(line: [u8]) -> Option<u64> {
+    let n = line.len()
+    let prefix: [u8] = [102, 114, 97, 109, 101, 61]
+    if n <= prefix.len() {
+        return .None
+    }
+    let i = 0u64
+    while i < prefix.len() {
+        if line[i] != prefix[i] {
+            return .None
+        }
+        i += 1
+    }
+    let value: u64 = 0
+    let any = false
+    while i < n {
+        let b = line[i]
+        if b < 48 || b > 57 {
+            if any {
+                return .Some(value)
+            }
+            return .None
+        }
+        value = value * 10 + (b - 48).to_u64()
+        any = true
+        i += 1
+    }
+    if any { .Some(value) } else { .None }
+}
+
+// Parse complete `frame=` lines from ffmpeg's -progress stream. Frames only
+// move forward, so the reported count is monotonic even across retries.
+priv fn pool_feed_stdout(mut active: PoolActive, bytes: [u8], want_frames: u64) {
+    let i = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == 10 {
+            let line = active.line.view_of().to_vec()
+            let mut_len = line.len()
+            while mut_len > 0 && (line[mut_len - 1] == 13 || line[mut_len - 1] == 32) {
+                mut_len -= 1
+            }
+            if mut_len > 0 {
+                if pool_read_frame(line[0..mut_len]) is .Some(frame) {
+                    let capped = if want_frames > 0 && frame > want_frames { want_frames } else { frame }
+                    if capped > active.frames {
+                        active.frames = capped
+                    }
+                }
+            }
+            active.line.clear()
+        } else if active.line.len() < 64 {
+            active.line.push_byte(b)
+        }
+        i += 1
+    }
+}
+
+priv fn pool_drain(mut active: PoolActive, mut chunk: std.bytes.Bytes, want_frames: u64) {
+    loop {
+        chunk.clear()
+        let res = try std.sys.IoChild.read_stdout_within(mut active.child, mut chunk, 0)
+        match res {
+            .Ok(0) => break,
+            .Ok(_) => pool_feed_stdout(mut active, chunk.view_of(), want_frames),
+            .Err(_) => break,
+        }
+    }
+    loop {
+        chunk.clear()
+        let res = try std.sys.IoChild.read_stderr_within(mut active.child, mut chunk, 0)
+        match res {
+            .Ok(0) => break,
+            .Ok(_) => pool_append_capped(mut active.err, chunk.view_of(), RP_ERR_CAP),
+            .Err(_) => break,
+        }
+    }
+}
+
+// Wait one slice and drain pipes into the child's buffers, without consuming
+// the handle. The caller keeps ownership in every branch.
+priv fn pool_poll(mut active: PoolActive, mut chunk: std.bytes.Bytes, slice_ns: u64, want_frames: u64) -> PoolPoll {
+    let outcome = try std.sys.IoChild.wait_within(mut active.child, slice_ns)
+    match outcome {
+        .Err(e) => PoolPoll.Broken { message: e.kind.message() },
+        .Ok(exited) => {
+            pool_drain(mut active, mut chunk, want_frames)
+            match exited {
+                .Some(_) => PoolPoll.Done,
+                .None => PoolPoll.Alive,
+            }
+        }
+    }
+}
+
+priv fn pool_finish(move active: PoolActive) -> (i64, str) needs { std.sys.Fs, std.sys.Process } {
+    let PoolActive { index, child, lock, line, err, frames } = active
+    let _ = index
+    let _ = line
+    let _ = frames
+    pool_release_lock(move lock)
+    let err_text = pool_bytes_text(move err)
+    let code = try {
+        let exit = std.sys.IoChild.close_exit(move child)?
+        pool_exit_code(exit)
+    } catch {
+        std.sys.IoError { .. } => -1
+    }
+    (code, err_text)
+}
+
+priv fn pool_abort(move active: PoolActive) needs { std.sys.Fs, std.sys.Process } {
+    let PoolActive { index, child, lock, line, err, frames } = active
+    let _ = index
+    let _ = line
+    let _ = err
+    let _ = frames
+    pool_release_lock(move lock)
+    std.sys.IoChild.abort(move child)
+}
+
+priv fn pool_release_lock(move slot: Option<std.os.Fd>) needs { std.sys.Fs } {
+    match slot {
+        .Some(fd) => std.sys.Fs.close_quiet(move fd),
+        .None => (),
+    }
+}
+
+priv fn pool_remove_output(ws: Workspace, rel: str) needs { std.sys.Fs } {
+    if rel.is_empty() {
+        return
+    }
+    let _ = try ws.remove_file(rel)
+}
+
+// Spawn many FFmpeg-style children from one thread. A child begins only after
+// it holds a global lane slot (flock, released automatically on process death)
+// and is always reaped before returning. The first real failure aborts every
+// sibling; a stop marker aborts everything and removes all outputs.
+pub fn render_pool_run(
+    ws: Workspace,
+    move tasks: Vec<RenderTask>,
+    stop_rel: str,
+    tool: str,
+    nice: bool,
+    on_frames: u64 -> (),
+) -> Vec<RenderTaskDone> needs { std.sys.Fs, std.sys.Process } fails { WorkspaceError, MediaError } {
+    let count = tasks.len()
+    let results: Vec<RenderTaskDone> = []
+    if count == 0 {
+        return results
+    }
+    if !std.sys.allows_native_spawn() {
+        return pool_run_blocking(ws, move tasks, stop_rel, tool, nice, on_frames)?
+    }
+    ws.mkdir(RP_LOCK_DIR)?
+    let jobs = tasks
+    let state: Vec<u64> = [] // 0 waiting, 1 running, 2 done, 3 failed
+    let frames: Vec<u64> = []
+    let children = std.Vec.new_linear<PoolActive>()
+    let init_i: u64 = 0
+    while init_i < count {
+        state.push(0)
+        frames.push(0)
+        init_i += 1
+    }
+    let finished: u64 = 0
+    let failed = false
+    let stopped = false
+    let fail_ws: Option<WorkspaceError> = .None
+    let fail_media: Option<MediaError> = .None
+    let reported: u64 = 0
+    let last_report = rp_now_ns()
+    let rr: u64 = 0
+    let chunk = std.bytes.Bytes.with_capacity(65_536)
+
+    while finished < count && !failed && !stopped {
+        if pool_stop_requested(ws, stop_rel) {
+            stopped = true
+            break
+        }
+        // Dispatch every waiting task once per pass, round-robin so no job can
+        // starve when several processes compete for the same slots.
+        let pass = rr
+        rr += 1
+        let k: u64 = 0
+        while k < count && !failed && !stopped {
+            let idx = (k + pass) % count
+            if state[idx] == 0 {
+                let lane = jobs[idx].lane
+                let mut_ready = true
+                let lock_fd: Option<std.os.Fd> = if lane is .Picture | .Sound {
+                    match try pool_acquire(ws, lane, idx) {
+                        .Err(e) => {
+                            fail_ws = .Some(e)
+                            failed = true
+                            mut_ready = false
+                            .None
+                        }
+                        .Ok(got_fd) => {
+                            if got_fd is .Some(_) {
+                                got_fd
+                            } else {
+                                mut_ready = false
+                                got_fd
+                            }
+                        }
+                    }
+                } else {
+                    .None
+                }
+                if mut_ready && !failed {
+                    let task = RenderTask {
+                        id: jobs[idx].id.clone(),
+                        lane,
+                        args: jobs[idx].args.clone(),
+                        output: jobs[idx].output.clone(),
+                        frames: jobs[idx].frames,
+                        progress: jobs[idx].progress,
+                    }
+                    match pool_spawn(tool, move task, nice) {
+                        .Ok(child) => {
+                            let line = std.bytes.Bytes.with_capacity(64)
+                            let err = std.bytes.Bytes.with_capacity(1024)
+                            let active = PoolActive {
+                                index: idx,
+                                child,
+                                lock: lock_fd,
+                                line: move line,
+                                err: move err,
+                                frames: 0,
+                            }
+                            std.Vec.push_linear(mut children, move active)
+                            state[idx] = 1
+                        }
+                        .Err(e) => {
+                            pool_release_lock(move lock_fd)
+                            fail_media = .Some(e)
+                            failed = true
+                        }
+                    }
+                } else {
+                    pool_release_lock(move lock_fd)
+                }
+            }
+            k += 1
+        }
+        if failed || stopped {
+            break
+        }
+        // Wait one short slice on every active child, draining pipes.
+        let current = children
+        children = std.Vec.new_linear<PoolActive>()
+        let any_active = false
+        std.Vec.drain_with(move current) { move active => {
+            any_active = true
+            let item = active
+            if failed || stopped || pool_stop_requested(ws, stop_rel) {
+                if pool_stop_requested(ws, stop_rel) {
+                    stopped = true
+                }
+                pool_abort(move item)
+                return
+            }
+            let idx = item.index
+            let polled = pool_poll(mut item, mut chunk, RP_SLICE_NS, jobs[idx].frames)
+            match polled {
+                .Alive => {
+                    if item.frames > frames[idx] {
+                        frames[idx] = item.frames
+                    }
+                    std.Vec.push_linear(mut children, move item)
+                }
+                .Done => {
+                    let (code, err_text) = pool_finish(move item)
+                    if code == 0 {
+                        state[idx] = 2
+                        frames[idx] = jobs[idx].frames
+                        finished += 1
+                    } else {
+                        state[idx] = 3
+                        let detail = err_text.trim()
+                        let message = if detail.is_empty() {
+                            "$tool exited with code $code"
+                        } else {
+                            detail.clone()
+                        }
+                        fail_media = .Some(MediaError.CommandFailed {
+                            tool: tool.clone(),
+                            message,
+                        })
+                        failed = true
+                    }
+                }
+                .Broken { message } => {
+                    pool_abort(move item)
+                    state[idx] = 3
+                    fail_media = .Some(MediaError.CommandFailed {
+                        tool: tool.clone(),
+                        message,
+                    })
+                    failed = true
+                }
+            }
+        } }
+        if failed || stopped {
+            break
+        }
+        if !any_active {
+            // Slots are held by other processes; retry soon so stop is still
+            // honored well within 100 ms.
+            rp_sleep_ns(RP_RETRY_NS)
+        }
+        let done_now: u64 = 0
+        let m: u64 = 0
+        while m < count {
+            if state[m] == 1 || state[m] == 2 {
+                done_now += frames[m]
+            }
+            m += 1
+        }
+        let now = rp_now_ns()
+        if done_now > reported && now - last_report >= RP_REPORT_NS {
+            on_frames(done_now)
+            reported = done_now
+            last_report = now
+        }
+    }
+
+    // Abort and reap every still-running child, release slots, and remove
+    // outputs that were not completed (all of them after a stop).
+    std.Vec.drain_with(move children) { move active => pool_abort(move active) }
+    let r: u64 = 0
+    while r < count {
+        if stopped || (failed && state[r] != 2) {
+            pool_remove_output(ws, jobs[r].output)
+        }
+        r += 1
+    }
+    if stopped {
+        fail MediaError.CommandFailed { tool: "render", message: "Render cancelled" }
+    }
+    if failed {
+        let media = fail_media
+        if media is .Some(_) {
+            let .Some(err) = media else {
+                fail MediaError.CommandFailed { tool: tool.clone(), message: "Render failed" }
+            }
+            fail err
+        }
+        let ws_fail = fail_ws
+        let .Some(err) = ws_fail else {
+            fail MediaError.CommandFailed { tool: tool.clone(), message: "Render failed" }
+        }
+        fail err
+    }
+    let q: u64 = 0
+    while q < count {
+        results.push(RenderTaskDone { id: jobs[q].id.clone(), code: 0 })
+        q += 1
+    }
+    results
+}
+
+// ffprobe through the same cancellable slice loop as encoding. The stop
+// marker is checked before each 2 ms wait, so probing stops promptly.
+pub fn render_probe(ws: Workspace, path: str, stop_rel: str) -> MediaProbe needs { std.sys.Fs, std.sys.Process } fails { WorkspaceError, MediaError } {
+    let args: Vec<str> = [
+        "-v",
+        "error",
+        "-protocol_whitelist",
+        "file",
+        "-format_whitelist",
+        RP_PROBE_FORMATS.clone(),
+        "-print_format",
+        "json",
+        "-show_format",
+        "-show_streams",
+        path.clone(),
+    ]
+    let task = RenderTask {
+        id: "probe",
+        lane: RenderLane.Mux,
+        args,
+        output: "",
+        frames: 0,
+        progress: false,
+    }
+    if !std.sys.allows_native_spawn() {
+        if pool_stop_requested(ws, stop_rel) {
+            fail MediaError.CommandFailed { tool: "render", message: "Render cancelled" }
+        }
+        return probe_media(path)?
+    }
+    let child = match pool_spawn("ffprobe", move task, false) {
+        .Ok(child) => child,
+        .Err(err) => fail err,
+    }
+    let line = std.bytes.Bytes.with_capacity(64)
+    let out = std.bytes.Bytes.with_capacity(8192)
+    let err = std.bytes.Bytes.with_capacity(1024)
+    let active = PoolActive { index: 0, child, lock: .None, line: move line, err: move err, frames: 0 }
+    let chunk = std.bytes.Bytes.with_capacity(8192)
+    let exited = false
+    while !exited {
+        if pool_stop_requested(ws, stop_rel) {
+            pool_abort(move active)
+            fail MediaError.CommandFailed { tool: "render", message: "Render cancelled" }
+        }
+        let outcome = try std.sys.IoChild.wait_within(mut active.child, RP_SLICE_NS)
+        match outcome {
+            .Err(e) => {
+                pool_abort(move active)
+                fail MediaError.CommandFailed { tool: "ffprobe", message: e.kind.message() }
+            }
+            .Ok(exit_opt) => {
+                loop {
+                    chunk.clear()
+                    let res = try std.sys.IoChild.read_stdout_within(mut active.child, mut chunk, 0)
+                    match res {
+                        .Ok(0) => break,
+                        .Ok(_) => pool_append_capped(mut out, chunk.view_of(), RP_PROBE_OUT_CAP),
+                        .Err(_) => break,
+                    }
+                }
+                loop {
+                    chunk.clear()
+                    let res = try std.sys.IoChild.read_stderr_within(mut active.child, mut chunk, 0)
+                    match res {
+                        .Ok(0) => break,
+                        .Ok(_) => pool_append_capped(mut active.err, chunk.view_of(), 8192),
+                        .Err(_) => break,
+                    }
+                }
+                if exit_opt is .Some(_) {
+                    exited = true
+                }
+            }
+        }
+    }
+    let text = pool_bytes_text(move out)
+    let PoolActive { index, child, lock, line, err, frames } = active
+    let _ = index
+    let _ = line
+    let _ = frames
+    pool_release_lock(move lock)
+    let err_text = pool_bytes_text(move err)
+    let code = try {
+        let exit = std.sys.IoChild.close_exit(move child)?
+        pool_exit_code(exit)
+    } catch {
+        std.sys.IoError { .. } => -1
+    }
+    if code != 0 {
+        let detail = err_text.trim()
+        let message = if detail.is_empty() { "ffprobe exited with code $code" } else { detail.clone() }
+        fail MediaError.CommandFailed { tool: "ffprobe", message }
+    }
+    parse_ffprobe_json(text)?
+}

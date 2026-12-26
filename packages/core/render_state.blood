@@ -1,0 +1,415 @@
+namespace cutfac.core
+
+// Render progress files (.cutfac/renders/<file_key(item)>.json). Written by
+// render_job_json and read by every surface (HTTP, MCP, UI, CLI).
+
+pub const RENDERS_DIR: str = ".cutfac/renders"
+
+/// One item's render, as written to `.cutfac/renders/<file_key(item)>.json`.
+pub struct RenderProgressView {
+    pub item: str
+    pub job_id: str
+    pub status: str
+    pub stage: str
+    pub done: u64
+    pub total: u64
+    pub percent: f64
+    pub revision: str
+    pub output: str
+    pub label: str
+    pub reused: u64
+    pub started_ms: u64
+    pub ended_ms: u64
+    pub log: Vec<str>
+}
+
+priv struct RenderJobRecord {
+    item: str
+    job_id: str
+    command: str
+    cwd: str
+    output: str
+    label: str
+    status: str
+    revision: str
+    digest: str
+    has_mixed: bool
+    mixed: bool
+    has_reuse: bool
+    reuse_encoded: u64
+    reuse_reused: u64
+    stage: str
+    has_done: bool
+    done: u64
+    has_total: bool
+    total: u64
+    unit: str
+    has_percent: bool
+    percent: f64
+    started_at: u64
+    ended_at: u64
+    has_code: bool
+    code: i64
+    log: Vec<str>
+    owner: u64
+}
+
+priv fn rs_now_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns <= 0 {
+        0
+    } else {
+        (ns / 1_000_000).to_u64()
+    }
+}
+
+fn rs_state_rel(item_id: str) -> str {
+    "$RENDERS_DIR/${file_key(item_id)}.json"
+}
+
+fn rs_stop_rel(item_id: str, job_id: str) -> str {
+    if job_id.is_empty() {
+        "$RENDERS_DIR/${file_key(item_id)}.stop"
+    } else {
+        "$RENDERS_DIR/${file_key(item_id)}-${file_key(job_id)}.stop"
+    }
+}
+
+priv fn rs_value_u64(v: view std.json.Value) -> u64 {
+    if v.as_u64() is .Some(n) {
+        return n
+    }
+    if v.as_f64() is .Some(f) {
+        if f.is_finite() && f >= 0.0 {
+            return f.to_u64()
+        }
+    }
+    0
+}
+
+priv fn rs_value_f64(v: view std.json.Value) -> Option<f64> {
+    if v.as_f64() is .Some(f) {
+        if f.is_finite() {
+            return .Some(f)
+        }
+    }
+    if v.as_u64() is .Some(n) {
+        return .Some(n.to_f64())
+    }
+    .None
+}
+
+priv fn rs_value_str(v: view std.json.Value) -> str {
+    v.as_str() ?? ""
+}
+
+// Convert a dead running owner into a stopped state at the file's last write
+// time, matching main's readRender. A state without an owner stays as written.
+priv fn rs_read_value(ws: Workspace, item_id: str) -> Option<std.json.Value> needs { std.sys.Fs, std.sys.Process } {
+    let rel = rs_state_rel(item_id.clone())
+    let raw = match try ws.read_text(rel.clone()) {
+        .Ok(text) => text,
+        .Err(_) => return .None,
+    }
+    if raw.trim().is_empty() {
+        return .None
+    }
+    let value = try {
+        std.json.Value.parse(raw)?
+    } catch {
+        std.json.Bad { .. } => return .None
+    }
+    if !value.is_object() {
+        return .None
+    }
+    let item = fm_get_str(value, "item") ?? ""
+    if item != item_id {
+        return .None
+    }
+    let status = fm_get_str(value, "status") ?? ""
+    if status != "running" && status != "done" && status != "failed" && status != "stopped" {
+        return .None
+    }
+    if value.get_view("jobId") is .Some(jv) {
+        if jv.as_str() is .None {
+            return .None
+        }
+    }
+    if status == "running" && value.get_view("owner") is .Some(owner_v) {
+        let .Some(owner) = owner_v.as_u64() else {
+            return .None
+        }
+        if !run_host_alive(owner) {
+            let ended = match try ws.stat(rel) {
+                .Ok(st) => {
+                    let ns = st.modified.ns
+                    if ns <= 0 { 0 } else { (ns / 1_000_000).to_u64() }
+                }
+                .Err(_) => 0,
+            }
+            let mut_value = fm_set(value, "status", fm_val_str("stopped"))
+            mut_value = fm_set(mut_value, "endedAt", fm_val_u64(ended))
+            return .Some(fm_remove(mut_value, "preview"))
+        }
+    }
+    .Some(value)
+}
+
+/// The item's render state as JSON text, with dead running owners read as
+/// stopped. `None` when there is no valid state naming this item.
+pub fn render_state_json(ws: Workspace, item_id: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    match rs_read_value(ws, item_id) {
+        .Some(v) => .Some(std.json.Value.encode(v)),
+        .None => .None,
+    }
+}
+
+/// Read one item's render progress. A running state whose owner pid is dead
+/// reads as stopped at the state file's mtime. `percent` is -1 when unknown.
+pub fn render_progress_read(ws: Workspace, item_id: str) -> Option<RenderProgressView> needs { std.sys.Fs, std.sys.Process } {
+    let .Some(value) = rs_read_value(ws, item_id) else {
+        return .None
+    }
+    let stage = ""
+    let done: u64 = 0
+    let total: u64 = 0
+    let has_percent = false
+    let percent_value = 0.0
+    if value.get_view("progress") is .Some(progress) {
+        if progress.is_object() {
+            if progress.get_view("stage") is .Some(sv) {
+                stage = rs_value_str(sv)
+            }
+            if progress.get_view("done") is .Some(dv) {
+                done = rs_value_u64(dv)
+            }
+            if progress.get_view("total") is .Some(tv) {
+                total = rs_value_u64(tv)
+            }
+            if progress.get_view("percent") is .Some(pv) {
+                if rs_value_f64(pv) is .Some(p) {
+                    percent_value = p
+                    has_percent = true
+                }
+            }
+        }
+    }
+    let percent = if has_percent {
+        std.f64.clamp(percent_value, 0.0, 1.0)
+    } else if total > 0 {
+        std.f64.clamp(done.to_f64() / total.to_f64(), 0.0, 1.0)
+    } else {
+        -1.0
+    }
+    let reused: u64 = 0
+    if value.get_view("reuse") is .Some(reuse) {
+        if reuse.is_object() {
+            if reuse.get_view("reused") is .Some(rv) {
+                reused = rs_value_u64(rv)
+            }
+        }
+    }
+    let started_ms: u64 = 0
+    let ended_ms: u64 = 0
+    if value.get_view("startedAt") is .Some(v) {
+        started_ms = rs_value_u64(v)
+    }
+    if value.get_view("endedAt") is .Some(v) {
+        ended_ms = rs_value_u64(v)
+    }
+    let log: Vec<str> = []
+    if value.get_view("log") is .Some(log_v) {
+        if log_v.is_array() {
+            let i: u64 = 0
+            while i < log_v.len() {
+                if log_v.at_view(i) is .Some(entry) {
+                    log.push(rs_value_str(entry))
+                }
+                i += 1
+            }
+        }
+    }
+    .Some(RenderProgressView {
+        item: fm_get_str(value, "item") ?? "",
+        job_id: fm_get_str(value, "jobId") ?? "",
+        status: fm_get_str(value, "status") ?? "",
+        stage,
+        done,
+        total,
+        percent,
+        revision: fm_get_str(value, "revision") ?? "",
+        output: fm_get_str(value, "output") ?? "",
+        label: fm_get_str(value, "label") ?? "",
+        reused,
+        started_ms,
+        ended_ms,
+        log,
+    })
+}
+
+/// Ask the process running the item's render to stop it by writing the running
+/// job's stop marker. Returns false when nothing is running or the owner pid
+/// is dead; a marker write failure is reported as a workspace error.
+pub fn render_stop_request(ws: Workspace, item_id: str) -> bool needs { std.sys.Fs, std.sys.Process } fails { WorkspaceError } {
+    let .Some(value) = rs_read_value(ws, item_id.clone()) else {
+        return false
+    }
+    let status = fm_get_str(value, "status") ?? ""
+    if status != "running" {
+        return false
+    }
+    let job_id = fm_get_str(value, "jobId") ?? ""
+    let marker = rs_stop_rel(item_id, job_id)
+    ws.mkdir(RENDERS_DIR)?
+    ws.write_text(marker, "")?
+    true
+}
+
+priv fn rs_push_json_strings(mut out: std.bytes.Bytes, items: Vec<str>) {
+    out.push_byte(91)
+    let i: u64 = 0
+    while i < items.len() {
+        if i > 0 {
+            out.push_byte(44)
+        }
+        out.push_str(std.json.encode(items[i]))
+        i += 1
+    }
+    out.push_byte(93)
+}
+
+priv fn render_record_json(r: RenderJobRecord) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"item\":")
+    out.push_str(std.json.encode(r.item))
+    if !r.job_id.is_empty() {
+        out.push_str(",\"jobId\":")
+        out.push_str(std.json.encode(r.job_id))
+    }
+    out.push_str(",\"command\":")
+    out.push_str(std.json.encode(r.command))
+    out.push_str(",\"cwd\":")
+    out.push_str(std.json.encode(r.cwd))
+    if !r.output.is_empty() {
+        out.push_str(",\"output\":")
+        out.push_str(std.json.encode(r.output))
+    }
+    if !r.label.is_empty() {
+        out.push_str(",\"label\":")
+        out.push_str(std.json.encode(r.label))
+    }
+    out.push_str(",\"status\":")
+    out.push_str(std.json.encode(r.status))
+    if !r.revision.is_empty() {
+        out.push_str(",\"revision\":")
+        out.push_str(std.json.encode(r.revision))
+    }
+    if !r.digest.is_empty() {
+        out.push_str(",\"digest\":")
+        out.push_str(std.json.encode(r.digest))
+    }
+    if r.has_mixed {
+        out.push_str(if r.mixed { ",\"mixed\":true" } else { ",\"mixed\":false" })
+    }
+    if r.has_reuse {
+        out.push_str(",\"reuse\":{\"encoded\":")
+        out.push_str(std.text.show(r.reuse_encoded))
+        out.push_str(",\"reused\":")
+        out.push_str(std.text.show(r.reuse_reused))
+        out.push_byte(125)
+    }
+    out.push_str(",\"progress\":{\"stage\":")
+    out.push_str(std.json.encode(r.stage))
+    if r.has_done {
+        out.push_str(",\"done\":")
+        out.push_str(std.text.show(r.done))
+    }
+    if r.has_total {
+        out.push_str(",\"total\":")
+        out.push_str(std.text.show(r.total))
+    }
+    if !r.unit.is_empty() {
+        out.push_str(",\"unit\":")
+        out.push_str(std.json.encode(r.unit))
+    }
+    if r.has_percent {
+        out.push_str(",\"percent\":")
+        out.push_str(std.json.encode(r.percent))
+    }
+    out.push_str("},\"startedAt\":")
+    out.push_str(std.text.show(r.started_at))
+    if r.ended_at > 0 {
+        out.push_str(",\"endedAt\":")
+        out.push_str(std.text.show(r.ended_at))
+    }
+    if r.has_code {
+        out.push_str(",\"code\":")
+        out.push_str(std.text.show(r.code))
+    }
+    out.push_str(",\"log\":")
+    rs_push_json_strings(mut out, r.log)
+    out.push_str(",\"owner\":")
+    out.push_str(std.text.show(r.owner))
+    out.push_byte(125)
+    out.to_str() ?? "{}"
+}
+
+priv fn render_record_write(ws: Workspace, r: RenderJobRecord) -> bool needs { std.sys.Fs } {
+    match try ws.mkdir(RENDERS_DIR) {
+        .Ok(_) => (),
+        .Err(_) => return false,
+    }
+    let rel = rs_state_rel(r.item.clone())
+    match try ws.write_text(rel, render_record_json(r)) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn render_record_start(
+    item_id: str,
+    job_id: str,
+    command: str,
+    output: str,
+    label: str,
+    revision: str,
+    owner: u64,
+    started_ms: u64,
+) -> RenderJobRecord {
+    RenderJobRecord {
+        item: item_id.clone(),
+        job_id: job_id.clone(),
+        command: command.clone(),
+        cwd: "",
+        output: output.clone(),
+        label: label.clone(),
+        status: "running",
+        revision: revision.clone(),
+        digest: "",
+        has_mixed: false,
+        mixed: false,
+        has_reuse: false,
+        reuse_encoded: 0,
+        reuse_reused: 0,
+        stage: "preparing",
+        has_done: false,
+        done: 0,
+        has_total: false,
+        total: 0,
+        unit: "",
+        has_percent: false,
+        percent: 0.0,
+        started_at: started_ms,
+        ended_at: 0,
+        has_code: false,
+        code: 0,
+        log: [],
+        owner,
+    }
+}
+
+pub fn render_new_job_id() -> str needs { std.sys.Clock, std.sys.Process, std.sys.Fs } {
+    let (pid, nonce) = std.sys.Fs.temp_seed("render-job")
+    let ns = std.time.wall_ns()
+    "$ns-$pid-$nonce"
+}

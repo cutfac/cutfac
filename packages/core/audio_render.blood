@@ -185,6 +185,8 @@ priv fn aud_add_track(
     from_frame: f64,
     until_frame: f64,
     mut cache: Map<str, AudRenderSource>,
+    mut probes: Map<str, MediaProbe>,
+    stop_rel: str,
     mut lane: Vec<AudRenderCue>,
 ) -> () needs { std.sys.Fs, std.sys.Process } fails { WorkspaceError, MediaError } {
     if volume == 0.0 {
@@ -212,10 +214,24 @@ priv fn aud_add_track(
         cached = true
     }
     if !cached {
-        let probe = probe_media(full)?
+        let probe = if probes.lookup(full) is .Some(cached_probe) {
+            cached_probe
+        } else {
+            let pr = if stop_rel.is_empty() {
+                probe_media(full)?
+            } else {
+                render_probe(ws, full.clone(), stop_rel)?
+            }
+            probes.insert(full.clone(), pr.clone())
+            pr
+        }
         if probe.has_audio {
             has_audio = true
-            channels = aud_probe_channels(full)?
+            channels = if probe.audio_channels > 0 {
+                probe.audio_channels
+            } else {
+                aud_probe_channels(full)?
+            }
         }
         path = full.clone()
         cache.insert(src.clone(), AudRenderSource {
@@ -276,6 +292,21 @@ pub fn render_audio(
     from: u64,
     until: u64,
     mut graph: RenderGraph,
+) -> str needs { std.sys.Fs, std.sys.Process } fails { WorkspaceError, MediaError } {
+    let probes: Map<str, MediaProbe> = Map.new()
+    render_audio_probed(ws, item_dir, film, from, until, mut graph, mut probes, "")?
+}
+
+/// Soundtrack with a shared source-probe cache and optional stop marker.
+pub fn render_audio_probed(
+    ws: Workspace,
+    item_dir: str,
+    film: std.json.Value,
+    from: u64,
+    until: u64,
+    mut graph: RenderGraph,
+    mut probes: Map<str, MediaProbe>,
+    stop_rel: str,
 ) -> str needs { std.sys.Fs, std.sys.Process } fails { WorkspaceError, MediaError } {
     if !film.is_object() {
         fail MediaError.ParseFailed { message: "Film must be a JSON object" }
@@ -340,7 +371,7 @@ pub fn render_audio(
                     ws, item_dir, rate_num, rate_den, first,
                     mt.src, mt.offset, mt.phase, mt.speed, mt.volume,
                     from_f, from_f, until_f,
-                    mut cache, mut music,
+                    mut cache, mut probes, stop_rel, mut music,
                 )?
             }
         }
@@ -391,7 +422,7 @@ pub fn render_audio(
                         ws, item_dir, rate_num, rate_den, first,
                         ct.src, ct.offset, ct.phase, ct.speed, ct.volume,
                         local_f, gfrom_f, guntil_f,
-                        mut cache, mut clips,
+                        mut cache, mut probes, stop_rel, mut clips,
                     )?
                 }
 
@@ -406,7 +437,7 @@ pub fn render_audio(
                         ws, item_dir, rate_num, rate_den, first,
                         vt.src, vt.offset, vt.phase, vt.speed, vt.volume,
                         local_f, gfrom_f, guntil_f,
-                        mut cache, mut voices,
+                        mut cache, mut probes, stop_rel, mut voices,
                     )?
                 }
             }

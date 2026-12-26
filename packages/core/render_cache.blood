@@ -1,10 +1,15 @@
 namespace cutfac.core
 
-// One flat, workspace-bounded cache. The key includes the item identity; the
-// second hash seals the exact encoded bytes. No mutable manifest, hard link
-// to a master or user-supplied name is ever passed to the concat demuxer.
+// One flat, workspace-bounded content cache. Part keys hash every pixel/sample
+// input of one encoded part; the second hash seals the exact output bytes.
+// No mutable manifest, hard link to a master or user-supplied name is ever
+// passed to the concat demuxer.
+
+pub const RENDER_RASTER_REVISION: u64 = 1
+
 priv const RE_CACHE_DIR: str = ".cutfac/segments/blood-v1"
-priv const RE_CACHE_LIMIT: u64 = 128 * 1024 * 1024
+// Main's default budget is 1024 MiB; long 1080x1920 films need room for parts.
+priv const RE_CACHE_LIMIT: u64 = 1024 * 1024 * 1024
 priv const RE_CACHE_PART_LIMIT: u64 = 64 * 1024 * 1024
 priv const RE_CACHE_ENTRIES: u64 = 512
 
@@ -20,13 +25,20 @@ priv struct ReCachePending {
     size: u64
 }
 
+priv struct ReCacheTarget {
+    name: str
+    key: str
+    rel: str
+    size: u64
+    digest: str
+}
+
 priv struct ReCache {
     engine: str
     files: Vec<ReCacheFile>
     pending: Vec<ReCachePending> = []
     pending_size: u64 = 0
     fonts: Option<str> = .None
-    magick: Option<str> = .None
 }
 
 priv fn re_cache_owned(name: str) -> bool {
@@ -48,8 +60,37 @@ priv fn re_cache_files(ws: Workspace) -> Vec<ReCacheFile> needs { std.sys.Fs } f
     files
 }
 
-// Write only complete, validated products. The lock serializes eviction and
-// admission, not encoding; concurrent readers have already copied their bytes.
+priv fn re_cache_target(ws: Workspace, part: ReCachePending) -> Option<ReCacheTarget> needs { std.sys.Fs } {
+    let bytes = match try ws.read_bytes(part.rel) {
+        .Ok(b) => b,
+        .Err(_) => return .None,
+    }
+    if bytes.len() != part.size {
+        return .None
+    }
+    let digest = film_rev_sha256_vec(bytes)
+    let ext = fp_ext_lower(part.rel)
+    .Some(ReCacheTarget {
+        name: "${part.key}-$digest.$ext",
+        key: part.key.clone(),
+        rel: part.rel.clone(),
+        size: part.size,
+        digest,
+    })
+}
+
+priv fn re_cache_target_kept(existing: Vec<ReCacheFile>, target: str) -> bool {
+    for entry in existing {
+        if entry.name == target {
+            return true
+        }
+    }
+    false
+}
+
+// Write only complete, validated products. The workspace lock serializes
+// eviction and admission across processes; a target already sealed under the
+// same name is never rewritten or double-published.
 priv fn re_cache_commit(ws: Workspace, cache: ReCache) needs { std.sys.Fs } fails { WorkspaceError } {
     if cache.pending.is_empty() { return }
     let lock = ws.lock_edit()?
@@ -61,32 +102,63 @@ priv fn re_cache_commit(ws: Workspace, cache: ReCache) needs { std.sys.Fs } fail
         else if a.modified < b.modified { .Greater }
         else { std.text.cmp(a.name, b.name) }
     })
-    let remaining = RE_CACHE_LIMIT - cache.pending_size
-    let slots = RE_CACHE_ENTRIES - cache.pending.len()
+    let targets: Vec<ReCacheTarget> = []
+    let target_bytes: u64 = 0
+    for part in cache.pending {
+        match re_cache_target(ws, part) {
+            .Some(t) => {
+                // Identical pending keys collapse onto one sealed file.
+                if !re_target_names_has(targets, t.name.clone()) {
+                    target_bytes += t.size
+                    targets.push(move t)
+                }
+            }
+            .None => fail WorkspaceError.Io { message: "Rendered segment changed before cache admission" }
+        }
+    }
+    if targets.is_empty() { return }
+    let remaining: u64 = if target_bytes >= RE_CACHE_LIMIT { 0 } else { RE_CACHE_LIMIT - target_bytes }
+    let slots: u64 = if targets.len() >= RE_CACHE_ENTRIES { 0 } else { RE_CACHE_ENTRIES - targets.len() }
+    let mut_remaining = remaining
+    let mut_slots = slots
     for entry in existing {
-        let replaced = false
-        for part in cache.pending {
-            if entry.name.starts_with(part.key) {
-                replaced = true
+        let exact = re_target_names_has(targets, entry.name.clone())
+        let mut_superseded = false
+        for t in targets {
+            if entry.name.starts_with(t.key.clone()) && entry.name != t.name {
+                mut_superseded = true
                 break
             }
         }
-        if replaced || entry.size > remaining || slots == 0 {
+        if exact {
+            continue
+        }
+        if mut_superseded || entry.size > mut_remaining || mut_slots == 0 {
             ws.remove_file("$RE_CACHE_DIR/${entry.name}")?
         } else {
-            remaining -= entry.size
-            slots -= 1
+            mut_remaining -= entry.size
+            mut_slots -= 1
         }
     }
-    for part in cache.pending {
-        let bytes = ws.read_bytes(part.rel)?
-        if bytes.len() != part.size {
+    for t in targets {
+        if re_cache_target_kept(existing, t.name.clone()) {
+            continue
+        }
+        let bytes = ws.read_bytes(t.rel)?
+        if bytes.len() != t.size || film_rev_sha256_vec(bytes) != t.digest {
             fail WorkspaceError.Io { message: "Rendered segment changed before cache admission" }
         }
-        let digest = film_rev_sha256_vec(bytes)
-        let ext = fp_ext_lower(part.rel)
-        ws.write_bytes("$RE_CACHE_DIR/${part.key}-$digest.$ext", bytes)?
+        ws.write_bytes("$RE_CACHE_DIR/${t.name}", bytes)?
     }
+}
+
+priv fn re_target_names_has(targets: Vec<ReCacheTarget>, name: str) -> bool {
+    for t in targets {
+        if t.name == name {
+            return true
+        }
+    }
+    false
 }
 
 priv fn re_cache_admit(ws: Workspace, mut cache: ReCache, key: str, rel: str)
@@ -115,9 +187,15 @@ priv fn Workspace.re_cache_bytes(ws: Workspace, file: ReCacheFile) -> Option<Vec
     .Some(std.bytes.Bytes.into_vec(move bytes))
 }
 
-priv fn re_verify_part(path: str, key: str, info: ReFilmInfo, frames: u64)
-    needs { std.sys.Process } fails { MediaError } {
-    let probe = probe_media(path)?
+// Identity check before a freshly encoded part enters the cache.
+priv fn re_verify_part(
+    ws: Workspace, stop_rel: str, path: str, key: str, info: ReFilmInfo, frames: u64,
+) needs { std.sys.Fs, std.sys.Process } fails { WorkspaceError, MediaError } {
+    let probe = if stop_rel.is_empty() {
+        probe_media(path)?
+    } else {
+        render_probe(ws, path, stop_rel)?
+    }
     if probe.stream_count != 1 || probe.comment != "Cutfac segment $key" {
         fail MediaError.ParseFailed { message: "Wrong segment identity or stream count" }
     }
@@ -128,24 +206,17 @@ priv fn re_verify_part(path: str, key: str, info: ReFilmInfo, frames: u64)
     }
 }
 
-priv fn re_cache_hit(ws: Workspace, cache: ReCache, key: str, rel: str, info: ReFilmInfo, frames: u64)
-    -> bool needs { std.sys.Fs, std.sys.Process } fails { WorkspaceError, MediaError } {
+// A cache hit is validated by the sealed byte digest in its file name; the
+// final output probe later proves frame count, timestamps and stream tags.
+priv fn re_cache_hit(ws: Workspace, cache: ReCache, key: str, rel: str, frames: u64)
+    -> bool needs { std.sys.Fs } fails { WorkspaceError } {
     let suffix = if frames == 0 { ".m4a" } else { ".mp4" }
     for file in cache.files {
         if !file.name.starts_with(key) || !file.name.ends_with(suffix) { continue }
         let .Some(bytes) = ws.re_cache_bytes(file) else { continue }
         // Never probe or mux the mutable cache path, even after a successful hash.
         ws.write_bytes(rel, bytes)?
-        let path = ws.checked_path(rel)?
-        let valid = try {
-            re_verify_part(path, key, info, frames)?
-            true
-        } catch {
-            MediaError.ParseFailed { .. } | MediaError.CommandFailed { .. } => false
-            err => fail err
-        }
-        if valid { return true }
-        ws.remove_file(rel)?
+        return true
     }
     false
 }
@@ -156,45 +227,100 @@ priv fn re_cache_open(ws: Workspace, item_id: str)
     let scope = std.json.encode(item_id)
     // Bump the graph compiler revision when a change can alter rendered pixels
     // or samples without changing the film, dependencies, or generated graph.
-    let engine = film_rev_sha256_text("Blood-0.0.22:render-graph-1:$scope:${build.stdout}")
+    let engine = film_rev_sha256_text("Blood-0.0.22:render-graph-2:$scope:${build.stdout}")
     ReCache { engine, files: re_cache_files(ws)? }
 }
 
+// Hash the one part's visible inputs. Layers are clipped to the part and
+// image sources become their content digests, like main's identify().
 priv fn re_cache_picture_key(
-    mut cache: ReCache, scene: view std.json.Value, info: ReFilmInfo, assets: Vec<FilmAsset>,
+    mut cache: ReCache,
+    scene: view std.json.Value,
+    from: u64,
+    until: u64,
+    info: ReFilmInfo,
+    assets: Vec<FilmAsset>,
 ) -> str needs { std.sys.Fs, std.sys.Process } fails { WorkspaceError, MediaError } {
+    let frames_total = fm_get_u64(scene, "frames") ?? 0
     let visual = fm_remove(fm_remove(scene.to_owned(), "audio"), "clipAudio")
     if fm_get(visual, "video") is .Some(track) {
-        visual = fm_set(visual, "video", fm_remove(track, "volume"))
-    }
-    let payload = "${cache.engine}:picture-v1:lut=$HDR_LUT_VERSION:${info.width}x${info.height}:${info.num}/${info.den}\n"
-    payload.push(std.json.Value.encode(visual))
-    let has_text = false
-    let has_image = false
-    if visual.get_view("layers") is .Some(layers) {
-        for i in 0u64..layers.len() {
-            if layers.at_view(i) is .Some(layer) {
-                let kind = fm_get_str(layer, "kind") ?? ""
-                if kind == "text" { has_text = true }
-                if kind == "image" { has_image = true }
+        let stripped = fm_remove(track, "volume")
+        if stripped.get_view("src") is .Some(src_v) {
+            let src = src_v.as_str() ?? ""
+            let .Some(digest) = film_rev_asset_digest(assets, src) else {
+                fail WorkspaceError.InvalidConfig { message: "Unpinned picture source: $src" }
             }
+            visual = fm_set(visual, "video", fm_set(stripped, "src", fm_val_str(digest)))
+        } else {
+            visual = fm_set(visual, "video", stripped)
         }
     }
-    if has_image || has_text {
-        if cache.magick.is_none() {
-            let version = run_tool("magick", ["-version"])?
-            cache.magick = .Some(film_rev_sha256_text(version.stdout))
+    let has_text = false
+    if visual.get_view("layers") is .Some(layers) {
+        if layers.is_array() {
+            let kept: Vec<std.json.Value> = []
+            let i: u64 = 0
+            while i < layers.len() {
+                if layers.at_view(i) is .Some(layer) {
+                    if layer.is_object() {
+                        let opacity = fm_get_f64(layer, "opacity") ?? 1.0
+                        let l_from = fm_get_u64(layer, "from") ?? 0
+                        let l_until_raw = fm_get_u64(layer, "until") ?? frames_total
+                        let l_until = if l_until_raw > frames_total { frames_total } else { l_until_raw }
+                        if opacity != 0.0 && l_from < until && from < l_until {
+                            let kind = fm_get_str(layer, "kind") ?? ""
+                            if kind == "text" { has_text = true }
+                            let clipped_from = if l_from > from { l_from } else { from }
+                            let clipped_until_raw = if l_until < until { l_until } else { until }
+                            let mut_layer = layer.to_owned()
+                            mut_layer = fm_set(mut_layer, "from", fm_val_u64(clipped_from - from))
+                            mut_layer = fm_set(mut_layer, "until", fm_val_u64(clipped_until_raw - from))
+                            if mut_layer.get_view("motion") is .Some(motion) {
+                                if motion.is_object() {
+                                    let m_from = fm_get_u64(motion, "from") ?? clipped_from
+                                    let m_until = fm_get_u64(motion, "until") ?? l_until
+                                    let shifted = fm_set(
+                                        fm_set(motion.to_owned(), "from", fm_val_u64(m_from - from)),
+                                        "until",
+                                        fm_val_u64(m_until - from),
+                                    )
+                                    mut_layer = fm_set(mut_layer, "motion", shifted)
+                                }
+                            }
+                            if kind == "image" {
+                                let src = fm_get_str(layer, "src") ?? ""
+                                let .Some(digest) = film_rev_asset_digest(assets, src) else {
+                                    fail WorkspaceError.InvalidConfig { message: "Unpinned picture source: $src" }
+                                }
+                                mut_layer = fm_set(mut_layer, "src", fm_val_str(digest))
+                            }
+                            kept.push(move mut_layer)
+                        }
+                    }
+                }
+                i += 1
+            }
+            visual = fm_set(visual, "layers", fm_list(kept))
         }
-        if cache.magick is .Some(version) { payload.push("\nmagick:$version") }
     }
+    let fade_in = fm_get_u64(scene, "fadeIn") ?? 0
+    let fade_out = fm_get_u64(scene, "fadeOut") ?? 0
+    let fade_in_offset = fm_get_u64(scene, "fadeInOffset") ?? 0
+    let fade_out_offset = fm_get_u64(scene, "fadeOutOffset") ?? 0
+    if fade_in <= from + fade_in_offset {
+        visual = fm_remove(fm_remove(visual, "fadeIn"), "fadeInOffset")
+    }
+    if frames_total + fade_out_offset < until + fade_out {
+        visual = fm_remove(fm_remove(visual, "fadeOut"), "fadeOutOffset")
+    }
+    let payload = "${cache.engine}:picture-v2:raster=$RENDER_RASTER_REVISION:lut=$HDR_LUT_VERSION:${info.width}x${info.height}:${info.num}/${info.den}:part=$from-$until/$frames_total\n"
+    payload.push(std.json.Value.encode(visual))
     if has_text {
         if cache.fonts.is_none() { cache.fonts = .Some(layer_text_fingerprint()?) }
         if cache.fonts is .Some(fonts) { payload.push("\nfonts:$fonts") }
     }
-    let picture = std.json.object()
-    picture.push("scenes", fm_list([visual]))
-    let sources = film_sources(picture.finish())
-    for src in sources {
+    if scene.get_view("video") is .Some(video) {
+        let src = fm_get_str(video, "src") ?? ""
         let .Some(digest) = film_rev_asset_digest(assets, src) else {
             fail WorkspaceError.InvalidConfig { message: "Unpinned picture source: $src" }
         }
@@ -231,5 +357,5 @@ priv fn re_cache_audio_key(
             args.push(arg.clone())
         }
     }
-    film_rev_sha256_text("$engine:audio-48k-v1:${std.json.encode(args)}:${std.json.encode(graph.filters)}")
+    film_rev_sha256_text("$engine:audio-48k-v1:raster=$RENDER_RASTER_REVISION:${std.json.encode(args)}:${std.json.encode(graph.filters)}")
 }

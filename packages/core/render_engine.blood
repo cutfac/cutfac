@@ -17,6 +17,7 @@ priv struct ReDelivery {
     encoded: u64
     reused: u64
     mixed: bool
+    digest: str
 }
 
 // A review is deliberately not a FilmPublished. In particular its marker must
@@ -246,13 +247,36 @@ priv fn re_selected_sources(film: std.json.Value, from: u64, until: u64) -> Vec<
 // Mirror only referenced paths, under a new 0700 directory. Redirect the item
 // root for all decoders (including audio, image layers and spatial models);
 // no hidden names enter a film src and no other DOM strings are rewritten.
+priv fn re_probe(
+    ws: Workspace,
+    path: str,
+    stop_rel: str,
+    mut probes: Map<str, MediaProbe>,
+) -> MediaProbe needs { std.sys.Fs, std.sys.Process } fails { WorkspaceError, MediaError } {
+    if probes.lookup(path) is .Some(hit) {
+        return hit
+    }
+    let probe = if stop_rel.is_empty() {
+        probe_media(path)?
+    } else {
+        render_probe(ws, path.clone(), stop_rel)?
+    }
+    probes.insert(path.clone(), probe.clone())
+    probe
+}
+
+// Mirror only referenced paths, under a new 0700 directory. Redirect the item
+// root for all decoders (including audio, image layers and spatial models);
+// no hidden names enter a film src and no other DOM strings are rewritten.
+// The clone/copy is hashed once instead of reading the live source twice.
 priv fn re_pin_sources(
     ws: Workspace,
     item_dir: str,
     pins: str,
     sources: Vec<str>,
     assets: Vec<FilmAsset>,
-) needs { std.sys.Fs } fails { WorkspaceError, CompositionError } {
+    stop_rel: str,
+) needs { std.sys.Fs } fails { WorkspaceError, CompositionError, MediaError } {
     for src in sources {
         if !film_path_ok(src) {
             fail WorkspaceError.PathEscape { path: src.clone() }
@@ -263,19 +287,24 @@ priv fn re_pin_sources(
         if digest == "missing" {
             fail CompositionError.SceneNotFound { id: src.clone() }
         }
+        re_check_stop(ws, stop_rel)?
         let pin = "$pins/$src"
         if !(ws.exists(pin)?) {
-            let .Some(bytes) = film_rev_read_source_opt(ws, "$item_dir/$src")? else {
-                fail CompositionError.SceneNotFound { id: src.clone() }
+            let copied = try {
+                ws.copy_file("$item_dir/$src", pin.clone())?
+                true
+            } catch {
+                WorkspaceError.NotFound { .. } => {
+                    fail CompositionError.SceneNotFound { id: src.clone() }
+                }
+                err => fail err
             }
+            let _ = copied
+            re_check_stop(ws, stop_rel)?
+            let bytes = ws.read_bytes(pin.clone())?
             if film_rev_sha256_vec(bytes) != digest {
                 fail WorkspaceError.InvalidConfig { message: "$src changed during export" }
             }
-            ws.write_bytes(pin, bytes)?
-        }
-        // Also catches two names aliasing one file on case-insensitive volumes.
-        if !film_hist_source_matches(ws, pin, digest) {
-            fail WorkspaceError.InvalidConfig { message: "Source copy mismatch for $src" }
         }
     }
 }
@@ -285,11 +314,13 @@ priv fn re_require_audio(
     item_dir: str,
     obj: view std.json.Value,
     key: str,
+    mut probes: Map<str, MediaProbe>,
+    stop_rel: str,
 ) needs { std.sys.Fs, std.sys.Process } fails { WorkspaceError, MediaError } {
     if obj.get_view(key) is .Some(track) {
         let src = re_json_str(track, "src")
         let path = re_source_full(ws, item_dir, src)?
-        if !probe_media(path)?.has_audio {
+        if !re_probe(ws, path, stop_rel, mut probes)?.has_audio {
             fail WorkspaceError.InvalidConfig { message: "No audio track in $src" }
         }
     }
@@ -302,6 +333,8 @@ priv fn re_scene_base(
     info: ReFilmInfo,
     scene_index: u64,
     mut graph: RenderGraph,
+    mut probes: Map<str, MediaProbe>,
+    stop_rel: str,
 ) -> str needs { std.sys.Fs, std.sys.Process } fails { WorkspaceError, MediaError } {
     let .Some(scenes) = film.get_view("scenes") else {
         fail MediaError.ParseFailed { message: "Film has no scenes" }
@@ -329,7 +362,7 @@ priv fn re_scene_base(
 
     let src = re_json_str(video, "src")
     let full = re_source_full(ws, item_dir, src)?
-    let probe = probe_media(full)?
+    let probe = re_probe(ws, full.clone(), stop_rel, mut probes)?
     if probe.width == 0 || probe.height == 0 || probe.width > 8192 * 8192 / probe.height {
         fail WorkspaceError.InvalidConfig { message: "Check dimensions of source video $src" }
     }
@@ -696,8 +729,10 @@ priv fn re_picture(
     info: ReFilmInfo,
     index: u64,
     mut graph: RenderGraph,
+    mut probes: Map<str, MediaProbe>,
+    stop_rel: str,
 ) -> str needs { std.sys.Fs, std.sys.Process } fails { WorkspaceError, MediaError } {
-    let base = re_scene_base(ws, item_dir, film, info, index, mut graph)?
+    let base = re_scene_base(ws, item_dir, film, info, index, mut graph, mut probes, stop_rel)?
     let layer_out = render_layers(ws, item_dir, film, index, base, mut graph)?
     if layer_out.is_empty() {
         fail MediaError.ParseFailed { message: "Layer renderer returned no video label" }
@@ -720,22 +755,189 @@ priv fn re_soundtrack(
     from: u64,
     until: u64,
     mut graph: RenderGraph,
+    mut probes: Map<str, MediaProbe>,
+    stop_rel: str,
 ) -> str needs { std.sys.Fs, std.sys.Process } fails { WorkspaceError, MediaError } {
-    re_require_audio(ws, item_dir, film, "music")?
+    re_require_audio(ws, item_dir, film, "music", mut probes, stop_rel)?
     if film.get_view("scenes") is .Some(scenes) {
         let cursor: u64 = 0
         for i in 0u64..scenes.len() {
             if cursor >= until { break }
             let .Some(scene) = scenes.at_view(i) else { break }
             cursor += re_json_u64(scene, "frames", 0)
-            if cursor > from { re_require_audio(ws, item_dir, scene, "audio")? }
+            if cursor > from { re_require_audio(ws, item_dir, scene, "audio", mut probes, stop_rel)? }
         }
     }
-    let label = render_audio(ws, item_dir, film, from, until, mut graph)?
+    let label = render_audio_probed(ws, item_dir, film, from, until, mut graph, mut probes, stop_rel)?
     if label.is_empty() {
         fail MediaError.ParseFailed { message: "Missing rendered soundtrack" }
     }
     label
+}
+
+priv fn re_graph_args(graph: RenderGraph) -> Vec<str> {
+    let cli: Vec<str> = [
+        "-nostdin",
+        "-y",
+        "-v",
+        "error",
+        "-xerror",
+        "-filter_complex_threads",
+        "1",
+    ]
+    let a: u64 = 0
+    while a < graph.args.len() {
+        cli.push(graph.args[a].clone())
+        a += 1
+    }
+    let graph_text = std.text.join(graph.filters, ";")
+    cli.push("-filter_complex")
+    cli.push(graph_text)
+    cli
+}
+
+priv fn re_floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if a < 0 && q * b != a {
+        q - 1
+    } else {
+        q
+    }
+}
+
+priv struct RePart {
+    scene_index: u64
+    from: u64
+    until: u64
+}
+
+// Main's splitRange/pictureParts for a full render: 3 s grid, 6 s sparse
+// splits with text visibility edges, and the whole-shot rule for short scenes.
+priv fn re_picture_parts(film: std.json.Value, info: ReFilmInfo) -> Vec<RePart> {
+    let parts: Vec<RePart> = []
+    let .Some(scenes) = film.get_view("scenes") else { return parts }
+    let non_empty: u64 = 0
+    let count_i: u64 = 0
+    while count_i < scenes.len() {
+        if scenes.at_view(count_i) is .Some(sc) {
+            if re_json_u64(sc, "frames", 0) > 0 { non_empty += 1 }
+        }
+        count_i += 1
+    }
+    let fps = info.num.to_f64() / info.den.to_f64()
+    let step_raw = std.f64.round(3.0 * fps).to_i64()
+    let step = if step_raw < 1 { 1i64 } else { step_raw }
+    let normal_load = info.width.to_f64() * info.height.to_f64() * fps <= 1920.0 * 1080.0 * 30.0
+    let si: u64 = 0
+    while si < scenes.len() {
+        let .Some(scene) = scenes.at_view(si) else { break }
+        let frames_u = re_json_u64(scene, "frames", 0)
+        if frames_u == 0 {
+            si += 1
+            continue
+        }
+        let frames = frames_u.to_i64()
+        let has_video = re_present(scene, "video")
+        let has_clip = re_present(scene, "clip")
+        let mut_in_range = true
+        if scene.get_view("layers") is .Some(layers) {
+            if layers.is_array() {
+                let j: u64 = 0
+                while j < layers.len() {
+                    if layers.at_view(j) is .Some(layer) {
+                        let lf = re_json_u64(layer, "from", 0)
+                        let lu = fm_get_u64(layer, "until") ?? frames_u
+                        if lf != 0 || lu != frames_u { mut_in_range = false }
+                    }
+                    j += 1
+                }
+            }
+        }
+        let whole_shot = normal_load && non_empty > 1 && !has_clip && has_video &&
+            frames_u <= (step * 2).to_u64() && mut_in_range
+        if frames_u <= step.to_u64() || whole_shot {
+            parts.push(RePart { scene_index: si, from: 0, until: frames_u })
+            si += 1
+            continue
+        }
+        let sparse = normal_load && frames_u >= (step * 6).to_u64() && has_video
+        let span = if sparse { step * 2 } else { step }
+        let origin: i64 = if scene.get_view("clip") is .Some(clip) {
+            let cf = re_json_u64(clip, "from", 0)
+            let cu = re_json_u64(clip, "until", 0)
+            if cu > cf {
+                std.f64.round(cf.to_f64() * frames_u.to_f64() / (cu - cf).to_f64()).to_i64()
+            } else {
+                0
+            }
+        } else {
+            0
+        }
+        let offset: i64 = 0
+        while offset < frames {
+            let start = re_floor_div(offset + origin, span) * span - origin
+            let end_raw = start + span
+            let end = if end_raw < frames { end_raw } else { frames }
+            if sparse {
+                let min_cut_f = std.f64.round(fps / 3.0)
+                let min_cut = if min_cut_f < 1.0 { 1i64 } else { min_cut_f.to_i64() }
+                let edges: Vec<i64> = []
+                if scene.get_view("layers") is .Some(layers) {
+                    if layers.is_array() {
+                        let j: u64 = 0
+                        while j < layers.len() {
+                            if layers.at_view(j) is .Some(layer) {
+                                let kind = fm_get_str(layer, "kind") ?? ""
+                                let opacity = fm_get_f64(layer, "opacity") ?? 1.0
+                                if kind == "text" && opacity != 0.0 {
+                                    let a = (fm_get_u64(layer, "from") ?? 0).to_i64()
+                                    let b = (fm_get_u64(layer, "until") ?? frames_u).to_i64()
+                                    if a < end && b > offset {
+                                        if a >= offset + min_cut && a <= end - min_cut && !edges.contains(a) {
+                                            edges.push(a)
+                                        }
+                                        if b >= offset + min_cut && b <= end - min_cut && !edges.contains(b) {
+                                            edges.push(b)
+                                        }
+                                    }
+                                }
+                            }
+                            j += 1
+                        }
+                    }
+                }
+                edges.sort()
+                let middle = start + step
+                let cuts: Vec<i64> = if edges.len() <= 2 { edges } else { [middle] }
+                for edge in cuts {
+                    if edge < offset + min_cut || edge > end - min_cut { continue }
+                    if edge > offset {
+                        parts.push(RePart { scene_index: si, from: offset.to_u64(), until: edge.to_u64() })
+                        offset = edge
+                    }
+                }
+            }
+            if offset < end {
+                parts.push(RePart { scene_index: si, from: offset.to_u64(), until: end.to_u64() })
+            }
+            offset = end
+        }
+        si += 1
+    }
+    parts
+}
+
+priv fn re_nice_available() -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.exists("/usr/bin/nice") {
+        .Ok(found) => found,
+        .Err(_) => false,
+    }
+}
+
+priv struct ReNewPart {
+    rel: str
+    key: str
+    frames: u64
 }
 
 priv fn re_render_body(
@@ -748,6 +950,9 @@ priv fn re_render_body(
     until: u64,
     expected_rev: str,
     mut graph: RenderGraph,
+    mut probes: Map<str, MediaProbe>,
+    mut track: ReJobTrack,
+    stop_rel: str,
 ) -> () needs { std.sys.Fs, std.sys.Process } fails { WorkspaceError, MediaError } {
     let labels: Vec<str> = []
     let scene_cursor: u64 = 0
@@ -760,7 +965,7 @@ priv fn re_render_body(
             let intersect_until = if until < scene_end { until } else { scene_end }
             graph.scene_from = intersect_from - scene_cursor
             graph.scene_until = intersect_until - scene_cursor
-            labels.push(re_picture(ws, item_dir, film, info, i, mut graph)?)
+            labels.push(re_picture(ws, item_dir, film, info, i, mut graph, mut probes, stop_rel)?)
         }
         scene_cursor = scene_end
         i += 1
@@ -783,7 +988,7 @@ priv fn re_render_body(
     }
 
     re_picture_clock(info, joined, mut graph)
-    let audio_label = re_soundtrack(ws, item_dir, film, from, until, mut graph)?
+    let audio_label = re_soundtrack(ws, item_dir, film, from, until, mut graph, mut probes, stop_rel)?
     let cli = re_graph_args(graph)
     cli.push("-map")
     cli.push("[revout]")
@@ -793,10 +998,25 @@ priv fn re_render_body(
     cli.push("+faststart")
     cli.push("-metadata")
     cli.push("comment=Cutfac $expected_rev")
-    let temp_abs = ws.checked_path(temp_rel)?
+    let temp_abs = ws.checked_path(temp_rel.clone())?
     cli.push(temp_abs.clone())
-    let _ = run_tool("ffmpeg", cli)?
-    re_verify_output(info, from, until, temp_abs)?
+
+    let total = until - from
+    track.total = total
+    track.reused = 0
+    re_track_frames(ws, mut track, 0)
+    let task = RenderTask {
+        id: "range",
+        lane: RenderLane.Picture,
+        args: cli,
+        output: temp_rel.clone(),
+        frames: total,
+        progress: true,
+    }
+    let tasks: Vec<RenderTask> = [task]
+    let _ = render_pool_run(ws, tasks, stop_rel, "ffmpeg", re_nice_available(), { pool_done => re_track_frames(ws, mut track, pool_done) })?
+    re_track_encoding(ws, mut track)
+    re_verify_output(ws, stop_rel, info, from, until, temp_abs)?
 }
 
 priv fn re_render_cached_body(
@@ -810,31 +1030,42 @@ priv fn re_render_cached_body(
     scratch_rel: str,
     temp_rel: str,
     expected_rev: str,
+    mut probes: Map<str, MediaProbe>,
+    mut track: ReJobTrack,
+    stop_rel: str,
 ) -> (u64, u64, bool) needs { std.sys.Fs, std.sys.Process } fails { WorkspaceError, MediaError } {
     let cache = re_cache_open(ws, item_id)?
-    let seg_rels: Vec<str> = []
-    let encoded: u64 = 0
-    let reused: u64 = 0
     let .Some(scenes) = film.get_view("scenes") else {
         fail MediaError.ParseFailed { message: "Missing scenes" }
     }
-    let i: u64 = 0
-    while i < info.scene_count {
-        let .Some(scene) = scenes.at_view(i) else {
-            fail MediaError.ParseFailed { message: "Missing scene $i" }
+    let parts = re_picture_parts(film, info)
+    if parts.is_empty() {
+        fail MediaError.ParseFailed { message: "The rendered range contains no frames" }
+    }
+    let seg_rels: Vec<str> = []
+    let tasks: Vec<RenderTask> = []
+    let new_parts: Vec<ReNewPart> = []
+    let encoded: u64 = 0
+    let reused: u64 = 0
+    let pi: u64 = 0
+    for part in parts {
+        let .Some(scene) = scenes.at_view(part.scene_index) else {
+            fail MediaError.ParseFailed { message: "Missing scene ${part.scene_index}" }
         }
-        let scene_frames = re_scene_frames_at(film, i)
-        let pic_key = re_cache_picture_key(mut cache, scene, info, assets)?
-        let seg_rel = "$scratch_rel/seg-$i.mp4"
-        if re_cache_hit(ws, cache, pic_key, seg_rel, info, scene_frames)? {
-            reused += scene_frames
+        let frames = part.until - part.from
+        let pic_key = re_cache_picture_key(mut cache, scene, part.from, part.until, info, assets)?
+        let seg_rel = "$scratch_rel/seg-$pi.mp4"
+        seg_rels.push(seg_rel.clone())
+        if re_cache_hit(ws, cache, pic_key.clone(), seg_rel.clone(), frames)? {
+            reused += frames
         } else {
+            re_check_stop(ws, stop_rel)?
             let graph = RenderGraph {}
-            graph.temp_prefix = "$scratch_rel/files-$i"
+            graph.temp_prefix = "$scratch_rel/files-$pi"
             graph.item_id = item_id.clone()
-            graph.scene_from = 0
-            graph.scene_until = scene_frames
-            let label = re_picture(pinned_ws, pins, film, info, i, mut graph)?
+            graph.scene_from = part.from
+            graph.scene_until = part.until
+            let label = re_picture(pinned_ws, pins, film, info, part.scene_index, mut graph, mut probes, stop_rel)?
             re_picture_clock(info, label, mut graph)
             let cli = re_graph_args(graph)
             cli.push("-map")
@@ -845,25 +1076,31 @@ priv fn re_render_cached_body(
             cli.push("+faststart")
             cli.push("-metadata")
             cli.push("comment=Cutfac segment $pic_key")
-            let seg_abs = ws.checked_path(seg_rel)?
-            cli.push(seg_abs.clone())
-            let _ = run_tool("ffmpeg", cli)?
-            re_verify_part(seg_abs, pic_key, info, scene_frames)?
-            re_cache_admit(ws, mut cache, pic_key, seg_rel)?
-            encoded += scene_frames
+            let seg_abs = ws.checked_path(seg_rel.clone())?
+            cli.push(seg_abs)
+            tasks.push(RenderTask {
+                id: "part-$pi",
+                lane: RenderLane.Picture,
+                args: cli,
+                output: seg_rel.clone(),
+                frames,
+                progress: true,
+            })
+            new_parts.push(ReNewPart { rel: seg_rel.clone(), key: pic_key.clone(), frames })
+            encoded += frames
         }
-        seg_rels.push(seg_rel)
-        i += 1
+        pi += 1
     }
 
     let audio_graph = RenderGraph {}
     audio_graph.temp_prefix = "$scratch_rel/audio-files"
     audio_graph.item_id = item_id.clone()
-    let audio_label = re_soundtrack(pinned_ws, pins, film, 0, info.total, mut audio_graph)?
-    let aud_key = re_cache_audio_key(pinned_ws, pins, cache.engine, audio_graph, assets)?
+    let audio_label = re_soundtrack(pinned_ws, pins, film, 0, info.total, mut audio_graph, mut probes, stop_rel)?
+    let aud_key = re_cache_audio_key(pinned_ws, pins, cache.engine.clone(), audio_graph, assets)?
     let aud_rel = "$scratch_rel/audio.m4a"
-    let mixed = false
-    if !re_cache_hit(ws, cache, aud_key, aud_rel, info, 0)? {
+    let mixed = !re_cache_hit(ws, cache, aud_key.clone(), aud_rel.clone(), 0)?
+    if mixed {
+        re_check_stop(ws, stop_rel)?
         let cli = re_graph_args(audio_graph)
         cli.push("-vn")
         re_audio_options(mut cli, audio_label)
@@ -871,20 +1108,45 @@ priv fn re_render_cached_body(
         cli.push("+faststart")
         cli.push("-metadata")
         cli.push("comment=Cutfac segment $aud_key")
-        let aud_abs = ws.checked_path(aud_rel)?
-        cli.push(aud_abs.clone())
-        let _ = run_tool("ffmpeg", cli)?
-        re_verify_part(aud_abs, aud_key, info, 0)?
-        re_cache_admit(ws, mut cache, aud_key, aud_rel)?
-        mixed = true
+        let aud_abs = ws.checked_path(aud_rel.clone())?
+        cli.push(aud_abs)
+        tasks.push(RenderTask {
+            id: "audio",
+            lane: RenderLane.Sound,
+            args: cli,
+            output: aud_rel.clone(),
+            frames: 0,
+            progress: false,
+        })
     }
 
+    track.total = info.total
+    track.reused = reused
+    re_track_frames(ws, mut track, 0)
+    let nice = re_nice_available()
+    if !tasks.is_empty() {
+        let _ = render_pool_run(ws, tasks, stop_rel, "ffmpeg", nice, { pool_done => re_track_frames(ws, mut track, pool_done) })?
+    }
+    re_check_stop(ws, stop_rel)?
+    for part in new_parts {
+        let seg_abs = ws.checked_path(part.rel.clone())?
+        re_verify_part(ws, stop_rel, seg_abs, part.key.clone(), info, part.frames)?
+        re_cache_admit(ws, mut cache, part.key.clone(), part.rel.clone())?
+    }
+    if mixed {
+        let aud_abs = ws.checked_path(aud_rel.clone())?
+        re_verify_part(ws, stop_rel, aud_abs, aud_key.clone(), info, 0)?
+        re_cache_admit(ws, mut cache, aud_key.clone(), aud_rel.clone())?
+    }
+    re_check_stop(ws, stop_rel)?
+    re_track_encoding(ws, mut track)
+
     let aud_abs = ws.checked_path(aud_rel)?
-    let temp_abs = ws.checked_path(temp_rel)?
+    let temp_abs = ws.checked_path(temp_rel.clone())?
     let mux: Vec<str> = ["-nostdin", "-y", "-v", "error", "-xerror"]
     if seg_rels.len() == 1 {
         mux.push("-i")
-        mux.push(ws.checked_path(seg_rels[0])?)
+        mux.push(ws.checked_path(seg_rels[0].clone())?)
     } else {
         let list_text = ""
         let k: u64 = 0
@@ -893,7 +1155,7 @@ priv fn re_render_cached_body(
             k += 1
         }
         let list_rel = "$scratch_rel/concat.txt"
-        ws.write_text(list_rel, list_text)?
+        ws.write_text(list_rel.clone(), list_text)?
         mux.push("-f")
         mux.push("concat")
         mux.push("-safe")
@@ -918,82 +1180,19 @@ priv fn re_render_cached_body(
     mux.push("-metadata")
     mux.push("comment=Cutfac $expected_rev")
     mux.push(temp_abs.clone())
-    let _ = run_tool("ffmpeg", mux)?
-    re_verify_output(info, 0, info.total, temp_abs)?
+    let mux_tasks: Vec<RenderTask> = [RenderTask {
+        id: "mux",
+        lane: RenderLane.Mux,
+        args: mux,
+        output: temp_rel.clone(),
+        frames: 0,
+        progress: false,
+    }]
+    let _ = render_pool_run(ws, mux_tasks, stop_rel, "ffmpeg", nice, { _ => () })?
+    re_verify_output(ws, stop_rel, info, 0, info.total, temp_abs)?
+    re_check_stop(ws, stop_rel)?
     re_cache_commit(ws, cache)?
     (encoded, reused, mixed)
-}
-
-priv fn re_graph_args(graph: RenderGraph) -> Vec<str> {
-    let cli: Vec<str> = [
-        "-nostdin",
-        "-y",
-        "-v",
-        "error",
-        "-xerror",
-        "-filter_complex_threads",
-        "1",
-    ]
-    let a: u64 = 0
-    while a < graph.args.len() {
-        cli.push(graph.args[a].clone())
-        a += 1
-    }
-    let graph_text = std.text.join(graph.filters, ";")
-    cli.push("-filter_complex")
-    cli.push(graph_text)
-    cli
-}
-
-priv fn re_audio_options(mut cli: Vec<str>, audio_label: str) {
-    cli.push("-map")
-    cli.push("[${audio_label}]")
-    cli.push("-c:a")
-    cli.push("aac")
-    cli.push("-b:a")
-    cli.push("192k")
-    cli.push("-ar")
-    cli.push("48000")
-    cli.push("-movie_timescale")
-    cli.push("48000")
-}
-
-priv fn re_video_options(mut cli: Vec<str>, info: ReFilmInfo) {
-    let rate = "${info.num}/${info.den}"
-    cli.push("-r")
-    cli.push(rate)
-    cli.push("-video_track_timescale")
-    cli.push("${info.num}")
-    cli.push("-c:v")
-    cli.push("libx264")
-    cli.push("-crf")
-    cli.push("18")
-    cli.push("-preset")
-    cli.push("veryfast")
-    cli.push("-threads")
-    cli.push("3")
-    cli.push("-bf")
-    cli.push("0")
-    cli.push("-pix_fmt")
-    cli.push("yuv420p")
-    cli.push("-color_range")
-    cli.push("tv")
-    cli.push("-colorspace")
-    cli.push("bt709")
-    cli.push("-color_primaries")
-    cli.push("bt709")
-    cli.push("-color_trc")
-    cli.push("bt709")
-}
-
-priv fn re_verify_output(info: ReFilmInfo, from: u64, until: u64, path: str)
-    needs { std.sys.Process } fails { MediaError } {
-    let probe = probe_media(path)?
-    if probe.stream_count != 2 {
-        fail MediaError.CommandFailed { tool: "ffmpeg", message: "Export must contain one video and one audio stream" }
-    }
-    re_verify_picture(info, until - from, probe)?
-    re_verify_sound(sample_at_rate(info.num, info.den, until) - sample_at_rate(info.num, info.den, from), probe)?
 }
 
 priv fn re_verify_picture(info: ReFilmInfo, count: u64, probe: MediaProbe) fails { MediaError } {
@@ -1062,6 +1261,67 @@ priv fn re_verify_sound(samples: u64, probe: MediaProbe) fails { MediaError } {
     ()
 }
 
+priv fn re_audio_options(mut cli: Vec<str>, audio_label: str) {
+    cli.push("-map")
+    cli.push("[${audio_label}]")
+    cli.push("-c:a")
+    cli.push("aac")
+    cli.push("-b:a")
+    cli.push("192k")
+    cli.push("-ar")
+    cli.push("48000")
+    cli.push("-movie_timescale")
+    cli.push("48000")
+}
+
+priv fn re_video_options(mut cli: Vec<str>, info: ReFilmInfo) {
+    let rate = "${info.num}/${info.den}"
+    cli.push("-r")
+    cli.push(rate)
+    cli.push("-video_track_timescale")
+    cli.push("${info.num}")
+    cli.push("-c:v")
+    cli.push("libx264")
+    cli.push("-crf")
+    cli.push("18")
+    cli.push("-preset")
+    cli.push("veryfast")
+    cli.push("-threads")
+    cli.push("3")
+    cli.push("-bf")
+    cli.push("0")
+    cli.push("-pix_fmt")
+    cli.push("yuv420p")
+    cli.push("-color_range")
+    cli.push("tv")
+    cli.push("-colorspace")
+    cli.push("bt709")
+    cli.push("-color_primaries")
+    cli.push("bt709")
+    cli.push("-color_trc")
+    cli.push("bt709")
+}
+
+priv fn re_verify_output(
+    ws: Workspace,
+    stop_rel: str,
+    info: ReFilmInfo,
+    from: u64,
+    until: u64,
+    path: str,
+) needs { std.sys.Fs, std.sys.Process } fails { WorkspaceError, MediaError } {
+    let probe = if stop_rel.is_empty() {
+        probe_media(path)?
+    } else {
+        render_probe(ws, path, stop_rel)?
+    }
+    if probe.stream_count != 2 {
+        fail MediaError.CommandFailed { tool: "ffmpeg", message: "Export must contain one video and one audio stream" }
+    }
+    re_verify_picture(info, until - from, probe)?
+    re_verify_sound(sample_at_rate(info.num, info.den, until) - sample_at_rate(info.num, info.den, from), probe)?
+}
+
 priv fn re_restore_marker(ws: Workspace, rel: str, prior: Option<Vec<u8>>) -> bool needs { std.sys.Fs } {
     match prior {
         .Some(bytes) => try {
@@ -1094,7 +1354,7 @@ priv fn re_publish(
     dest_existed: bool,
     prior_digest: str,
     stop_rel: str,
-) -> () needs { std.sys.Fs } fails { WorkspaceError, CompositionError, MediaError } {
+) -> str needs { std.sys.Fs } fails { WorkspaceError, CompositionError, MediaError } {
     let lock = ws.lock_edit()?
     defer unlock_edit(move lock)
 
@@ -1139,7 +1399,7 @@ priv fn re_publish(
         if !now_exists {
             fail WorkspaceError.InvalidConfig { message: "The video changed during the export. Render again." }
         }
-        let current_digest = film_rev_sha256_vec(ws.read_bytes(dest_rel)?)
+        let current_digest = film_rev_sha256_vec(ws.read_bytes(dest_rel.clone())?)
         if current_digest != prior_digest {
             fail WorkspaceError.InvalidConfig { message: "The video changed during the export. Render again." }
         }
@@ -1153,32 +1413,32 @@ priv fn re_publish(
     let temp_bytes = ws.read_bytes(temp_rel)?
     let digest = film_rev_sha256_vec(temp_bytes)
     let encoded = if is_range {
-        std.json.encode(ReRangeMarker { review: expected_rev.clone(), file: out_rel.clone(), digest })
+        std.json.encode(ReRangeMarker { review: expected_rev.clone(), file: out_rel.clone(), digest: digest.clone() })
     } else {
-        std.json.encode(FilmPublished { revision: expected_rev.clone(), file: out_rel.clone(), digest })
+        std.json.encode(FilmPublished { revision: expected_rev.clone(), file: out_rel.clone(), digest: digest.clone() })
     }
     let per_rel = film_rev_published_file_rel(ws, item_id, out_rel)
     let canonical = !is_range && out_rel == film_rev_dom_output(film)
     let can_rel = film_rev_published_rel(ws, item_id)
-    let prior_per = film_rev_read_source_opt(ws, per_rel)?
+    let prior_per = film_rev_read_source_opt(ws, per_rel.clone())?
     let prior_can: Option<Vec<u8>> = if canonical {
-        film_rev_read_source_opt(ws, can_rel)?
+        film_rev_read_source_opt(ws, can_rel.clone())?
     } else {
         .None
     }
 
     // Stage guarded markers with the verified temp digest before the atomic replacement.
-    ws.write_text(per_rel, encoded)?
+    ws.write_text(per_rel.clone(), encoded.clone())?
     let staged_canonical = false
     try {
         if canonical {
-            ws.write_text(can_rel, encoded)?
+            ws.write_text(can_rel.clone(), encoded)?
             staged_canonical = true
         }
         // This is the last cancellable boundary. The master stays in place
         // until a single atomic replacement succeeds.
         re_check_stop(ws, stop_rel)?
-        ws.rename_file(temp_rel, dest_rel)?
+        ws.rename_file(temp_rel.clone(), dest_rel.clone())?
     } catch {
         err => {
             let restored = re_restore_marker(ws, per_rel, prior_per)
@@ -1189,7 +1449,168 @@ priv fn re_publish(
             fail err
         }
     }
-    ()
+    digest
+}
+
+// ---------------------------------------------------------------------------------------------
+// Render job state tracking
+
+priv const RE_JOB_COMMAND: str = "Cutfac composition"
+
+priv struct ReJobTrack {
+    active: bool
+    finished: bool
+    record: RenderJobRecord
+    total: u64
+    reused: u64
+}
+
+priv fn re_job_record_blank() -> RenderJobRecord {
+    RenderJobRecord {
+        item: "",
+        job_id: "",
+        command: "",
+        cwd: "",
+        output: "",
+        label: "",
+        status: "",
+        revision: "",
+        digest: "",
+        has_mixed: false,
+        mixed: false,
+        has_reuse: false,
+        reuse_encoded: 0,
+        reuse_reused: 0,
+        stage: "",
+        has_done: false,
+        done: 0,
+        has_total: false,
+        total: 0,
+        unit: "",
+        has_percent: false,
+        percent: 0.0,
+        started_at: 0,
+        ended_at: 0,
+        has_code: false,
+        code: 0,
+        log: [],
+        owner: 0,
+    }
+}
+
+priv fn re_track_none() -> ReJobTrack {
+    ReJobTrack { active: false, finished: true, record: re_job_record_blank(), total: 0, reused: 0 }
+}
+
+priv fn re_track_frames(ws: Workspace, mut track: ReJobTrack, pool_done: u64) needs { std.sys.Fs } {
+    if !track.active || track.finished { return }
+    let total = track.total
+    let max_pool = if total > track.reused { total - track.reused } else { 0 }
+    let mut_done = if pool_done > max_pool { max_pool } else { pool_done }
+    let prev = if track.record.has_done { track.record.done } else { 0 }
+    let mut_done_total = track.reused + mut_done
+    if mut_done_total < prev { mut_done_total = prev }
+    track.record.stage = "frames"
+    track.record.status = "running"
+    track.record.has_done = true
+    track.record.done = mut_done_total
+    track.record.has_total = true
+    track.record.total = total
+    track.record.unit = "frames"
+    track.record.has_percent = true
+    track.record.percent = if total > 0 {
+        std.f64.clamp(mut_done_total.to_f64() / total.to_f64(), 0.0, 1.0)
+    } else {
+        1.0
+    }
+    let _ = render_record_write(ws, track.record)
+}
+
+priv fn re_track_encoding(ws: Workspace, mut track: ReJobTrack) needs { std.sys.Fs } {
+    if !track.active || track.finished { return }
+    let total = track.total
+    track.record.stage = "encoding"
+    track.record.status = "running"
+    track.record.has_done = true
+    track.record.done = total
+    track.record.has_total = true
+    track.record.total = total
+    track.record.unit = "frames"
+    track.record.has_percent = true
+    track.record.percent = 1.0
+    let _ = render_record_write(ws, track.record)
+}
+
+priv fn re_track_terminal_write(ws: Workspace, track: ReJobTrack) needs { std.sys.Fs } {
+    let attempt: u64 = 0
+    while attempt < 3 {
+        if render_record_write(ws, track.record) { return }
+        attempt += 1
+    }
+}
+
+priv fn re_track_done(ws: Workspace, mut track: ReJobTrack, delivery: ReDelivery, ended_at: u64) needs { std.sys.Fs } {
+    if !track.active || track.finished {
+        track.finished = true
+        return
+    }
+    let total = track.total
+    track.record.status = "done"
+    track.record.ended_at = ended_at
+    track.record.digest = delivery.digest.clone()
+    track.record.has_reuse = true
+    track.record.reuse_encoded = delivery.encoded
+    track.record.reuse_reused = delivery.reused
+    track.record.has_mixed = true
+    track.record.mixed = delivery.mixed
+    track.record.stage = "encoding"
+    track.record.has_done = true
+    track.record.done = total
+    track.record.has_total = true
+    track.record.total = total
+    track.record.unit = "frames"
+    track.record.has_percent = true
+    track.record.percent = 1.0
+    track.record.has_code = true
+    track.record.code = 0
+    track.finished = true
+    re_track_terminal_write(ws, track)
+}
+
+priv fn re_track_failure(ws: Workspace, mut track: ReJobTrack, stopped: bool, message: str, ended_at: u64) needs { std.sys.Fs } {
+    if !track.active || track.finished {
+        track.finished = true
+        return
+    }
+    track.record.status = if stopped { "stopped" } else { "failed" }
+    track.record.ended_at = ended_at
+    if !stopped {
+        track.record.has_code = true
+        track.record.code = 1
+    } else {
+        track.record.has_code = false
+    }
+    if !stopped {
+        let line = message.trim()
+        if !line.is_empty() {
+            track.record.log.push(line.clone())
+        }
+    }
+    track.finished = true
+    re_track_terminal_write(ws, track)
+}
+
+priv fn re_stop_marker_exists(ws: Workspace, stop_rel: str) -> bool needs { std.sys.Fs } {
+    if stop_rel.is_empty() { return false }
+    match try ws.exists(stop_rel) {
+        .Ok(found) => found,
+        .Err(_) => false,
+    }
+}
+
+priv fn re_job_fail(ws: Workspace, mut track: ReJobTrack, stop_rel: str, message: str) needs { std.sys.Fs, std.sys.Clock } {
+    let stopped = re_stop_marker_exists(ws, stop_rel)
+    re_track_failure(ws, mut track, stopped, message, rs_now_ms())
 }
 
 priv fn re_render_entry(
@@ -1204,6 +1625,7 @@ priv fn re_render_entry(
     requested_rev: str,
     is_range: bool,
     stop_rel: str,
+    mut track: ReJobTrack,
 ) -> ReDelivery needs { std.sys.Fs, std.sys.Process } fails { WorkspaceError, CompositionError, MediaError } {
     let item_dir = film_rev_item_dir(ws, item_id)
     re_check_stop(ws, stop_rel)?
@@ -1232,6 +1654,7 @@ priv fn re_render_entry(
     }
 
     let assets = re_live_assets(ws, item_id, film)
+    re_check_stop(ws, stop_rel)?
     let start_live = film_rev_compute(comp, film, film_rev_stamps(assets))
     if !requested_rev.is_empty() && requested_rev != start_live {
         fail CompositionError.StaleRevision { expected: requested_rev.clone(), actual: start_live.clone() }
@@ -1259,25 +1682,29 @@ priv fn re_render_entry(
     let pinned_ws = ws.clone()
     pinned_ws.config.paths.items = "$scratch_rel/inputs"
     let pins = film_rev_item_dir(pinned_ws, graph.item_id)
-    re_pin_sources(ws, item_dir, pins, selected, assets)?
-    let encoded = until - from
+    re_pin_sources(ws, item_dir, pins, selected, assets, stop_rel)?
+    let encoded: u64 = until - from
     let reused: u64 = 0
     let mixed = true
+    track.total = until - from
+    track.reused = 0
+    let probes: Map<str, MediaProbe> = Map.new()
     if !is_range && from == 0 && until == info.total {
         let (e, r, m) = re_render_cached_body(
             ws, pinned_ws, pins, item_id, film, info, assets, scratch_rel, temp_rel, start_live,
+            mut probes, mut track, stop_rel,
         )?
         encoded = e
         reused = r
         mixed = m
     } else {
-        re_render_body(pinned_ws, pins, film, info, temp_rel, from, until, start_live, mut graph)?
+        re_render_body(pinned_ws, pins, film, info, temp_rel, from, until, start_live, mut graph, mut probes, mut track, stop_rel)?
     }
-    re_publish(
+    let digest = re_publish(
         ws, item_id, film, comp, out_rel, temp_rel, start_live,
         !requested_rev.is_empty(), is_range, dest_existed, prior_digest, stop_rel,
     )?
-    ReDelivery { path: ws.resolve(dest_rel)?, encoded, reused, mixed }
+    ReDelivery { path: ws.resolve(dest_rel)?, encoded, reused, mixed, digest }
 }
 
 pub fn render_composition_mp4(
@@ -1298,6 +1725,7 @@ pub fn render_composition_mp4(
         }
         trimmed_out
     }
+    let track = re_track_none()
     let delivery = re_render_entry(
         ws,
         item_id,
@@ -1310,6 +1738,7 @@ pub fn render_composition_mp4(
         "",
         false,
         "",
+        mut track,
     )?
     delivery.path
 }
@@ -1337,6 +1766,7 @@ pub fn render_composition_range_mp4(
         }
         trimmed_out
     }
+    let track = re_track_none()
     let delivery = re_render_entry(
         ws,
         item_id,
@@ -1349,6 +1779,7 @@ pub fn render_composition_range_mp4(
         "",
         true,
         "",
+        mut track,
     )?
     delivery.path
 }
@@ -1428,15 +1859,24 @@ priv fn re_film_uses_gpu(film: std.json.Value) -> bool {
     false
 }
 
-pub fn render_json(
-    ws: Workspace,
-    item_id: str,
-    request: str,
-) -> str needs { std.sys.Fs, std.sys.Process } fails { WorkspaceError, CompositionError, MediaError } {
+priv struct ReRequest {
+    comp: Composition
+    film: std.json.Value
+    info: ReFilmInfo
+    out_rel: str
+    from: u64
+    until: u64
+    expected_rev: str
+    is_range: bool
+    job_id: str
+    label: str
+}
+
+priv fn re_parse_request(ws: Workspace, item_id: str, request: str)
+    -> ReRequest needs { std.sys.Fs, std.sys.Process } fails { WorkspaceError, CompositionError, MediaError } {
     if !film_item_ok(item_id) {
         fail WorkspaceError.PathEscape { path: item_id.clone() }
     }
-    let item_dir = film_rev_item_dir(ws, item_id)
     let trimmed = request.trim()
     if trimmed.is_empty() {
         fail WorkspaceError.InvalidConfig { message: "Render request must be a JSON object" }
@@ -1453,6 +1893,7 @@ pub fn render_json(
     if req.get_view("label") is .Some(label) && !label.is_str() {
         fail WorkspaceError.InvalidConfig { message: "render label must be a string" }
     }
+    let label = re_json_str(req, "label")
 
     let expected_rev = ""
     if req.get_view("composition") is .Some(cv) {
@@ -1529,7 +1970,7 @@ pub fn render_json(
         focus_frame = fnum
     }
 
-    let stop_rel = ""
+    let job_id = ""
     if req.get_view("jobId") is .Some(jv) {
         let .Some(jid) = jv.as_str() else {
             fail WorkspaceError.InvalidConfig { message: "render jobId must be a string" }
@@ -1537,7 +1978,7 @@ pub fn render_json(
         if !re_job_id_ok(jid) {
             fail WorkspaceError.PathEscape { path: jid.clone() }
         }
-        stop_rel = re_stop_marker_rel(item_id, jid)
+        job_id = jid.clone()
     }
 
     let live_rel = film_rev_live_rel(ws, item_id)
@@ -1573,29 +2014,28 @@ pub fn render_json(
         info.output.clone()
     }
 
-    let render_from = if range_present { from } else { 0 }
-    let render_until = if range_present { until } else { info.total }
-    let delivery = re_render_entry(
-        ws,
-        item_id,
-        film,
+    ReRequest {
         comp,
+        film,
         info,
         out_rel,
-        render_from,
-        render_until,
+        from: if range_present { from } else { 0 },
+        until: if range_present { until } else { info.total },
         expected_rev,
-        range_present,
-        stop_rel,
-    )?
-    let digest = film_rev_sha256_vec(ws.read_bytes("$item_dir/$out_rel")?)
+        is_range: range_present,
+        job_id,
+        label,
+    }
+}
+
+priv fn re_reply_json(delivery: ReDelivery, out_rel: str, expected_rev: str) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_str("path", delivery.path)
-    w.field_str("file", out_rel)
-    w.field_str("output", out_rel)
-    w.field_str("revision", expected_rev)
-    w.field_str("digest", digest)
+    w.field_str("file", out_rel.clone())
+    w.field_str("output", out_rel.clone())
+    w.field_str("revision", expected_rev.clone())
+    w.field_str("digest", delivery.digest)
     w.key("reuse")
     w.begin_object()
     w.field_u64("encoded", delivery.encoded)
@@ -1604,4 +2044,177 @@ pub fn render_json(
     w.field_bool("mixed", delivery.mixed)
     w.end_object()
     w.finish()
+}
+
+pub fn render_json(
+    ws: Workspace,
+    item_id: str,
+    request: str,
+) -> str needs { std.sys.Fs, std.sys.Process } fails { WorkspaceError, CompositionError, MediaError } {
+    let parsed = re_parse_request(ws, item_id.clone(), request)?
+    let stop_rel = if parsed.job_id.is_empty() {
+        ""
+    } else {
+        re_stop_marker_rel(item_id.clone(), parsed.job_id.clone())
+    }
+    let track = re_track_none()
+    let delivery = re_render_entry(
+        ws,
+        item_id,
+        parsed.film.clone(),
+        parsed.comp.clone(),
+        parsed.info,
+        parsed.out_rel.clone(),
+        parsed.from,
+        parsed.until,
+        parsed.expected_rev.clone(),
+        parsed.is_range,
+        stop_rel,
+        mut track,
+    )?
+    re_reply_json(delivery, parsed.out_rel, parsed.expected_rev)
+}
+
+priv fn re_job_lease(ws: Workspace, item_id: str) -> std.os.Fd needs { std.sys.Fs } fails { WorkspaceError } {
+    ws.mkdir(RENDERS_DIR)?
+    let rel = "${RENDERS_DIR}/${file_key(item_id)}.lock"
+    let full = ws.checked_path(rel.clone())?
+    let fd = try {
+        std.sys.Fs.open(full, std.sys.OpenHow.ReadWriteCreateNoFollow)?
+    } catch {
+        std.sys.IoError { .. } => fail WorkspaceError.Io { message: "Could not open the render lease" }
+    }
+    let st = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.close_quiet(move fd)
+            fail WorkspaceError.Io { message: "Could not inspect the render lease" }
+        }
+    }
+    if st.kind != .File || st.nlink > 1 {
+        std.sys.Fs.close_quiet(move fd)
+        fail WorkspaceError.PathEscape { path: rel }
+    }
+    let locked = try {
+        std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !locked {
+        std.sys.Fs.close_quiet(move fd)
+        fail WorkspaceError.InvalidConfig { message: "Another render is in progress for this video." }
+    }
+    fd
+}
+
+/// Render the live film while recording progress and honoring the stop marker
+/// during probing, slot waiting, encoding and publishing. Same reply JSON as
+/// render_json; fails CommandFailed{tool:"render",message:"Render cancelled"}
+/// after a stop.
+pub fn render_job_json(
+    ws: Workspace,
+    item_id: str,
+    request: str,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { WorkspaceError, CompositionError, MediaError } {
+    let parsed = re_parse_request(ws, item_id.clone(), request)?
+    let job_id = if parsed.job_id.is_empty() {
+        render_new_job_id()
+    } else {
+        parsed.job_id.clone()
+    }
+    let lease = re_job_lease(ws, item_id.clone())?
+    defer std.sys.Fs.close_quiet(move lease)
+    if render_progress_read(ws, item_id.clone()) is .Some(view) {
+        if view.status == "running" {
+            fail WorkspaceError.InvalidConfig { message: "Another render is in progress for this video." }
+        }
+    }
+    let stop_rel = re_stop_marker_rel(item_id.clone(), job_id.clone())
+    let owner = std.sys.Process.pid().to_u64()
+    let started = rs_now_ms()
+    let record = render_record_start(
+        item_id.clone(),
+        job_id.clone(),
+        RE_JOB_COMMAND.clone(),
+        parsed.out_rel.clone(),
+        parsed.label.clone(),
+        parsed.expected_rev.clone(),
+        owner,
+        started,
+    )
+    if !render_record_write(ws, record) {
+        fail WorkspaceError.Io { message: "Could not write render state" }
+    }
+    let track = ReJobTrack {
+        active: true,
+        finished: false,
+        record,
+        total: parsed.until - parsed.from,
+        reused: 0,
+    }
+    let delivery = try {
+        re_render_entry(
+            ws,
+            item_id.clone(),
+            parsed.film.clone(),
+            parsed.comp.clone(),
+            parsed.info,
+            parsed.out_rel.clone(),
+            parsed.from,
+            parsed.until,
+            parsed.expected_rev.clone(),
+            parsed.is_range,
+            stop_rel.clone(),
+            mut track,
+        )?
+    } catch {
+        WorkspaceError.NotFound { message } => {
+            re_job_fail(ws, mut track, stop_rel.clone(), message.clone())
+            fail WorkspaceError.NotFound { message }
+        }
+        WorkspaceError.PathEscape { path } => {
+            re_job_fail(ws, mut track, stop_rel.clone(), "Path escapes workspace root: $path")
+            fail WorkspaceError.PathEscape { path }
+        }
+        WorkspaceError.InvalidConfig { message } => {
+            re_job_fail(ws, mut track, stop_rel.clone(), message.clone())
+            fail WorkspaceError.InvalidConfig { message }
+        }
+        WorkspaceError.Io { message } => {
+            re_job_fail(ws, mut track, stop_rel.clone(), message.clone())
+            fail WorkspaceError.Io { message }
+        }
+        CompositionError.InvalidFps { fps } => {
+            re_job_fail(ws, mut track, stop_rel.clone(), "Invalid composition fps: $fps")
+            fail CompositionError.InvalidFps { fps }
+        }
+        CompositionError.InvalidRange { from, until } => {
+            re_job_fail(ws, mut track, stop_rel.clone(), "Invalid composition range: $from..$until")
+            fail CompositionError.InvalidRange { from, until }
+        }
+        CompositionError.SceneNotFound { id } => {
+            re_job_fail(ws, mut track, stop_rel.clone(), "Scene not found: $id")
+            fail CompositionError.SceneNotFound { id }
+        }
+        CompositionError.StaleRevision { expected, actual } => {
+            re_job_fail(ws, mut track, stop_rel.clone(), "Stale composition revision: expected '$expected', actual '$actual'")
+            fail CompositionError.StaleRevision { expected, actual }
+        }
+        MediaError.ToolUnavailable { tool } => {
+            re_job_fail(ws, mut track, stop_rel.clone(), "Required media tool not available: $tool")
+            fail MediaError.ToolUnavailable { tool }
+        }
+        MediaError.CommandFailed { tool, message } => {
+            re_job_fail(ws, mut track, stop_rel.clone(), "$tool failed: $message")
+            fail MediaError.CommandFailed { tool, message }
+        }
+        MediaError.ParseFailed { message } => {
+            re_job_fail(ws, mut track, stop_rel.clone(), "Media parse error: $message")
+            fail MediaError.ParseFailed { message }
+        }
+    }
+    re_track_done(ws, mut track, delivery, rs_now_ms())
+    re_reply_json(delivery, parsed.out_rel, parsed.expected_rev)
 }

@@ -1422,93 +1422,17 @@ priv fn eng_production_post(
 // ---------------------------------------------------------------------------------------------
 // Render state, SSE tick, stop
 
-priv fn eng_render_state_rel(id: str) -> str {
-    "$ENG_RENDERS_DIR/${cutfac.core.file_key(id)}.json"
-}
-
-priv fn eng_render_stop_rel(id: str, job_id: str) -> str {
-    if job_id.is_empty() {
-        "$ENG_RENDERS_DIR/${cutfac.core.file_key(id)}.stop"
+priv fn eng_render_stopped_marker(ws: cutfac.core.Workspace, id: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let job_id = match cutfac.core.render_progress_read(ws, id.clone()) {
+        .Some(view) => view.job_id.clone(),
+        .None => "",
+    }
+    let rel = if job_id.is_empty() {
+        ".cutfac/renders/${cutfac.core.file_key(id)}.stop"
     } else {
-        "$ENG_RENDERS_DIR/${cutfac.core.file_key(id)}-${cutfac.core.file_key(job_id)}.stop"
+        ".cutfac/renders/${cutfac.core.file_key(id)}-${cutfac.core.file_key(job_id)}.stop"
     }
-}
-
-priv fn eng_process_alive(pid: u64) -> bool needs { std.sys.Process } {
-    if pid == 0 { return false }
-    try {
-        std.sys.Process.kill(pid, 0)?
-        true
-    } catch {
-        std.os.Errno { .. } => false
-    }
-}
-
-priv fn eng_state_mtime_ms(ws: cutfac.core.Workspace, rel: str) -> u64 needs { std.sys.Fs } {
-    let full = try { ws.checked_path(rel)? } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => return 0 }
-    let st = try { std.sys.Fs.stat(full)? } catch { std.sys.IoError { .. } => return 0 }
-    let ns = st.modified.ns
-    if ns <= 0 { 0 } else { (ns / 1000000).to_u64() }
-}
-
-/// Read one item's render state. The state must name this item; a running state whose owning
-/// process is gone reads as stopped at the state file's mtime, without its live preview.
-priv fn eng_read_render_state(ws: cutfac.core.Workspace, id: str) -> Option<std.json.Value> needs { std.sys.Fs, std.sys.Process } {
-    let rel = eng_render_state_rel(id.clone())
-    let raw = try { ws.read_text(rel.clone())? } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => return .None }
-    if raw.trim().is_empty() { return .None }
-    let value = try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => return .None }
-    if !value.is_object() { return .None }
-    let .Some(item_v) = value.get_view("item") else { return .None }
-    let .Some(item_name) = item_v.as_str() else { return .None }
-    if item_name != id { return .None }
-    let .Some(status_v) = value.get_view("status") else { return .None }
-    let .Some(status) = status_v.as_str() else { return .None }
-    if status != "running" && status != "done" && status != "failed" && status != "stopped" {
-        return .None
-    }
-    if value.get_view("jobId") is .Some(job_v) {
-        if job_v.as_str() is .None { return .None }
-    }
-    if status == "running" {
-        if value.get_view("owner") is .Some(owner_v) {
-            let .Some(owner) = owner_v.as_u64() else { return .None }
-            if !eng_process_alive(owner) {
-                let ended = eng_state_mtime_ms(ws, rel)
-                let mut_value = cutfac.core.pj_set(value, "status", cutfac.core.pj_str("stopped"))
-                mut_value = cutfac.core.pj_set(mut_value, "endedAt", cutfac.core.pj_u64(ended))
-                return .Some(cutfac.core.pj_remove(mut_value, "preview"))
-            }
-        }
-    }
-    .Some(move value)
-}
-
-priv fn eng_state_text(state: Option<std.json.Value>) -> str {
-    match state {
-        .Some(value) => std.json.Value.encode(value)
-        .None => "null"
-    }
-}
-
-priv fn eng_render_stopped_marker(ws: cutfac.core.Workspace, id: str) -> bool needs { std.sys.Fs } {
-    let rel = eng_render_state_rel(id.clone())
-    let raw = try { ws.read_text(rel)? } catch {
-        _ => return (try { ws.exists(eng_render_stop_rel(id.clone(), ""))? } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => false })
-    }
-    let value = try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => return false }
-    if !value.is_object() { return false }
-    if value.get_view("item") is .Some(item_v) {
-        let .Some(item_name) = item_v.as_str() else { return false }
-        if item_name != id { return false }
-    }
-    let mut_job = ""
-    if value.get_view("jobId") is .Some(job_v) {
-        if job_v.as_str() is .Some(name) {
-            mut_job = name
-        }
-    }
-    try { ws.exists(eng_render_stop_rel(id, mut_job))? } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => false }
+    try { ws.exists(rel)? } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => false }
 }
 
 priv fn eng_render_stop(ws: cutfac.core.Workspace, query: str) -> HttpReply needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
@@ -1516,28 +1440,16 @@ priv fn eng_render_stop(ws: cutfac.core.Workspace, query: str) -> HttpReply need
         .Ok(value) => value
         .Err(reply) => return reply
     }
-    let state = eng_read_render_state(ws, id.clone())
-    let .Some(value) = state else {
-        return eng_json_reply(200, "null")
-    }
-    let status = match value.get_view("status") {
-        .Some(v) => v.as_str() ?? ""
-        .None => ""
-    }
-    if status == "running" {
-        let job_id = match value.get_view("jobId") {
-            .Some(v) => v.as_str() ?? ""
-            .None => ""
-        }
-        let marker = eng_render_stop_rel(id.clone(), job_id)
-        try {
-            ws.mkdir(ENG_RENDERS_DIR)?
-            ws.write_text(marker, "")?
-        } catch {
-            err => return eng_workspace_reply(err, "Could not stop render")
+    let requested = try {
+        cutfac.core.render_stop_request(ws, id.clone())?
+    } catch {
+        err => {
+            return eng_workspace_reply(err, "Could not stop render")
         }
     }
-    eng_json_reply(200, std.json.Value.encode(value))
+    let _ = requested
+    let text = cutfac.core.render_state_json(ws, id) ?? "null"
+    eng_json_reply(200, text)
 }
 
 pub fn render_tick(
@@ -1554,8 +1466,7 @@ pub fn render_tick(
     if !eng_item_ok(ws, id.clone()) {
         return ("", "", true)
     }
-    let state = eng_read_render_state(ws, id)
-    let next = eng_state_text(state)
+    let next = cutfac.core.render_state_json(ws, id) ?? "null"
     if previous == next {
         return (next, "", false)
     }
@@ -1566,9 +1477,9 @@ pub fn render_tick(
 // ---------------------------------------------------------------------------------------------
 // Render, export and download
 
-priv fn eng_render_call(ws: cutfac.core.Workspace, id: str, request: str) -> Result<str, HttpReply> needs { std.sys.Fs, std.sys.Process } {
+priv fn eng_render_call(ws: cutfac.core.Workspace, id: str, request: str) -> Result<str, HttpReply> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     try {
-        let out = cutfac.core.render_json(ws, id, request)?
+        let out = cutfac.core.render_job_json(ws, id, request)?
         let file = eng_render_output_field(out.clone(), "file")
         let digest = eng_render_output_field(out.clone(), "digest")
         if file.is_empty() || file.starts_with("/") || file.contains("..") || file.contains("\\") ||

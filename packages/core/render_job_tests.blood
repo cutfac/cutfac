@@ -1,0 +1,283 @@
+namespace cutfac.core
+
+// Snapshot every successful render-state write so tests can prove progress is
+// monotonic, stages advance in order, and the terminal state is written last.
+priv layer RjCapture(move state_abs: str, move snap_dir: str, move counter: str): std.sys.Fs needs { std.sys.Fs } {
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } {
+        std.sys.Fs.write(path, bytes.clone())?
+        if path == state_abs {
+            let raw = std.sys.Fs.read_text(counter.clone()) ?? "0"
+            let n = std.num.parse_u64(raw.trim()) ?? 0
+            let snap = "$snap_dir/s-$n.json"
+            std.sys.Fs.write(snap, bytes)?
+            std.sys.Fs.write(counter.clone(), std.bytes.of_str("${n + 1}"))?
+        }
+    }
+    ..
+}
+
+// Inject a stop request when the render first publishes its frames stage state.
+priv layer RjStopOnFrames(move state_abs: str, move stop_abs: str, move counter: str): std.sys.Fs needs { std.sys.Fs } {
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } {
+        std.sys.Fs.write(path, bytes.clone())?
+        if path == state_abs {
+            let raw = std.sys.Fs.read_text(counter.clone()) ?? "0"
+            let n = std.num.parse_u64(raw.trim()) ?? 0
+            let next = n + 1
+            std.sys.Fs.write(counter.clone(), std.bytes.of_str("$next"))?
+            if next == 2 {
+                let empty: Vec<u8> = []
+                std.sys.Fs.write(stop_abs.clone(), empty)?
+            }
+        }
+    }
+    ..
+}
+
+priv fn rj_gen_colors(path: str) -> () needs { std.sys.Process } fails { MediaError } {
+    rt_run_tool("ffmpeg", [
+        "-hide_banner", "-loglevel", "error", "-y",
+        "-f", "lavfi", "-i", "color=c=red:s=320x240:r=24:d=2.5",
+        "-f", "lavfi", "-i", "color=c=lime:s=320x240:r=24:d=2.5",
+        "-f", "lavfi", "-i", "color=c=blue:s=320x240:r=24:d=2.5",
+        "-filter_complex", "[0:v][1:v][2:v]concat=n=3:v=1:a=0[v]",
+        "-map", "[v]", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "ultrafast",
+        path.clone(),
+    ])?
+}
+
+test "render_job_json writes monotonic progress, reuses cache, and refuses a concurrent job" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("cutfac-job-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let base = std.test.TempDir.path(t)
+        let root = std.path.join(base.clone(), "studio")
+        let _ = init_workspace(root, "Render Job", "claude")?
+        let ws = open_workspace(root)?
+        let (id, _) = create_item(ws, "Job Film", "", "Hook", "")?
+        let _ = run_tool("ffmpeg", ["-nostdin", "-v", "error", "-f", "lavfi", "-i",
+            "sine=frequency=440:duration=3", ws.checked_path("items/$id/tone.wav")?])?
+        let film = r##"{"version":1,"output":"master.mp4","width":96,"height":64,"fps":{"num":24,"den":1},"music":{"src":"tone.wav","volume":1},"scenes":[{"id":"a","frames":48,"background":"#ff0000","layers":[{"kind":"text","id":"cap","text":"HI","size":20,"color":"#ffffff","x":48,"y":32}]}]}"##
+        let saved = compose_json(ws, id, "{\"film\":$film}")?
+        let rev = std.json.Cursor.new(saved).field("composition")?.field("revision")?.as_str()?
+        let req = "{\"composition\":\"$rev\",\"publish\":true}"
+        let state_rel = ".cutfac/renders/${file_key(id)}.json"
+        let state_abs = ws.checked_path(state_rel.clone())?
+        let snap_dir = std.path.join(base.clone(), "snaps")
+        std.sys.Fs.create_dir(snap_dir.clone())?
+        let counter = std.path.join(base.clone(), "count")
+        std.sys.write_text(counter.clone(), "0")?
+        let reply = provide { RjCapture(state_abs.clone(), snap_dir.clone(), counter.clone()) } {
+            render_job_json(ws, id, req.clone())?
+        }
+        let rc = std.json.Cursor.new(reply)
+        assert rc.field("file")?.as_str()? == "master.mp4"
+        assert rc.field("digest")?.as_str()?.len() == 64
+        assert rc.field("reuse")?.field("encoded")?.as_u64()? == 48
+        assert rc.field("reuse")?.field("reused")?.as_u64()? == 0
+        // Snapshots: preparing -> frames -> encoding -> done; frames never regress.
+        let saw_frames = false
+        let saw_encoding = false
+        let prev_done: u64 = 0
+        let count = 0u64
+        while true {
+            let snap = "$snap_dir/s-$count.json"
+            if !(std.sys.Fs.exists(snap.clone()) ?? false) { break }
+            let c = std.json.Cursor.new(std.sys.Fs.read_text(snap.clone())?)
+            let status = c.field("status")?.as_str()?
+            let stage = c.field("progress")?.field("stage")?.as_str()?
+            if stage == "preparing" { assert !saw_frames }
+            if stage == "frames" {
+                saw_frames = true
+                let d = c.field("progress")?.field("done")?.as_u64()?
+                let total = c.field("progress")?.field("total")?.as_u64()?
+                assert total == 48 && d >= prev_done && d <= total
+                prev_done = d
+            }
+            if stage == "encoding" { saw_encoding = true }
+            if status == "done" {
+                assert saw_frames && saw_encoding
+                assert c.field("progress")?.field("done")?.as_u64()? == 48
+                assert c.opt_u64("endedAt")?.is_some()
+                assert c.field("reuse")?.field("encoded")?.as_u64()? == 48
+                assert c.field("reuse")?.field("reused")?.as_u64()? == 0
+                assert c.field("mixed")?.as_bool()?
+                // Terminal state is final.
+                let next_snap = "$snap_dir/s-${count + 1}.json"
+                assert !(std.sys.Fs.exists(next_snap) ?? false)
+            } else {
+                assert status == "running"
+            }
+            count += 1
+        }
+        assert saw_frames && saw_encoding && count >= 4
+        let .Some(view) = render_progress_read(ws, id) else {
+            assert false
+            return
+        }
+        assert view.status == "done" && view.percent == 1.0 && view.done == 48 && view.total == 48
+
+        // Warm render reuses the picture and sound cache entries.
+        let warm = render_job_json(ws, id, req.clone())?
+        let wc = std.json.Cursor.new(warm)
+        assert wc.field("reuse")?.field("encoded")?.as_u64()? == 0
+        assert wc.field("reuse")?.field("reused")?.as_u64()? == 48
+        assert !wc.field("mixed")?.as_bool()?
+
+        // A second request while a live running state exists is refused with main's message.
+        let busy = "{\"item\":\"$id\",\"jobId\":\"busy-job\",\"command\":\"Cutfac composition\",\"cwd\":\"\",\"status\":\"running\",\"progress\":{\"stage\":\"frames\",\"done\":0,\"total\":48},\"startedAt\":1,\"log\":[],\"owner\":${std.sys.Process.pid()}}"
+        ws.write_text(state_rel.clone(), busy)?
+        let refused = try {
+            let _ = render_job_json(ws, id, req.clone())?
+            false
+        } catch {
+            WorkspaceError.InvalidConfig { message } => message == "Another render is in progress for this video."
+            err => fail err
+        }
+        assert refused
+        assert render_stop_request(ws, id)?
+        assert ws.exists(".cutfac/renders/${file_key(id)}-${file_key("busy-job")}.stop")?
+        ws.remove_file(".cutfac/renders/${file_key(id)}-${file_key("busy-job")}.stop")?
+    }
+}
+
+test "render_job_json stop during frames leaves the prior master and no scratch" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("cutfac-jobstop-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let base = std.test.TempDir.path(t)
+        let root = std.path.join(base.clone(), "studio")
+        let _ = init_workspace(root, "Render Stop", "claude")?
+        let ws = open_workspace(root)?
+        let (id, _) = create_item(ws, "Stop Film", "", "Hook", "")?
+        let _ = run_tool("ffmpeg", ["-nostdin", "-v", "error", "-f", "lavfi", "-i",
+            "sine=frequency=440:duration=3", ws.checked_path("items/$id/tone.wav")?])?
+        let film = r##"{"version":1,"output":"master.mp4","width":96,"height":64,"fps":{"num":24,"den":1},"music":{"src":"tone.wav","volume":1},"scenes":[{"id":"a","frames":48,"background":"#ff0000","layers":[{"kind":"text","id":"cap","text":"HI","size":20,"color":"#ffffff","x":48,"y":32}]}]}"##
+        let saved = compose_json(ws, id, "{\"film\":$film}")?
+        let rev = std.json.Cursor.new(saved).field("composition")?.field("revision")?.as_str()?
+        let _ = render_job_json(ws, id, "{\"composition\":\"$rev\",\"publish\":true}")?
+        let master = ws.read_bytes("items/$id/master.mp4")?
+
+        let changed = film.replace("#ff0000", "#00ff00")
+        let updated = compose_json(ws, id, "{\"revision\":\"$rev\",\"film\":$changed}")?
+        let next = std.json.Cursor.new(updated).field("composition")?.field("revision")?.as_str()?
+        let state_rel = ".cutfac/renders/${file_key(id)}.json"
+        let state_abs = ws.checked_path(state_rel.clone())?
+        let stop_rel = ".cutfac/renders/${file_key(id)}-${file_key("stopjob")}.stop"
+        let stop_abs = ws.checked_path(stop_rel.clone())?
+        let counter = std.path.join(base.clone(), "scount")
+        std.sys.write_text(counter.clone(), "0")?
+        let stopped = try {
+            let _ = provide { RjStopOnFrames(state_abs.clone(), stop_abs.clone(), counter.clone()) } {
+                render_job_json(ws, id, "{\"composition\":\"$next\",\"publish\":true,\"jobId\":\"stopjob\"}")?
+            }
+            false
+        } catch {
+            MediaError.CommandFailed { tool, message } => tool == "render" && message == "Render cancelled"
+            err => fail err
+        }
+        assert stopped
+        let .Some(view) = render_progress_read(ws, id) else {
+            assert false
+            return
+        }
+        assert view.status == "stopped"
+        assert view.job_id == "stopjob"
+        assert view.ended_ms > 0
+        assert ws.read_bytes("items/$id/master.mp4")? == master
+        let entries = ws.list_dir("items/$id")?
+        for entry in entries {
+            assert !entry.name.starts_with(".render-")
+        }
+    }
+}
+
+test "long films encode each split part in order and reuse every part" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("cutfac-parts-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let base = std.test.TempDir.path(t)
+        let root = std.path.join(base.clone(), "studio")
+        let _ = init_workspace(root, "Parts", "claude")?
+        let ws = open_workspace(root)?
+        let (id, _) = create_item(ws, "Parts Film", "", "Hook", "")?
+        ws.mkdir("items/$id/references")?
+        rj_gen_colors(ws.resolve("items/$id/references/seq.mp4")?)?
+        let film = r##"{"version":1,"output":"master.mp4","width":320,"height":240,"fps":{"num":24,"den":1},"scenes":[{"id":"long","frames":180,"background":"#000000","layers":[],"video":{"src":"references/seq.mp4"}}]}"##
+        let saved = compose_json(ws, id, "{\"film\":$film}")?
+        let rev = std.json.Cursor.new(saved).field("composition")?.field("revision")?.as_str()?
+        let reply = render_job_json(ws, id, "{\"composition\":\"$rev\",\"publish\":true}")?
+        let rc = std.json.Cursor.new(reply)
+        assert rc.field("reuse")?.field("encoded")?.as_u64()? == 180
+        assert rc.field("reuse")?.field("reused")?.as_u64()? == 0
+        let out = rc.field("path")?.as_str()?
+        let probe = probe_media(out.clone())?
+        assert probe.frame_count == 180 && probe.width == 320 && probe.height == 240
+        let entries = ws.list_dir(".cutfac/segments/blood-v1")?
+        let part_files = 0u64
+        for entry in entries {
+            if entry.name.ends_with(".mp4") { part_files += 1 }
+        }
+        assert part_files == 3
+        let raw = std.path.join(base.clone(), "frames.rgb")
+        rt_decode_frames(out.clone(), raw.clone())?
+        let pixels = std.sys.Fs.read(raw)?
+        let stride = 320u64 * 240 * 3
+        assert pixels.len() == stride * 180
+        let (r0, g0, b0) = rt_pixel_rgb(pixels.clone(), 320, 240, 0, 20, 20)
+        assert rt_is_red(r0, g0, b0)
+        let (r59, g59, b59) = rt_pixel_rgb(pixels.clone(), 320, 240, 59, 20, 20)
+        assert rt_is_red(r59, g59, b59)
+        let (r60, g60, b60) = rt_pixel_rgb(pixels.clone(), 320, 240, 60, 20, 20)
+        assert rt_is_green(r60, g60, b60)
+        let (r71, g71, b71) = rt_pixel_rgb(pixels.clone(), 320, 240, 71, 20, 20)
+        assert rt_is_green(r71, g71, b71)
+        let (r72, g72, b72) = rt_pixel_rgb(pixels.clone(), 320, 240, 72, 20, 20)
+        assert rt_is_green(r72, g72, b72)
+        let (r119, g119, b119) = rt_pixel_rgb(pixels.clone(), 320, 240, 119, 20, 20)
+        assert rt_is_green(r119, g119, b119)
+        let (r120, g120, b120) = rt_pixel_rgb(pixels.clone(), 320, 240, 120, 20, 20)
+        assert rt_is_blue(r120, g120, b120)
+        let (r143, g143, b143) = rt_pixel_rgb(pixels.clone(), 320, 240, 143, 20, 20)
+        assert rt_is_blue(r143, g143, b143)
+        let (r144, g144, b144) = rt_pixel_rgb(pixels.clone(), 320, 240, 144, 20, 20)
+        assert rt_is_blue(r144, g144, b144)
+        let (r179, g179, b179) = rt_pixel_rgb(pixels, 320, 240, 179, 20, 20)
+        assert rt_is_blue(r179, g179, b179)
+
+        let warm = render_job_json(ws, id, "{\"composition\":\"$rev\",\"publish\":true}")?
+        let wc = std.json.Cursor.new(warm)
+        assert wc.field("reuse")?.field("encoded")?.as_u64()? == 0
+        assert wc.field("reuse")?.field("reused")?.as_u64()? == 180
+    }
+}
+
+test "pictureParts follows the 3s grid, sparse text edges, and wholeShot rule" {
+    let info = ReFilmInfo { width: 1920, height: 1080, num: 30, den: 1, total: 600, scene_count: 1, output: "x.mp4" }
+    let sparse_film = std.json.Value.parse(r##"{"scenes":[{"id":"s","frames":600,"background":"#000","layers":[{"kind":"text","id":"t","text":"A","from":100,"until":500}],"video":{"src":"a.mp4"}}]}"##)?
+    let sparse = re_picture_parts(sparse_film, info)
+    assert sparse.len() == 6
+    let expected: [u64; 12] = [0, 100, 100, 180, 180, 360, 360, 500, 500, 540, 540, 600]
+    let i = 0u64
+    while i < sparse.len() {
+        assert sparse[i].scene_index == 0
+        assert sparse[i].from == expected[i * 2]
+        assert sparse[i].until == expected[i * 2 + 1]
+        i += 1
+    }
+
+    let grid_film = std.json.Value.parse(r##"{"scenes":[{"id":"s","frames":200,"background":"#000","layers":[],"video":{"src":"a.mp4"}}]}"##)?
+    let info_grid = ReFilmInfo { width: 1920, height: 1080, num: 24, den: 1, total: 200, scene_count: 1, output: "x.mp4" }
+    let grid = re_picture_parts(grid_film, info_grid)
+    assert grid.len() == 3
+    assert grid[0].from == 0 && grid[0].until == 72
+    assert grid[1].from == 72 && grid[1].until == 144
+    assert grid[2].from == 144 && grid[2].until == 200
+
+    let whole_film = std.json.Value.parse(r##"{"scenes":[{"id":"a","frames":150,"background":"#000","layers":[],"video":{"src":"a.mp4"}},{"id":"b","frames":150,"background":"#000","layers":[],"video":{"src":"b.mp4"}}]}"##)?
+    let info_whole = ReFilmInfo { width: 1920, height: 1080, num: 30, den: 1, total: 300, scene_count: 2, output: "x.mp4" }
+    let whole = re_picture_parts(whole_film, info_whole)
+    assert whole.len() == 2
+    assert whole[0].until == 150 && whole[1].until == 150
+    assert whole[1].scene_index == 1
+}

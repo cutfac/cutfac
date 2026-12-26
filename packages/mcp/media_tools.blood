@@ -264,209 +264,6 @@ priv fn mt_new_job_id() -> str needs { std.sys.Clock, std.sys.Process } {
     "$t-$p"
 }
 
-// ---------------------------------------------------------------------------
-// Render state files (.cutfac/renders/<file_key>.json)
-
-@derive(Eq, Show)
-struct mt_RenderJobState {
-    item: str
-    job_id: str
-    command: str
-    cwd: str
-    output: str
-    label: str
-    status: str
-    revision: str
-    digest: str
-    mixed: Option<bool>
-    reuse_raw: str
-    scene_raw: str
-    stage: str
-    done: Option<f64>
-    total: Option<f64>
-    unit: str
-    percent: Option<f64>
-    started_at: u64
-    ended_at: u64
-    code: Option<i64>
-    log: Vec<str>
-    owner: u64
-}
-
-priv fn mt_new_job_state(item: str, command: str, owner: u64, started_at: u64) -> mt_RenderJobState needs { std.sys.Clock, std.sys.Process } {
-    mt_RenderJobState {
-        item: item.clone(),
-        job_id: mt_new_job_id(),
-        command: command.clone(),
-        cwd: "",
-        output: "",
-        label: "",
-        status: "running",
-        revision: "",
-        digest: "",
-        mixed: .None,
-        reuse_raw: "",
-        scene_raw: "",
-        stage: "preparing",
-        done: .None,
-        total: .None,
-        unit: "",
-        percent: .None,
-        started_at,
-        ended_at: 0,
-        code: .None,
-        log: [],
-        owner,
-    }
-}
-
-priv fn mt_render_state_rel(item: str) -> str {
-    "$mt_RENDERS_DIR/${cutfac.core.file_key(item)}.json"
-}
-
-priv fn mt_stop_marker_rel(item: str, job_id: str) -> str {
-    if job_id.is_empty() {
-        "$mt_RENDERS_DIR/${cutfac.core.file_key(item)}.stop"
-    } else {
-        "$mt_RENDERS_DIR/${cutfac.core.file_key(item)}-${cutfac.core.file_key(job_id)}.stop"
-    }
-}
-
-priv fn mt_state_json(s: mt_RenderJobState) -> str {
-    let out = std.bytes.Bytes.with_capacity(512)
-    out.push_str("{\"item\":")
-    out.push_str(mt_jstr(s.item))
-    if !s.job_id.is_empty() {
-        out.push_str(",\"jobId\":")
-        out.push_str(mt_jstr(s.job_id))
-    }
-    out.push_str(",\"command\":")
-    out.push_str(mt_jstr(s.command))
-    out.push_str(",\"cwd\":")
-    out.push_str(mt_jstr(s.cwd))
-    if !s.output.is_empty() {
-        out.push_str(",\"output\":")
-        out.push_str(mt_jstr(s.output))
-    }
-    if !s.label.is_empty() {
-        out.push_str(",\"label\":")
-        out.push_str(mt_jstr(s.label))
-    }
-    out.push_str(",\"status\":")
-    out.push_str(mt_jstr(s.status))
-    if !s.revision.is_empty() {
-        out.push_str(",\"revision\":")
-        out.push_str(mt_jstr(s.revision))
-    }
-    if !s.digest.is_empty() {
-        out.push_str(",\"digest\":")
-        out.push_str(mt_jstr(s.digest))
-    }
-    if s.mixed is .Some(v) {
-        out.push_str(",\"mixed\":")
-        out.push_str(if v { "true" } else { "false" })
-    }
-    if !s.reuse_raw.is_empty() {
-        out.push_str(",\"reuse\":")
-        out.push_str(s.reuse_raw)
-    }
-    if !s.scene_raw.is_empty() {
-        out.push_str(",\"scene\":")
-        out.push_str(s.scene_raw)
-    }
-    out.push_str(",\"progress\":{\"stage\":")
-    out.push_str(mt_jstr(s.stage))
-    if s.done is .Some(d) {
-        out.push_str(",\"done\":")
-        out.push_str(std.json.encode(d))
-    }
-    if s.total is .Some(t) {
-        out.push_str(",\"total\":")
-        out.push_str(std.json.encode(t))
-    }
-    if !s.unit.is_empty() {
-        out.push_str(",\"unit\":")
-        out.push_str(mt_jstr(s.unit))
-    }
-    if s.percent is .Some(p) {
-        out.push_str(",\"percent\":")
-        out.push_str(std.json.encode(p))
-    }
-    out.push_str("},\"startedAt\":")
-    out.push_str(std.text.show(s.started_at))
-    if s.ended_at > 0 {
-        out.push_str(",\"endedAt\":")
-        out.push_str(std.text.show(s.ended_at))
-    }
-    if s.code is .Some(c) {
-        out.push_str(",\"code\":")
-        out.push_str(std.text.show(c))
-    }
-    out.push_str(",\"log\":")
-    mt_push_json_strings(mut out, s.log)
-    out.push_str(",\"owner\":")
-    out.push_str(std.text.show(s.owner))
-    out.push_byte(125)
-    out.to_str() ?? "{}"
-}
-
-// Serialize claims and terminal transitions with publication. Never adopt another
-// writer's receipt, even if the item and composition revision happen to match.
-priv fn mt_write_job_state(ws: cutfac.core.Workspace, s: mt_RenderJobState, expected: str) -> bool needs { std.sys.Fs } {
-    let lock = try { ws.lock_edit()? } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => return false }
-    defer cutfac.core.unlock_edit(move lock)
-    let rel = mt_render_state_rel(s.item)
-    let exists = try { ws.exists(rel)? } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => return false }
-    let prior = if exists {
-        try { ws.read_text(rel)? } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => return false }
-    } else { "" }
-    if s.status == "running" {
-        if exists {
-            let .Some(receipt) = mt_arg_object(prior) else { return false }
-            let status = mt_field_string(prior, "status")
-            if mt_read_opt_u64(receipt, "owner") == 0 || mt_read_opt_u64(receipt, "startedAt") > s.started_at {
-                return false
-            }
-            if mt_field_string(prior, "item") != s.item || mt_field_string(prior, "jobId").is_empty() ||
-                mt_field_string(prior, "jobId") == s.job_id ||
-                (status != "done" && status != "failed" && status != "stopped") {
-                return false
-            }
-        }
-    } else if expected.is_empty() || prior != expected {
-        return false
-    }
-    if s.status == "done" {
-        if mt_has_stop(ws, s.item, s.job_id) { return false }
-        let .Some(info) = mt_live_film_info(ws, s.item) else { return false }
-        if info.revision != s.revision { return false }
-        let .Some(mark) = cutfac.core.film_rev_read_published_for_file(ws, s.item, s.output) else { return false }
-        if mark.revision != s.revision || mark.digest != s.digest { return false }
-        let dir = try { cutfac.core.item_dir(ws, s.item)? } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => return false }
-        let bytes = try { ws.read_bytes("$dir/${s.output}")? } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => return false }
-        if bytes.is_empty() || cutfac.core.film_rev_sha256_vec(bytes) != s.digest { return false }
-    }
-    try {
-        ws.write_text(rel, mt_state_json(s))?
-        true
-    } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => false }
-}
-
-priv fn mt_render_failure(ws: cutfac.core.Workspace, job: mt_RenderJobState, expected: str, message: str, report: bool) -> ToolCallOutcome needs { std.sys.Fs, std.sys.Clock } {
-    let failed = job.clone()
-    let stopped = mt_has_stop(ws, job.item, job.job_id)
-    failed.status = if stopped { "stopped" } else { "failed" }
-    failed.ended_at = mt_now_ms()
-    failed.stage = "encoding"
-    failed.code = .Some(1)
-    failed.log = [message.clone()]
-    if !mt_write_job_state(ws, failed, expected) {
-        return .ToolError { message: "Render receipt changed or could not be written: $message" }
-    }
-    if report || stopped { return .Ok { text: mt_saved_report(failed) } }
-    .ToolError { message: message.clone() }
-}
-
 priv fn mt_gpu_marker(film: str) -> bool {
     let markers: Vec<str> = [
         "\"grade\"",
@@ -493,6 +290,7 @@ priv fn mt_gpu_marker(film: str) -> bool {
     false
 }
 
+
 priv fn mt_live_film_uses_gpu(ws: cutfac.core.Workspace, id: str) -> bool needs { std.sys.Fs } {
     let live = try { cutfac.core.compose_json(ws, id, "{}")? } catch { cutfac.core.CompositionError.InvalidFps { .. } | cutfac.core.CompositionError.InvalidRange { .. } | cutfac.core.CompositionError.SceneNotFound { .. } | cutfac.core.CompositionError.StaleRevision { .. } | cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => return false }
     let comp = match mt_raw_field_any(std.json.Cursor.new(live), "composition") {
@@ -506,12 +304,14 @@ priv fn mt_live_film_uses_gpu(ws: cutfac.core.Workspace, id: str) -> bool needs 
     mt_gpu_marker(film)
 }
 
+
 priv fn mt_read_opt_str(c: std.json.Cursor, key: str) -> str {
     match try { c.opt_str(key)? } catch { std.json.Bad { .. } => .None } {
         .Some(v) => v
         .None => ""
     }
 }
+
 
 priv fn mt_read_opt_u64(c: std.json.Cursor, key: str) -> u64 {
     match try { c.opt_u64(key)? } catch { std.json.Bad { .. } => .None } {
@@ -520,13 +320,9 @@ priv fn mt_read_opt_u64(c: std.json.Cursor, key: str) -> u64 {
     }
 }
 
-priv fn mt_has_stop(ws: cutfac.core.Workspace, item: str, job_id: str) -> bool needs { std.sys.Fs } {
-    try {
-        ws.exists(mt_stop_marker_rel(item, job_id))?
-    } catch {
-        cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => true
-    }
-}
+
+// Render state and stop markers are owned by cutfac.core.render_state and
+// render_job_json; this file only adapts tool arguments and reports.
 
 // ---------------------------------------------------------------------------
 // compose
@@ -916,68 +712,66 @@ priv fn mt_render_next(status: str, output: str) -> str {
     }
 }
 
-priv fn mt_saved_report(s: mt_RenderJobState) -> str needs { std.sys.Clock } {
+priv fn mt_saved_report(
+    view: cutfac.core.RenderProgressView,
+    digest: str,
+    mixed_raw: str,
+    reuse_raw: str,
+    output: str,
+) -> str needs { std.sys.Clock } {
     let out = std.bytes.Bytes.with_capacity(512)
     out.push_str("{\"jobId\":")
-    out.push_str(mt_jstr(s.job_id))
+    out.push_str(mt_jstr(view.job_id))
     out.push_str(",\"status\":")
-    out.push_str(mt_jstr(s.status))
-    if !s.scene_raw.is_empty() {
-        out.push_str(",\"scene\":")
-        out.push_str(s.scene_raw)
-    }
-    if !s.revision.is_empty() {
+    out.push_str(mt_jstr(view.status))
+    if !view.revision.is_empty() {
         out.push_str(",\"revision\":")
-        out.push_str(mt_jstr(s.revision))
+        out.push_str(mt_jstr(view.revision))
     }
-    if !s.digest.is_empty() {
+    if !digest.is_empty() {
         out.push_str(",\"digest\":")
-        out.push_str(mt_jstr(s.digest))
+        out.push_str(mt_jstr(digest))
     }
-    if s.mixed is .Some(v) {
+    if mixed_raw == "true" || mixed_raw == "false" {
         out.push_str(",\"mixed\":")
-        out.push_str(if v { "true" } else { "false" })
+        out.push_str(mixed_raw)
     }
-    if !s.reuse_raw.is_empty() {
+    if !reuse_raw.is_empty() && reuse_raw != "null" {
         out.push_str(",\"reuse\":")
-        out.push_str(s.reuse_raw)
+        out.push_str(reuse_raw)
     }
     out.push_str(",\"stage\":")
-    out.push_str(mt_jstr(s.stage))
-    if s.percent is .Some(p) {
+    out.push_str(mt_jstr(view.stage))
+    if view.percent >= 0.0 {
         out.push_str(",\"percent\":")
-        out.push_str(std.text.show(std.f64.round(p * 100.0).to_u64()))
+        out.push_str(std.text.show(std.f64.round(view.percent * 100.0).to_u64()))
     }
-    if s.done is .Some(d) {
+    if view.total > 0 || view.done > 0 {
         out.push_str(",\"done\":")
-        out.push_str(std.json.encode(d))
-    }
-    if s.total is .Some(t) {
+        out.push_str(std.text.show(view.done))
         out.push_str(",\"total\":")
-        out.push_str(std.json.encode(t))
-    }
-    if !s.unit.is_empty() {
-        out.push_str(",\"unit\":")
-        out.push_str(mt_jstr(s.unit))
+        out.push_str(std.text.show(view.total))
+        out.push_str(",\"unit\":\"frames\"")
     }
     let now = mt_now_ms()
-    let ended = if s.ended_at > 0 { s.ended_at } else { now }
-    let ms = if ended > s.started_at { ended - s.started_at } else { 0 }
+    let ended = if view.ended_ms > 0 { view.ended_ms } else { now }
+    let ms = if ended > view.started_ms { ended - view.started_ms } else { 0 }
     out.push_str(",\"seconds\":")
     out.push_str(std.text.show((ms + 500) / 1000))
-    if s.code is .Some(c) {
-        out.push_str(",\"code\":")
-        out.push_str(std.text.show(c))
+    if view.status == "done" {
+        out.push_str(",\"code\":0")
+    } else if view.status == "failed" {
+        out.push_str(",\"code\":1")
     }
-    if !s.output.is_empty() {
+    if !output.is_empty() {
         out.push_str(",\"output\":")
-        out.push_str(mt_jstr(s.output))
+        out.push_str(mt_jstr(output))
     }
     out.push_str(",\"log\":")
-    let logs = if s.status == "failed" { s.log.clone() } else { mt_tail_vec(s.log.clone(), 5) }
+    let logs = if view.status == "failed" { view.log.clone() } else { mt_tail_vec(view.log.clone(), 5) }
     mt_push_json_strings(mut out, logs)
     out.push_str(",\"next\":")
-    out.push_str(mt_jstr(mt_render_next(s.status, s.output)))
+    out.push_str(mt_jstr(mt_render_next(view.status, output)))
     out.push_byte(125)
     out.to_str() ?? "{}"
 }
@@ -990,6 +784,20 @@ priv fn mt_exit_code(ex: std.sys.Exit) -> i64 {
     }
 }
 
+
+priv fn mt_render_report_from_state(
+    ws: cutfac.core.Workspace,
+    id: str,
+    digest: str,
+    mixed_raw: str,
+    reuse_raw: str,
+    output: str,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let .Some(view) = cutfac.core.render_progress_read(ws, id) else {
+        return .None
+    }
+    .Some(mt_saved_report(view, digest, mixed_raw, reuse_raw, output))
+}
 
 priv fn mt_render_composition(
     ws: cutfac.core.Workspace,
@@ -1014,19 +822,12 @@ priv fn mt_render_composition(
         }
         .None => ()
     }
-    let started = mt_now_ms()
-    let owner = std.sys.Process.pid().to_u64()
-    let job = mt_new_job_state(id.clone(), mt_COMPOSITION_RENDER_COMMAND, owner, started)
-    job.revision = revision.clone()
-    if label is .Some(v) {
-        job.label = v.clone()
-    }
     if range_raw.is_none() && publish.is_none() && mt_live_film_uses_gpu(ws, id.clone()) {
         return .InvalidArgs {
             message: "Set publish: true to export the full GPU film, or pass a range for review.",
         }
     }
-    let .Some(live) = mt_live_film_info(ws, id) else {
+    let .Some(live) = mt_live_film_info(ws, id.clone()) else {
         return .ToolError { message: "Save a readable composition before rendering." }
     }
     if live.revision != revision || !mt_hex64_ok(revision) {
@@ -1041,19 +842,13 @@ priv fn mt_render_composition(
     } else { live.output.clone() }
     let item_dir = try { cutfac.core.item_dir(ws, id)? } catch { e => return .ToolError { message: mt_ws_err(e) } }
     let expected_path = try { ws.resolve("$item_dir/$expected_file")? } catch { e => return .ToolError { message: mt_ws_err(e) } }
-    let running = mt_state_json(job)
-    if !mt_write_job_state(ws, job, "") {
-        return .ToolError { message: "Render state is busy, invalid or could not be written." }
-    }
-    if mt_has_stop(ws, id, job.job_id) {
-        return mt_render_failure(ws, job, running, "Render stopped before encoding.", true)
-    }
 
+    let job_id = cutfac.core.render_new_job_id()
     let req = std.bytes.Bytes.with_capacity(192)
     req.push_str("{\"composition\":")
     req.push_str(mt_jstr(revision))
     req.push_str(",\"jobId\":")
-    req.push_str(mt_jstr(job.job_id))
+    req.push_str(mt_jstr(job_id))
     if range_raw is .Some(rr) {
         req.push_str(",\"range\":")
         req.push_str(rr)
@@ -1066,23 +861,74 @@ priv fn mt_render_composition(
         req.push_str(",\"publish\":")
         req.push_str(if p { "true" } else { "false" })
     }
+    if label is .Some(l) {
+        req.push_str(",\"label\":")
+        req.push_str(mt_jstr(l))
+    }
     req.push_byte(125)
     let req_text = req.to_str() ?? "{}"
 
     let resp = try {
-        cutfac.core.render_json(ws, id.clone(), req_text)?
+        cutfac.core.render_job_json(ws, id.clone(), req_text)?
     } catch {
-        cutfac.core.MediaError.ToolUnavailable { tool } => return mt_render_failure(ws, job, running, "Required media tool not available: $tool", true)
-        cutfac.core.MediaError.CommandFailed { tool, message } => return mt_render_failure(ws, job, running, "$tool failed: $message", true)
-        cutfac.core.MediaError.ParseFailed { message } => return mt_render_failure(ws, job, running, "Media parse error: $message", true)
+        cutfac.core.MediaError.ToolUnavailable { tool } => {
+            let message = "Required media tool not available: $tool"
+            match mt_render_report_from_state(ws, id.clone(), "", "", "", expected_file.clone()) {
+                .Some(text) => return .Ok { text }
+                .None => return .ToolError { message }
+            }
+        }
+        cutfac.core.MediaError.CommandFailed { tool, message } => {
+            let detail = "$tool failed: $message"
+            match mt_render_report_from_state(ws, id.clone(), "", "", "", expected_file.clone()) {
+                .Some(text) => return .Ok { text }
+                .None => return .ToolError { message: detail }
+            }
+        }
+        cutfac.core.MediaError.ParseFailed { message } => {
+            let detail = "Media parse error: $message"
+            match mt_render_report_from_state(ws, id.clone(), "", "", "", expected_file.clone()) {
+                .Some(text) => return .Ok { text }
+                .None => return .ToolError { message: detail }
+            }
+        }
         cutfac.core.WorkspaceError.NotFound { message }
         | cutfac.core.WorkspaceError.InvalidConfig { message }
-        | cutfac.core.WorkspaceError.Io { message } => return mt_render_failure(ws, job, running, message, false)
-        cutfac.core.WorkspaceError.PathEscape { path } => return mt_render_failure(ws, job, running, "Path escapes workspace root: $path", false)
-        cutfac.core.CompositionError.InvalidFps { fps } => return mt_render_failure(ws, job, running, "Invalid composition fps: $fps", false)
-        cutfac.core.CompositionError.InvalidRange { from, until } => return mt_render_failure(ws, job, running, "Invalid composition range: $from..$until", false)
-        cutfac.core.CompositionError.SceneNotFound { id } => return mt_render_failure(ws, job, running, "Scene not found: $id", false)
-        cutfac.core.CompositionError.StaleRevision { expected, actual } => return mt_render_failure(ws, job, running, "Stale composition revision: expected '$expected', actual '$actual'", false)
+        | cutfac.core.WorkspaceError.Io { message } => {
+            match mt_render_report_from_state(ws, id.clone(), "", "", "", expected_file.clone()) {
+                .Some(text) => {
+                    if cutfac.core.render_progress_read(ws, id.clone()) is .Some(view) {
+                        if view.status == "stopped" { return .Ok { text } }
+                    }
+                }
+                .None => ()
+            }
+            return .ToolError { message }
+        }
+        cutfac.core.WorkspaceError.PathEscape { path } => {
+            let detail = "Path escapes workspace root: $path"
+            match mt_render_report_from_state(ws, id.clone(), "", "", "", expected_file.clone()) {
+                .Some(text) => {
+                    if cutfac.core.render_progress_read(ws, id.clone()) is .Some(view) {
+                        if view.status == "stopped" { return .Ok { text } }
+                    }
+                }
+                .None => ()
+            }
+            return .ToolError { message: detail }
+        }
+        cutfac.core.CompositionError.InvalidFps { fps } => {
+            return .ToolError { message: "Invalid composition fps: $fps" }
+        }
+        cutfac.core.CompositionError.InvalidRange { from, until } => {
+            return .ToolError { message: "Invalid composition range: $from..$until" }
+        }
+        cutfac.core.CompositionError.SceneNotFound { id: scene_id } => {
+            return .ToolError { message: "Scene not found: $scene_id" }
+        }
+        cutfac.core.CompositionError.StaleRevision { expected, actual } => {
+            return .ToolError { message: "Stale composition revision: expected '$expected', actual '$actual'" }
+        }
     }
 
     let path = mt_field_string(resp, "path")
@@ -1091,34 +937,13 @@ priv fn mt_render_composition(
     let digest = mt_field_string(resp, "digest")
     let mixed = mt_field_raw_or_empty(resp, "mixed")
     let reuse_raw = mt_field_raw_or_empty(resp, "reuse")
-    let scene_raw = mt_field_raw_or_empty(resp, "scene")
-    if mt_has_stop(ws, id, job.job_id) {
-        return mt_render_failure(ws, job, running, "Render stopped by request; do not claim delivery.", true)
-    }
     if file != expected_file || path != expected_path || rev_out != revision || !mt_hex64_ok(digest) {
-        return mt_render_failure(ws, job, running, "Missing or mismatched render evidence.", false)
+        return .ToolError { message: "Missing or mismatched render evidence." }
     }
-    let original = job.clone()
-    job.status = "done"
-    job.ended_at = mt_now_ms()
-    job.stage = "encoding"
-    job.percent = .Some(1.0)
-    job.code = .Some(0)
-    job.output = file.clone()
-    job.digest = digest
-    if mixed == "true" || mixed == "false" {
-        job.mixed = .Some(mixed == "true")
+    match mt_render_report_from_state(ws, id, digest, mixed, reuse_raw, file) {
+        .Some(text) => .Ok { text }
+        .None => .ToolError { message: "Render state is missing." }
     }
-    if !reuse_raw.is_empty() && reuse_raw != "null" {
-        job.reuse_raw = reuse_raw
-    }
-    if !scene_raw.is_empty() && scene_raw != "null" {
-        job.scene_raw = scene_raw
-    }
-    if !mt_write_job_state(ws, job, running) {
-        return mt_render_failure(ws, original, running, "Render evidence changed or could not be verified and recorded.", false)
-    }
-    .Ok { text: mt_saved_report(job) }
 }
 
 priv fn mt_render_call(
