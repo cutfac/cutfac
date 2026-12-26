@@ -42,6 +42,24 @@ pub struct ChatState {
     pub more_open: bool = false
     pub model: str = ""
     pub effort: str = ""
+    /// Resolved model/effort catalogs and picks per agent (settings_agent_model_pick).
+    pub model_picks: Vec<AgentModelPick> = []
+    /// Model and effort picker popovers over the composer.
+    pub model_menu: bool = false
+    pub effort_menu: bool = false
+    pub model_tab: str = ""
+    /// Run ids whose step list is expanded (RunReport "Show all steps").
+    pub expanded_steps: Vec<str> = []
+    /// Selection pill's "···" clip-actions menu, and the selection signature it opened for.
+    pub pill_menu: bool = false
+    pub pill_menu_sig: str = ""
+    /// Shell toast owned by shell_chrome (export saved, ...).
+    pub toast: ShellToast = ShellToast {}
+    /// Multi-line SharedDocument editors: composer, Details hook/notes, agent answer.
+    pub composer_area: Option<TextArea> = .None
+    pub details_hook_area: Option<TextArea> = .None
+    pub details_notes_area: Option<TextArea> = .None
+    pub answer_area: Option<TextArea> = .None
     pub agent_update: str = ""
     pub agent_update_dismissed: bool = false
     pub draft: str = ""
@@ -122,6 +140,8 @@ pub enum ChatMsg {
     Continue
     Approve(str)
     Restore(str)
+    AskAgain(str)
+    ToggleSteps(str)
     Compare(str)
     CloseCompare
     PreviewVariant(str, str)
@@ -147,6 +167,15 @@ pub enum ChatMsg {
     ClearTarget
     ToggleMore
     SetEffort(u8)
+    SetAgentChoice(str)
+    ToggleModelMenu
+    SetModelTab(str)
+    SetModel(str)
+    ToggleEffortMenu
+    SetEffortValue(str)
+    TogglePillMenu
+    OpenCanvas
+    Area(u8, TextAreaOp)
     Grip
     DismissAgentUpdate
     UpdateAgent
@@ -446,9 +475,13 @@ priv fn chat_feedback_status_label(ko: bool, fb: cutfac.core.Feedback) -> str {
             "approved" => {
                 let picked = fb.variants_picked.clone()
                 if picked.is_empty() {
-                    tr(ko, "Kept", "유지됨")
+                    if fb.variants_saved.is_empty() {
+                        tr(ko, "Kept", "유지됨")
+                    } else {
+                        tr(ko, "Kept none", "선택 없음")
+                    }
                 } else {
-                    tr(ko, "Kept $picked", "$picked 선택됨")
+                    tr(ko, "Kept “$picked”", "“$picked” 선택됨")
                 }
             }
             "restored" => tr(ko, "Rolled back", "되돌림"),
@@ -1658,6 +1691,135 @@ priv fn chat_details_remove_source(ws: cutfac.core.Workspace, mut s: StudioState
     }
 }
 
+fn ta_opt_sync(move slot: Option<TextArea>, key: str, text: str) -> Option<TextArea> {
+    match slot {
+        .Some(a) => {
+            if a.text != text { text_area_reset(mut a, text.clone()) }
+            .Some(a)
+        }
+        .None => text_area_new(key, text.clone()),
+    }
+}
+
+pub fn ta_push_op(move slot: Option<TextArea>, move op: TextAreaOp) -> Option<TextArea> {
+    match slot {
+        .Some(a) => {
+            a.ops.push(op)
+            .Some(a)
+        }
+        .None => .None,
+    }
+}
+
+/// Keep the four SharedDocument editors in sync with the plain state fields (which external code
+/// and tests still write) and create them on first use.
+pub fn chat_areas_normalize(mut s: StudioState) {
+    let draft = s.chat.draft.clone()
+    s.chat.composer_area = ta_opt_sync(move s.chat.composer_area, "chat-textarea-composer", draft)
+    let hook = s.chat.details_hook.clone()
+    s.chat.details_hook_area = ta_opt_sync(move s.chat.details_hook_area, "chat-textarea-hook", hook)
+    let notes = s.chat.details_notes.clone()
+    s.chat.details_notes_area = ta_opt_sync(move s.chat.details_notes_area, "chat-textarea-notes", notes)
+    let answer = s.chat.answer_draft.clone()
+    s.chat.answer_area = ta_opt_sync(move s.chat.answer_area, "chat-textarea-answer", answer)
+}
+
+/// Apply every editor's queued ops against the live main-window Scene, write the resulting text
+/// back to the chat state, and persist the draft. Run after `studio_turn` in app.blood.
+pub fn chat_text_areas_apply(
+    mut r: ui.app.Runner<StudioWin, StudioMsg>,
+    ws: cutfac.core.Workspace,
+    mut s: StudioState,
+) needs { std.sys.Fs, std.sys.Clock, ui.WindowHost } {
+    let changed = false
+    let details_blurred = false
+    let .Some(ix) = r.find_slot(StudioWin.Main) else { return }
+    {
+        let leased = r.take_slot(ix)
+        if move leased is .Some(slot) {
+            defer r.restore_slot(ix, move slot)
+            let clip = slot.sh.clipboard_read() ?? ""
+            // 0 composer
+            let slot0 = std.mem.replace(mut s.chat.composer_area, .None)
+            if slot0 is .Some(a) {
+                if a.ops.len() > 0u64 {
+                    let out = text_area_apply(mut a, mut slot.session.scene, clip.clone())
+                    if !out.is_empty() { let _ = slot.sh.clipboard_write(out) }
+                    changed = true
+                }
+                s.chat.composer_area = .Some(a)
+            }
+            let slot1 = std.mem.replace(mut s.chat.details_hook_area, .None)
+            if slot1 is .Some(a) {
+                if a.ops.len() > 0u64 {
+                    if ta_ops_has_blur(a.ops.clone()) { details_blurred = true }
+                    let out = text_area_apply(mut a, mut slot.session.scene, clip.clone())
+                    if !out.is_empty() { let _ = slot.sh.clipboard_write(out) }
+                    changed = true
+                }
+                s.chat.details_hook_area = .Some(a)
+            }
+            let slot2 = std.mem.replace(mut s.chat.details_notes_area, .None)
+            if slot2 is .Some(a) {
+                if a.ops.len() > 0u64 {
+                    if ta_ops_has_blur(a.ops.clone()) { details_blurred = true }
+                    let out = text_area_apply(mut a, mut slot.session.scene, clip.clone())
+                    if !out.is_empty() { let _ = slot.sh.clipboard_write(out) }
+                    changed = true
+                }
+                s.chat.details_notes_area = .Some(a)
+            }
+            let slot3 = std.mem.replace(mut s.chat.answer_area, .None)
+            if slot3 is .Some(a) {
+                if a.ops.len() > 0u64 {
+                    let out = text_area_apply(mut a, mut slot.session.scene, clip.clone())
+                    if !out.is_empty() { let _ = slot.sh.clipboard_write(out) }
+                    changed = true
+                }
+                s.chat.answer_area = .Some(a)
+            }
+        }
+    }
+    if !changed { return }
+    // Write edited text back into the plain fields; details mark dirty against disk.
+    let draft_new = match s.chat.composer_area { .Some(a) => a.text.clone(), .None => s.chat.draft.clone() }
+    if draft_new != s.chat.draft {
+        s.chat.draft = draft_new.clone()
+        let _ = chat_commit_draft(ws, mut s, draft_new, .None)
+    }
+    let hook_new = match s.chat.details_hook_area { .Some(a) => a.text.clone(), .None => s.chat.details_hook.clone() }
+    if hook_new != s.chat.details_hook {
+        if !s.chat.details_hook_dirty { s.chat.details_hook_base = chat_disk_field_value(ws, s, 1u8) }
+        s.chat.details_hook = hook_new
+        s.chat.details_hook_dirty = true
+    }
+    let notes_new = match s.chat.details_notes_area { .Some(a) => a.text.clone(), .None => s.chat.details_notes.clone() }
+    if notes_new != s.chat.details_notes {
+        if !s.chat.details_notes_dirty { s.chat.details_notes_base = chat_disk_field_value(ws, s, 2u8) }
+        s.chat.details_notes = notes_new
+        s.chat.details_notes_dirty = true
+    }
+    let answer_new = match s.chat.answer_area { .Some(a) => a.text.clone(), .None => s.chat.answer_draft.clone() }
+    if answer_new != s.chat.answer_draft { s.chat.answer_draft = answer_new }
+    s.chat.composer_focus = match s.chat.composer_area { .Some(a) => a.focused, .None => s.chat.composer_focus }
+    if s.chat.details_hook_area is .Some(a) {
+        if a.focused { s.chat.details_focus = 1u8 }
+    }
+    if s.chat.details_notes_area is .Some(a) {
+        if a.focused { s.chat.details_focus = 2u8 }
+    }
+    s.chat.answer_focus = match s.chat.answer_area { .Some(a) => a.focused, .None => s.chat.answer_focus }
+    if details_blurred { chat_details_commit(ws, mut s) }
+    r.invalidate(StudioWin.Main)
+}
+
+fn ta_ops_has_blur(ops: Vec<TextAreaOp>) -> bool {
+    for op in ops {
+        if op is .Blur { return true }
+    }
+    false
+}
+
 pub fn load_chat(
     ws: cutfac.core.Workspace,
     mut s: StudioState,
@@ -1695,6 +1857,7 @@ pub fn load_chat(
         s.chat = move next
         if id.is_empty() {
             chat_details_sync(mut s)
+            chat_areas_normalize(mut s)
             return
         }
         if chat_read_disk_draft(ws, id) is .Some(disk) {
@@ -1718,6 +1881,7 @@ pub fn load_chat(
     } else {
         if id.is_empty() {
             chat_details_sync(mut s)
+            chat_areas_normalize(mut s)
             return
         }
         // Reconcile a draft changed by another window without clobbering local unsaved text.
@@ -1768,6 +1932,7 @@ pub fn load_chat(
         }
     }
     chat_details_sync(mut s)
+    chat_areas_normalize(mut s)
 }
 
 /// Runner lifetime belongs to the workspace, not the selected stream. Only the
@@ -2658,8 +2823,34 @@ pub fn on_chat(
             s.chat.answer_draft = text
             s.chat.error = ""
         }
+        .SetAgentChoice(choice) => {
+            s.chat.agent = choice.clone()
+            s.chat.model_menu = false
+            s.chat.effort_menu = false
+            s.chat.more_open = false
+            s.chat.error = ""
+            s.chat.notice = ""
+            if choice == "queue" {
+                s.chat.model = ""
+                s.chat.effort = ""
+            } else {
+                let known = false
+                for p in s.chat.model_picks {
+                    if p.agent == choice { known = true }
+                }
+                if known {
+                    chat_model_sync(mut s)
+                } else {
+                    s.chat.model = ""
+                    s.chat.effort = ""
+                }
+            }
+        }
         .SetAgent(ix) => {
             s.chat.agent = chat_agent_from_index(ix)
+            if s.chat.agent != "queue" { chat_model_sync(mut s) }
+            s.chat.model_menu = false
+            s.chat.effort_menu = false
             s.chat.more_open = false
             s.chat.error = ""
             s.chat.notice = ""
@@ -2772,14 +2963,97 @@ pub fn on_chat(
             s.chat.error = ""
         }
         .SetEffort(ix) => {
-            s.chat.effort = match ix {
+            let value = match ix {
                 1u8 => "low"
                 2u8 => "medium"
                 3u8 => "high"
                 _ => ""
             }
+            chat_set_effort_value(mut s, value)
+            chat_model_picks_save(ws, mut s)
             s.chat.error = ""
             s.chat.notice = ""
+        }
+        .ToggleModelMenu => {
+            s.chat.model_menu = !s.chat.model_menu
+            s.chat.effort_menu = false
+            s.chat.more_open = false
+            s.chat.pill_menu = false
+            let cur = s.chat.agent.trim().clone()
+            s.chat.model_tab = if cur == "queue" || cur.is_empty() { "claude" } else { cur }
+            s.chat.error = ""
+        }
+        .SetModelTab(tab) => {
+            s.chat.model_tab = tab
+            s.chat.error = ""
+        }
+        .SetModel(id) => {
+            chat_pick_model_option(mut s, id)
+            chat_model_picks_save(ws, mut s)
+            s.chat.model_menu = false
+            s.chat.error = ""
+            s.chat.notice = ""
+        }
+        .ToggleEffortMenu => {
+            s.chat.effort_menu = !s.chat.effort_menu
+            s.chat.model_menu = false
+            s.chat.more_open = false
+            s.chat.pill_menu = false
+            s.chat.error = ""
+        }
+        .SetEffortValue(value) => {
+            chat_set_effort_value(mut s, value)
+            chat_model_picks_save(ws, mut s)
+            s.chat.effort_menu = false
+            s.chat.error = ""
+            s.chat.notice = ""
+        }
+        .TogglePillMenu => {
+            s.chat.pill_menu = !s.chat.pill_menu
+            s.chat.model_menu = false
+            s.chat.effort_menu = false
+            s.chat.more_open = false
+            s.chat.pill_menu_sig = chat_selection_sig(s)
+            s.chat.error = ""
+        }
+        .OpenCanvas => {
+            s.chat.pill_menu = false
+            match chat_open_canvas_target(s) {
+                .Some(target) => {
+                    if !target.version.is_empty() && s.story.current_version != target.version {
+                        on_story(ws, mut s, .SelectVersion(target.version.clone()))
+                    }
+                    s.story.selection = target.cuts.clone()
+                    s.story.sel_menu = false
+                    story_refresh_selection(mut s.story)
+                    s.active_tab = .Storyboard
+                    s.chat.error = ""
+                }
+                .None => {
+                    s.chat.error = tr(s.ko, "This part is not from a storyboard plan.", "이 구간은 스토리보드 계획에서 만든 컷이 아닙니다.")
+                }
+            }
+        }
+        .Area(which, op) => {
+            let inner_op = match op.clone() {
+                .OnField(_, inner) => inner,
+                other => other
+            }
+            if inner_op is .Focus(_) || inner_op is .PointerDown(_, _) {
+                if which == 0u8 { s.chat.composer_focus = true }
+                else if which == 1u8 || which == 2u8 { s.chat.details_focus = which }
+                else if which == 3u8 { s.chat.answer_focus = true }
+            } else if inner_op is .Blur {
+                if which == 0u8 { s.chat.composer_focus = false }
+                else if which == 1u8 || which == 2u8 {
+                    if s.chat.details_focus == which { s.chat.details_focus = 0u8 }
+                } else if which == 3u8 { s.chat.answer_focus = false }
+            }
+            if which == 0u8 { s.chat.composer_area = ta_push_op(move s.chat.composer_area, move op) }
+            else if which == 1u8 { s.chat.details_hook_area = ta_push_op(move s.chat.details_hook_area, move op) }
+            else if which == 2u8 { s.chat.details_notes_area = ta_push_op(move s.chat.details_notes_area, move op) }
+            else if which == 3u8 { s.chat.answer_area = ta_push_op(move s.chat.answer_area, move op) }
+            s.chat.error = ""
         }
         .Grip => {
             s.status_banner = tr(s.ko, "Chat panel is docked on the right.", "채팅 패널은 오른쪽에 고정되어 있습니다.")
@@ -2864,6 +3138,35 @@ pub fn on_chat(
         .Continue => chat_continue_action(ws, mut s)
         .Approve(fid) => chat_review_action(ws, mut s, fid, "approved", "", "")
         .Restore(fid) => chat_review_action(ws, mut s, fid, "restored", "", "")
+        .AskAgain(fid) => {
+            match chat_find_feedback(s, fid.clone()) {
+                .Some(fb) => {
+                    s.range_start = fb.timecode
+                    s.range_end = fb.end
+                    s.r#region = fb.r#region
+                    s.chat.draft = ""
+                    s.chat.pill_menu = false
+                    s.chat.error = ""
+                    s.chat.notice = tr(s.ko, "Pointing at the same part. Type your request.", "같은 구간을 가리키고 있어요. 요청을 입력하세요.")
+                }
+                .None => {
+                    chat_fail(mut s, tr(s.ko, "That request is no longer there.", "해당 요청이 더 이상 없습니다."))
+                }
+            }
+        }
+        .ToggleSteps(run_id) => {
+            let idx = -1i64
+            let i = 0u64
+            while i < s.chat.expanded_steps.len() {
+                if s.chat.expanded_steps[i] == run_id { idx = i.to_i64() }
+                i += 1u64
+            }
+            if idx >= 0 {
+                let _ = try { let _ = s.chat.expanded_steps.remove(idx.to_u64())?; true } catch { std.NotFound { .. } => false }
+            } else {
+                s.chat.expanded_steps.push(run_id.clone())
+            }
+        }
         .Compare(fid) => {
             s.chat.selected_feedback = fid.clone()
             if s.chat.compare_feedback == fid {
@@ -2888,6 +3191,7 @@ pub fn on_chat(
         .RestoreVersion(vid) => chat_restore_version_action(ws, mut s, vid)
         .Refresh => chat_refresh_action(ws, mut s)
     }
+    chat_areas_normalize(mut s)
 }
 
 // ---------------------------------------------------------------------------
@@ -3026,6 +3330,50 @@ priv fn chat_selection_label(s: StudioState) -> str {
     std.text.join(parts, " · ")
 }
 
+/// Selection identity the pill's "···" menu was opened for (hides it once the selection changes).
+pub fn chat_selection_sig(s: StudioState) -> str {
+    let a = if s.range_start >= 0.0 { "${s.range_start}" } else { "" }
+    let b = if s.range_end >= 0.0 { "${s.range_end}" } else { "" }
+    "$a|$b|${s.edit.revision}"
+}
+
+pub struct ChatCanvasTarget {
+    pub version: str = ""
+    pub cuts: Vec<str> = []
+}
+
+/// The storyboard plan version and cut ids the selected part came from (cut-canvas.ts
+/// selectedCutCanvasOpen): none while an edit, caption, preview/compare or merge locks the editor,
+/// and none unless the target overlaps at least one cut of a board version.
+pub fn chat_open_canvas_target(s: StudioState) -> Option<ChatCanvasTarget> {
+    if chat_caption_editing(s) || !s.chat.preview_feedback.is_empty() || !s.chat.compare_feedback.is_empty() {
+        return .None
+    }
+    if s.edit.preview_status == "running" || s.story.versions.is_empty() { return .None }
+    let board_version: Option<StoryVersionView> = .None
+    for v in s.story.versions {
+        if !v.active && v.kind == "board" && v.cuts.len() > 0u64 && board_version is .None {
+            board_version = .Some(v.clone())
+        }
+        if v.active && (v.kind == "board" || v.cuts.len() > 0u64) && v.cuts.len() > 0u64 {
+            board_version = .Some(v.clone())
+        }
+    }
+    let .Some(ver) = board_version else { return .None }
+    let picked: Vec<str> = []
+    let has_range = s.range_start >= 0.0 && s.range_end > s.range_start
+    let cursor = 0.0
+    for cut in ver.cuts {
+        let a = cursor
+        let b = cursor + cut.seconds
+        cursor = b
+        let hit = !has_range || (b > s.range_start && a < s.range_end)
+        if hit && cut.id != "" { picked.push(cut.id.clone()) }
+    }
+    if picked.is_empty() { return .None }
+    .Some(ChatCanvasTarget { version: ver.id.clone(), cuts: picked.clone() })
+}
+
 /// 0 new (no media), 1 box, 2 range, 3 whole.
 priv fn chat_scope(s: StudioState) -> u8 {
     if !chat_has_content(s) {
@@ -3112,16 +3460,148 @@ priv fn chat_effort_next_index(value: str) -> u8 {
     }
 }
 
-priv fn chat_model_label(s: StudioState) -> str {
+/// The resolved model/effort picker data for `agent`, when it was loaded.
+pub fn chat_agent_model_pick(s: StudioState, agent: str) -> Option<AgentModelPick> {
+    let i = 0u64
+    while i < s.chat.model_picks.len() {
+        if s.chat.model_picks[i].agent == agent {
+            return .Some(s.chat.model_picks[i].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn chat_model_picks_save(ws: cutfac.core.Workspace, mut s: StudioState) needs { std.sys.Fs } {
+    let prefs: Vec<ChatModelPref> = []
+    for p in s.chat.model_picks {
+        prefs.push(ChatModelPref { agent: p.agent.clone(), model: p.model.clone(), effort: p.effort.clone() })
+    }
+    if board_chat_picks_write(ws, prefs) is .Some(err) {
+        s.status_banner = tr(s.ko, "Could not save model preferences: $err", "모델 환경설정을 저장하지 못했습니다: $err")
+    }
+}
+
+/// Copy the active agent's resolved model and effort into the request fields.
+pub fn chat_model_sync(mut s: StudioState) {
+    let agent = if s.chat.agent.trim().is_empty() { "claude" } else { s.chat.agent.trim().clone() }
+    match chat_agent_model_pick(s, agent) {
+        .Some(p) => {
+            s.chat.model = p.model.clone()
+            s.chat.effort = p.effort.clone()
+        }
+        .None => {}
+    }
+}
+
+priv fn chat_model_options(s: StudioState) -> Vec<AgentModelOption> {
+    let agent = s.chat.agent.trim().clone()
+    match chat_agent_model_pick(s, agent) {
+        .Some(p) => p.models,
+        .None => []
+    }
+}
+
+priv fn chat_model_efforts(s: StudioState) -> Vec<str> {
+    let agent = s.chat.agent.trim().clone()
+    match chat_agent_model_pick(s, agent) {
+        .Some(p) => p.efforts,
+        .None => []
+    }
+}
+
+priv fn chat_pick_model_option(mut s: StudioState, id: str) {
+    let agent = s.chat.agent.trim().clone()
+    let i = 0u64
+    while i < s.chat.model_picks.len() {
+        if s.chat.model_picks[i].agent == agent {
+            let p = s.chat.model_picks[i].clone()
+            p.model = id.clone()
+            let next_efforts: Vec<str> = []
+            let j = 0u64
+            while j < p.models.len() {
+                if p.models[j].id == id {
+                    next_efforts = p.models[j].efforts.clone()
+                }
+                j += 1u64
+            }
+            if p.models.len() > 0u64 {
+                p.efforts = next_efforts.clone()
+            }
+            let still = p.efforts.contains(p.effort.clone())
+            if !still {
+                p.effort = sa_pick_default_effort_ui(p.efforts.clone(), "")
+            }
+            s.chat.model_picks[i] = move p
+            chat_model_sync(mut s)
+            return
+        }
+        i += 1u64
+    }
+    s.chat.model = id.clone()
+}
+
+pub fn sa_pick_default_effort_ui(efforts: Vec<str>, own: str) -> str {
+    for e in efforts {
+        if e == "medium" { return e.clone() }
+    }
+    for e in efforts {
+        if !own.is_empty() && e == own { return e.clone() }
+    }
+    let n = efforts.len()
+    if n == 0u64 { return "" }
+    efforts[n / 2u64].clone()
+}
+
+priv fn chat_set_effort_value(mut s: StudioState, value: str) {
+    let agent = s.chat.agent.trim().clone()
+    let i = 0u64
+    while i < s.chat.model_picks.len() {
+        if s.chat.model_picks[i].agent == agent {
+            let p = s.chat.model_picks[i].clone()
+            p.effort = value.clone()
+            s.chat.model_picks[i] = move p
+            chat_model_sync(mut s)
+            return
+        }
+        i += 1u64
+    }
+    s.chat.effort = value.clone()
+}
+
+pub fn chat_model_label(s: StudioState) -> str {
     let choice = s.chat.agent.trim().clone()
     if choice == "queue" {
-        return tr(s.ko, "Queue", "대기열")
+        return tr(s.ko, "Copy prompt", "프롬프트 복사")
+    }
+    match chat_agent_model_pick(s, choice) {
+        .Some(p) => {
+            if !p.model.is_empty() {
+                for m in p.models {
+                    if m.id == p.model { return chat_truncate(m.label, 24u64) }
+                }
+                return chat_truncate(p.model.clone(), 24u64)
+            }
+            if !p.default_model.is_empty() {
+                return chat_truncate(p.default_model.clone(), 24u64)
+            }
+            return tr(s.ko, "Default model", "기본 모델")
+        }
+        .None => {}
     }
     let model = s.chat.model.trim().clone()
     if !model.is_empty() {
         return chat_truncate(model, 24u64)
     }
     tr(s.ko, "Default model", "기본 모델")
+}
+
+pub fn chat_effort_shown(s: StudioState) -> str {
+    let agent = s.chat.agent.trim().clone()
+    match chat_agent_model_pick(s, agent) {
+        .Some(p) => chat_effort_label(s.ko, p.effort.clone()),
+        .None => chat_effort_label(s.ko, s.chat.effort.clone()),
+    }
 }
 
 priv fn chat_versions_label(ko: bool, n: u64) -> str {
@@ -3174,34 +3654,127 @@ priv fn chat_wrap_lines(mut v: ui.View<StudioMsg>, text: str, font: ui.Font, max
     lines
 }
 
-priv fn chat_agent_mark(mut v: ui.View<StudioMsg>, agent: str) {
+priv fn chat_cv_px(v: f32) -> f32 { v * 0.5833333 }
+
+priv fn chat_cv_rect(
+    mut c: ui.canvas.Ctx,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    ink: ui.Color,
+) {
+    let a = ui.canvas.Pt.new(chat_cv_px(x0), chat_cv_px(y0))
+    let b = ui.canvas.Pt.new(chat_cv_px(x1), chat_cv_px(y0))
+    let d = ui.canvas.Pt.new(chat_cv_px(x1), chat_cv_px(y1))
+    let e = ui.canvas.Pt.new(chat_cv_px(x0), chat_cv_px(y1))
+    ui.canvas.Ctx.tri_solid(mut c, a, b, d, ink, 0u32)
+    ui.canvas.Ctx.tri_solid(mut c, a, d, e, ink, 0u32)
+}
+
+priv fn chat_cv_line(
+    mut c: ui.canvas.Ctx,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    ink: ui.Color,
+    width: f32,
+) {
+    let st = ui.canvas.StrokeStyle {
+        width: width * 0.5833333
+        ink
+        caps: ui.CAP_ROUND
+    }
+    ui.canvas.Ctx.line(
+        mut c,
+        ui.canvas.Pt.new(chat_cv_px(x0), chat_cv_px(y0)),
+        ui.canvas.Pt.new(chat_cv_px(x1), chat_cv_px(y1)),
+        st,
+    )
+}
+
+/// The agents' own marks (agent-logo.tsx), drawn on a 14pt box from the 24 grid.
+priv fn chat_paint_agent_mark(agent: str, mut c: ui.canvas.Ctx) {
+    if agent == "claude" {
+        let ink = ui.Color.from_rgb(0xD97757u32, 1.0)
+        chat_cv_rect(mut c, 3.0, 5.5, 21.0, 8.1, ink)
+        chat_cv_rect(mut c, 3.0, 8.1, 6.0, 10.95, ink)
+        chat_cv_rect(mut c, 7.49, 8.1, 16.51, 10.95, ink)
+        chat_cv_rect(mut c, 18.0, 8.1, 21.0, 10.95, ink)
+        chat_cv_rect(mut c, 0.0, 10.95, 24.0, 14.05, ink)
+        chat_cv_rect(mut c, 3.0, 14.05, 4.49, 20.0, ink)
+        chat_cv_rect(mut c, 6.0, 14.05, 7.49, 20.0, ink)
+        chat_cv_rect(mut c, 9.0, 14.05, 15.0, 20.0, ink)
+        chat_cv_rect(mut c, 16.51, 14.05, 18.0, 20.0, ink)
+        chat_cv_rect(mut c, 21.0, 14.05, 22.51, 20.0, ink)
+        return
+    }
+    if agent == "codex" {
+        let tile = ui.Color.from_rgb(0xFFFFFFu32, 1.0)
+        chat_cv_rect(mut c, 2.0, 0.0, 22.0, 24.0, tile)
+        chat_cv_rect(mut c, 0.0, 2.0, 24.0, 22.0, tile)
+        let glyph = ui.Color.from_rgb(0x7A9DFFu32, 1.0)
+        chat_cv_line(mut c, 9.0, 8.5, 12.0, 12.0, glyph, 2.0)
+        chat_cv_line(mut c, 12.0, 12.0, 9.0, 15.5, glyph, 2.0)
+        chat_cv_line(mut c, 13.0, 15.5, 17.0, 15.5, glyph, 2.0)
+        return
+    }
+    if agent == "opencode" {
+        let ink = th_fg()
+        chat_cv_rect(mut c, 3.0, 1.0, 21.0, 5.0, ink)
+        chat_cv_rect(mut c, 3.0, 19.0, 21.0, 23.0, ink)
+        chat_cv_rect(mut c, 3.0, 5.0, 7.0, 19.0, ink)
+        chat_cv_rect(mut c, 17.0, 5.0, 21.0, 19.0, ink)
+        chat_cv_rect(mut c, 7.0, 11.0, 17.0, 19.0, ui.Color.from_rgb(0xFAFAFAu32, 0.4))
+        return
+    }
+    if agent == "antigravity" {
+        let ink = ui.Color.from_rgb(0x6C8EF5u32, 1.0)
+        let mid = ui.canvas.Pt.new(chat_cv_px(12.0), chat_cv_px(12.0))
+        let outer: [ui.canvas.Pt; 4] = [
+            ui.canvas.Pt.new(chat_cv_px(12.0), chat_cv_px(2.8)),
+            ui.canvas.Pt.new(chat_cv_px(21.2), chat_cv_px(12.0)),
+            ui.canvas.Pt.new(chat_cv_px(12.0), chat_cv_px(21.2)),
+            ui.canvas.Pt.new(chat_cv_px(2.8), chat_cv_px(12.0)),
+        ]
+        let inner: [ui.canvas.Pt; 4] = [
+            ui.canvas.Pt.new(chat_cv_px(13.4), chat_cv_px(10.6)),
+            ui.canvas.Pt.new(chat_cv_px(13.4), chat_cv_px(13.4)),
+            ui.canvas.Pt.new(chat_cv_px(10.6), chat_cv_px(13.4)),
+            ui.canvas.Pt.new(chat_cv_px(10.6), chat_cv_px(10.6)),
+        ]
+        for i in 0..4u64 {
+            let next = (i + 1u64) % 4u64
+            ui.canvas.Ctx.tri_solid(mut c, mid, outer[i], inner[i], ink, 0u32)
+            ui.canvas.Ctx.tri_solid(mut c, mid, inner[i], inner[next], ink, 0u32)
+            ui.canvas.Ctx.tri_solid(mut c, mid, inner[next], outer[next], ink, 0u32)
+        }
+        let k = 0u64
+        while k < 12u64 {
+            let a0 = (k.to_f64()) * 0.5235987756
+            let a1 = (k.to_f64() + 1.0) * 0.5235987756
+            chat_cv_line(
+                mut c,
+                12.0 + 10.2 * std.f64.cos(a0).to_f32(),
+                12.0 + 4.2 * std.f64.sin(a0).to_f32(),
+                12.0 + 10.2 * std.f64.cos(a1).to_f32(),
+                12.0 + 4.2 * std.f64.sin(a1).to_f32(),
+                ink,
+                1.6,
+            )
+            k += 1u64
+        }
+    }
+}
+
+pub fn chat_agent_mark(mut v: ui.View<StudioMsg>, agent: str) {
     let choice = agent.trim().clone()
     if !(choice == "claude" || choice == "codex" || choice == "opencode" || choice == "antigravity") {
         return
     }
-    let label = chat_agent_label(false, choice.clone())
-    let letter = if label.is_empty() { "?" } else { label[0..1u64].clone() }
-    let bg = match choice.clone() {
-        "claude" => ui.Color.from_rgb(0xD97757u32, 1.0)
-        "codex" => th_fg()
-        "opencode" => ui.Color.from_rgb(0x3B3B3Bu32, 1.0)
-        _ => th_muted()
-    }
-    let ink = if choice == "codex" { th_bg() } else { th_fg() }
-    let st = v.style(ui.Style { bg: .Some(bg), radius: 4.0 })
-    let tx = v.style(ui.Style {
-        font: ui.Font.aligned(9.0, ui.FACE_SEMIBOLD, .Center)
-        color: .Some(ink)
-    })
-    v.col("chat-agent-mark", ui.Box {
-        w: .Fixed { pt: 14.0 }
-        h: .Fixed { pt: 14.0 }
-        align: .Center
-        justify: .Center
-        style: st
-    }, |mut v| {
-        v.decorative()
-        v.text("glyph", letter, tx)
+    v.canvas_static("chat-agent-mark", ui.Size { w: 14.0, h: 14.0 }, |mut c| {
+        chat_paint_agent_mark(choice.clone(), mut c)
     })
 }
 
@@ -3470,11 +4043,12 @@ priv fn chat_draw_model(s: StudioState, mut v: ui.View<StudioMsg>) {
         th_text(mut v, "label", label.clone(), 13.0, 500u16, th_fg())
         th_icon(mut v, "chev", "chevron-down", 14.0, th_muted_fg())
     })
-    v.on_click(StudioMsg.Chat(.SetAgent(next)))
+    v.on_click(StudioMsg.Chat(.ToggleModelMenu))
+    let _ = next
     let agent_name = chat_agent_label(s.ko, s.chat.agent.clone())
     v.describe(
         0,
-        tr(s.ko, "Send to $agent_name. Change agent.", "보낼 곳: $agent_name. 에이전트 변경."),
+        tr(s.ko, "Model for $label ($agent_name)", "모델: $label ($agent_name)"),
     )
 }
 
@@ -3482,8 +4056,10 @@ priv fn chat_draw_effort(s: StudioState, mut v: ui.View<StudioMsg>) {
     if s.chat.agent.trim() == "queue" {
         return
     }
-    let shown = chat_effort_label(s.ko, s.chat.effort.clone())
-    let next = chat_effort_next_index(s.chat.effort.clone())
+    if chat_model_efforts(s).is_empty() && chat_agent_model_pick(s, s.chat.agent.trim().clone()) is .Some(_) {
+        return
+    }
+    let shown = chat_effort_shown(s)
     let id = v.scope_id().child("chat-effort")
     let st = v.style(ui.Style {
         bg: .Some(ui.Color.clear())
@@ -3506,8 +4082,296 @@ priv fn chat_draw_effort(s: StudioState, mut v: ui.View<StudioMsg>) {
         th_text(mut v, "label", shown.clone(), 13.0, 500u16, th_fg())
         th_icon(mut v, "chev", "chevron-down", 14.0, th_muted_fg())
     })
-    v.on_click(StudioMsg.Chat(.SetEffort(next)))
+    v.on_click(StudioMsg.Chat(.ToggleEffortMenu))
     v.describe(0, tr(s.ko, "Reasoning effort: $shown", "추론 강도: $shown"))
+}
+
+priv fn chat_popover_style(mut v: ui.View<StudioMsg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(th_popover())
+        border_w: 1.0
+        border: .Some(th_over(th_popover(), 0xFAFAFA, 0.10))
+        radius: 12.0
+        pad: ui.Insets.all(6.0)
+        shadow_blur: 12.0
+        shadow_dy: 4.0
+        shadow_alpha: 0.24
+    })
+}
+
+priv fn chat_draw_model_menu(s: StudioState, mut v: ui.View<StudioMsg>, top_pad: f32) {
+    let tab = if s.chat.model_tab.is_empty() {
+        let cur = s.chat.agent.trim().clone()
+        if cur == "queue" || cur.is_empty() { "claude" } else { cur }
+    } else { s.chat.model_tab.clone() }
+    v.col("chat-model-wrap", ui.Box {
+        w: .Fill
+        h: .Hug
+        pad: ui.Insets { left: 12.0, top: top_pad, right: 12.0, bottom: 0.0 }
+    }, |mut v| {
+        v.col("chat-model-menu", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: chat_popover_style(mut v) }, |mut v| {
+            v.row("chat-model-queue-row", ui.Box { w: .Fill, h: .Hug }, |mut v| {
+                let is_q = s.chat.agent.trim() == "queue"
+                th_button_on(
+                    mut v,
+                    "chat-model-queue",
+                    tr(s.ko, "Copy prompt", "프롬프트 복사"),
+                    if is_q { "check" } else { "clipboard-copy" },
+                    if is_q { .Soft } else { .Ghost },
+                    .Xs,
+                    false,
+                    true,
+                    StudioMsg.Chat(.SetAgentChoice("queue")),
+                    th_popover(),
+                )
+            })
+            v.text_box(
+                "chat-model-queue-hint",
+                tr(s.ko, "Doesn't run an agent", "에이전트 실행 안 함"),
+                .Fill,
+                .Fixed { pt: 16.0 },
+                v.style(ui.Style { font: th_font(12.0, 400u16), color: .Some(th_muted_fg()) }),
+            )
+            // Two-column tabs, as the original's grid-cols-2 picker.
+            v.col("chat-model-tabs", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
+                let ids = settings_agent_ids()
+                let r = 0u64
+                while r * 2u64 < ids.len() {
+                    v.row("chat-model-tab-row-$r", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, gap: 4.0, align: .Center }, |mut v| {
+                        let c = 0u64
+                        while c < 2u64 && r * 2u64 + c < ids.len() {
+                            let id = ids[r * 2u64 + c].clone()
+                            let active = tab == id
+                            th_button_on(
+                                mut v,
+                                "chat-model-tab-$id",
+                                chat_agent_label(false, id.clone()),
+                                "",
+                                if active { .Secondary } else { .Ghost },
+                                .Xs,
+                                false,
+                                true,
+                                StudioMsg.Chat(.SetModelTab(id.clone())),
+                                th_popover(),
+                            )
+                            c += 1u64
+                        }
+                    })
+                    r += 1u64
+                }
+            })
+            let options = match chat_agent_model_pick(s, tab.clone()) {
+                .Some(p) => p.models,
+                .None => []
+            }
+            let current = match chat_agent_model_pick(s, tab.clone()) {
+                .Some(p) => p.model,
+                .None => ""
+            }
+            if options.is_empty() {
+                let label = match chat_agent_model_pick(s, tab.clone()) {
+                    .Some(p) => if p.default_model.is_empty() { tr(s.ko, "Default model", "기본 모델") } else { p.default_model.clone() },
+                    .None => tr(s.ko, "Default model", "기본 모델"),
+                }
+                v.row("chat-model-default-row", ui.Box { w: .Fill, h: .Hug }, |mut v| {
+                    th_button_on(
+                        mut v,
+                        "chat-model-default",
+                        label.clone(),
+                        "check",
+                        .Soft,
+                        .Xs,
+                        false,
+                        true,
+                        StudioMsg.Chat(.SetModel("")),
+                        th_popover(),
+                    )
+                })
+            } else {
+                v.col("chat-model-list", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+                    let i = 0u64
+                    while i < options.len() {
+                        let opt = options[i].clone()
+                        let selected = opt.id == current
+                        th_button_on(
+                            mut v,
+                            "chat-model-opt-$i",
+                            opt.label.clone(),
+                            if selected { "check" } else { "" },
+                            if selected { .Soft } else { .Ghost },
+                            .Xs,
+                            false,
+                            true,
+                            StudioMsg.Chat(.SetModel(opt.id.clone())),
+                            th_popover(),
+                        )
+                        i += 1u64
+                    }
+                })
+            }
+        })
+    })
+}
+
+priv fn chat_draw_effort_menu(s: StudioState, mut v: ui.View<StudioMsg>, top_pad: f32) {
+    let efforts = chat_model_efforts(s)
+    let current = match chat_agent_model_pick(s, s.chat.agent.trim().clone()) {
+        .Some(p) => p.effort,
+        .None => s.chat.effort.clone()
+    }
+    v.col("chat-effort-wrap", ui.Box {
+        w: .Fill
+        h: .Hug
+        pad: ui.Insets { left: 12.0, top: top_pad, right: 12.0, bottom: 0.0 }
+    }, |mut v| {
+        v.col("chat-effort-menu", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: chat_popover_style(mut v) }, |mut v| {
+            if efforts.is_empty() {
+                th_button_on(
+                    mut v,
+                    "chat-effort-default",
+                    tr(s.ko, "Default", "기본값"),
+                    "check",
+                    .Soft,
+                    .Xs,
+                    false,
+                    true,
+                    StudioMsg.Chat(.SetEffortValue("")),
+                    th_popover(),
+                )
+            }
+            let i = 0u64
+            while i < efforts.len() {
+                let e = efforts[i].clone()
+                let selected = e == current
+                th_button_on(
+                    mut v,
+                    "chat-effort-opt-$i",
+                    chat_effort_label(s.ko, e.clone()),
+                    if selected { "check" } else { "" },
+                    if selected { .Soft } else { .Ghost },
+                    .Xs,
+                    false,
+                    true,
+                    StudioMsg.Chat(.SetEffortValue(e.clone())),
+                    th_popover(),
+                )
+                i += 1u64
+            }
+        })
+    })
+}
+
+/// Clip actions for the pill's "···" menu (clip-actions.tsx RangeActions + Split).
+priv fn chat_draw_pill_menu(s: StudioState, mut v: ui.View<StudioMsg>, top_pad: f32) {
+    v.col("chat-pill-menu-wrap", ui.Box {
+        w: .Fill
+        h: .Hug
+        pad: ui.Insets { left: 12.0, top: top_pad, right: 12.0, bottom: 0.0 }
+    }, |mut v| {
+        v.col("chat-pill-menu", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: chat_popover_style(mut v) }, |mut v| {
+            if chat_open_canvas_target(s) is .Some(_) {
+                v.row("chat-pill-canvas-row", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }, |mut v| {
+                    th_button_on(
+                        mut v,
+                        "chat-pill-open-canvas",
+                        tr(s.ko, "Open on canvas", "캔버스에서 열기"),
+                        "panels-top-left",
+                        .Soft,
+                        .Xs,
+                        false,
+                        true,
+                        StudioMsg.Chat(.OpenCanvas),
+                        th_popover(),
+                    )
+                })
+            }
+            v.row("chat-pill-actions", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }, |mut v| {
+                th_button_on(
+                    mut v,
+                    "chat-clip-replace",
+                    tr(s.ko, "Replace", "교체"),
+                    "replace",
+                    .Ghost,
+                    .Xs,
+                    false,
+                    true,
+                    StudioMsg.Edit(.RangeMenu("replace")),
+                    th_popover(),
+                )
+                th_button_on(
+                    mut v,
+                    "chat-clip-split",
+                    tr(s.ko, "Split", "분할"),
+                    "scissors",
+                    .Ghost,
+                    .Xs,
+                    false,
+                    true,
+                    StudioMsg.Edit(.Split),
+                    th_popover(),
+                )
+                th_button_on(
+                    mut v,
+                    "chat-clip-keep",
+                    tr(s.ko, "Keep only selection", "선택만 남기기"),
+                    "crop",
+                    .Ghost,
+                    .Xs,
+                    false,
+                    true,
+                    StudioMsg.Edit(.KeepRange),
+                    th_popover(),
+                )
+                th_button_on(
+                    mut v,
+                    "chat-clip-delete",
+                    tr(s.ko, "Delete selection", "구간 삭제"),
+                    "trash-2",
+                    .Ghost,
+                    .Xs,
+                    false,
+                    true,
+                    StudioMsg.Edit(.DeleteRange),
+                    th_popover(),
+                )
+            })
+            v.row("chat-pill-speed", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }, |mut v| {
+                th_text(mut v, "chat-pill-speed-label", tr(s.ko, "Speed", "속도"), 12.0, 500u16, th_muted_fg())
+                for rate in [0.5f64, 1.0f64, 1.5f64, 2.0f64] {
+                    let label = if rate == 1.0f64 { "1×" } else { "${rate}×" }
+                    th_button_on(
+                        mut v,
+                        "chat-speed-$rate",
+                        label,
+                        "",
+                        .Ghost,
+                        .Xs,
+                        false,
+                        true,
+                        StudioMsg.Edit(.RangeSpeed(rate)),
+                        th_popover(),
+                    )
+                }
+            })
+            v.row("chat-pill-volume", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }, |mut v| {
+                th_text(mut v, "chat-pill-volume-label", tr(s.ko, "Clip volume", "클립 음량"), 12.0, 500u16, th_muted_fg())
+                for pct in [0u64, 25u64, 50u64, 75u64, 100u64] {
+                    th_button_on(
+                        mut v,
+                        "chat-volume-$pct",
+                        "$pct%",
+                        "",
+                        .Ghost,
+                        .Xs,
+                        false,
+                        true,
+                        StudioMsg.Edit(.RangeVolume(pct.to_f64() / 100.0)),
+                        th_popover(),
+                    )
+                }
+            })
+        })
+    })
 }
 
 priv fn chat_draw_footer(s: StudioState, mut v: ui.View<StudioMsg>) {
@@ -3534,9 +4398,6 @@ priv fn chat_draw_footer(s: StudioState, mut v: ui.View<StudioMsg>) {
 priv fn chat_send_label(s: StudioState) -> str {
     if cutfac.desktop.slash_feedback(s.chat.draft).is_some() {
         return tr(s.ko, "Review feedback", "의견 확인")
-    }
-    if s.chat.agent.trim() == "queue" {
-        return tr(s.ko, "Save request", "요청 저장")
     }
     tr(s.ko, "Send (Enter)", "보내기 (Enter)")
 }
@@ -3657,53 +4518,80 @@ priv fn chat_draw_addon(s: StudioState, mut v: ui.View<StudioMsg>) {
     })
 }
 
-priv fn chat_draw_input_group(s: StudioState, mut v: ui.View<StudioMsg>) {
+/// The textarea height for `lines` wrapped lines: one line is 34pt, each more adds 18pt,
+/// capped at the original's `max-h-60` (240pt) where the field scrolls.
+pub fn chat_composer_field_height(lines: u64) -> f32 {
+    let n = if lines < 1u64 { 1u64 } else { lines }
+    let raw = 16.0 + n.to_f32() * 18.0
+    if raw > 240.0 { 240.0 } else { raw }
+}
+
+/// How many visual lines the composer draft needs at `width` (one panel line, wrapped).
+pub fn chat_composer_lines(mut v: ui.View<StudioMsg>, draft: str, width: f32) -> u64 {
+    let inner = if width > 80.0 { width - 54.0 } else { 24.0 }
+    let font = th_font(13.0, 400u16)
+    let total = 0u64
+    for para in draft.split("\n") {
+        let lines = chat_wrap_lines(mut v, para.clone(), font, inner)
+        total += if lines.is_empty() { 1u64 } else { lines.len() }
+    }
+    if total < 1u64 { 1u64 } else { total }
+}
+
+priv fn chat_draw_input_group(s: StudioState, mut v: ui.View<StudioMsg>, width: f32) {
     let input_bg = th_white_a(0.06)
+    let focused = s.chat.composer_focus
     let group_st = v.style(ui.Style {
         bg: .Some(input_bg)
         radius: 24.0
         squircle: true
         border_w: 1.0
-        border: .Some(th_over(th_bg(), 0xFAFAFA, 0.10))
+        border: .Some(if focused { th_fg_a(0.30) } else { th_over(th_bg(), 0xFAFAFA, 0.10) })
         // The 1pt border sits inside; reserve it so the text and button row match the dump.
         pad: ui.Insets.all(1.0)
     })
+    let field_h = chat_composer_field_height(chat_composer_lines(mut v, s.chat.draft.clone(), width))
     v.col("chat-input", ui.Box {
         w: .Fill
-        h: .Fixed { pt: 82.0 }
+        h: .Fixed { pt: field_h + 48.0 }
         gap: 0.0
         style: group_st
     }, |mut v| {
+        let empty = s.chat.draft.is_empty()
         let field_st = v.style(ui.Style {
             font: th_font(13.0, 400u16)
             bg: .Some(ui.Color.clear())
-            color: .Some(th_fg())
+            // Muted placeholder until something is typed; the caret keeps the bright ink.
+            color: .Some(if empty { th_muted_fg() } else { th_fg() })
+            caret_ink: .Some(th_fg())
             border_w: 0.0
             radius: 0.0
             pad: ui.Insets { left: 14.0, top: 12.0, right: 14.0, bottom: 4.0 }
         })
         let spec = ui.FieldSpec {
             w: .Fill
-            h: .Fixed { pt: 34.0 }
+            h: .Fixed { pt: field_h }
             font: .Some(th_font(13.0, 400u16))
             style: field_st
         }
-        v.field(
-            "chat-draft-${s.chat.target_item}-${s.chat.target_created}",
-            chat_placeholder(s),
-            s.chat.draft.clone(),
-            spec,
-            |move val: str| StudioMsg.Chat(.DraftFor(s.chat.target_item.clone(), s.chat.target_created.clone(), move val)),
-        )
-        v.on_key(ui.KeyIn.Enter, ui.Mods {}, chat_submit_msg(s, "send"))
-        v.on_key(ui.KeyIn.Enter, ui.Mods { cmd: true }, chat_submit_msg(s, "alternate"))
-        v.on_input(|move ev: ui.InputEvent| -> ui.Reply<StudioMsg> {
-            match ev.kind {
-                .Focus => .Send(StudioMsg.Chat(.ComposerFocus(true))),
-                .Blur => .Send(StudioMsg.Chat(.ComposerFocus(false))),
-                _ => .Pass
-            }
-        })
+        let _ = spec
+        let key = "chat-draft-${s.chat.target_item}-${s.chat.target_created}"
+        let enter_msg = chat_submit_msg(s, "send")
+        if s.chat.composer_area is .Some(area) {
+            let pad = ui.Insets { left: 14.0, top: 12.0, right: 14.0, bottom: 4.0 }
+            text_area_draw(
+                mut v,
+                key,
+                chat_placeholder(s),
+                area,
+                width - 26.0,
+                field_h,
+                field_st,
+                pad,
+                .Some(enter_msg),
+                |fid: ui.Id, move op: TextAreaOp| StudioMsg.Chat(.Area(0u8, TextAreaOp.OnField(fid, move op))),
+            )
+        }
         chat_draw_addon(s, mut v)
     })
 }
@@ -3797,6 +4685,29 @@ priv fn chat_draw_pill(s: StudioState, mut v: ui.View<StudioMsg>, label: str, to
             })
             v.describe(0, tr(s.ko, "Drag into another video's request", "다른 영상 요청으로 끌어다 놓기"))
             th_text(mut v, "chat-pill-label", label.clone(), 12.0, 500u16, th_brand_fg())
+            if !chat_caption_editing(s) {
+                let mid = v.scope_id().child("chat-pill-menu-btn")
+                let mst = v.style(ui.Style {
+                    bg: .Some(ui.Color.clear())
+                    hover_bg: .Some(th_over(th_brand(), 0x2D1F01, 0.10))
+                    pressed_bg: .Some(th_over(th_brand(), 0x2D1F01, 0.18))
+                    radius: 12.0
+                    corners: ui.CornerShape.Circle
+                    focus_for: mid
+                })
+                v.row("chat-pill-menu-btn", ui.Box {
+                    w: .Fixed { pt: 24.0 }
+                    h: .Fixed { pt: 24.0 }
+                    gap: 0.0
+                    align: .Center
+                    justify: .Center
+                    style: mst
+                }, |mut v| {
+                    th_icon(mut v, "icon", "ellipsis", 14.0, th_brand_fg())
+                })
+                v.on_click(StudioMsg.Chat(.TogglePillMenu))
+                v.describe(0, tr(s.ko, "Clip actions", "클립 작업"))
+            }
             let xid = v.scope_id().child("chat-pill-clear")
             let xst = v.style(ui.Style {
                 bg: .Some(ui.Color.clear())
@@ -3975,6 +4886,7 @@ priv fn chat_draw_composer(
     mut v: ui.View<StudioMsg>,
     top_pad: f32,
     bottom_pad: f32,
+    width: f32,
 ) {
     v.col("chat-composer", ui.Box {
         w: .Fill
@@ -3982,7 +4894,7 @@ priv fn chat_draw_composer(
         gap: 0.0
         pad: ui.Insets { left: 12.0, top: top_pad, right: 12.0, bottom: bottom_pad }
     }, |mut v| {
-        chat_draw_input_group(s, mut v)
+        chat_draw_input_group(s, mut v, width)
         chat_spacer(mut v, "chat-gap-footer", 4.0)
         chat_draw_footer(s, mut v)
     })
@@ -4048,62 +4960,38 @@ priv fn chat_multiline_field(
 ) {
     let focused = s.chat.details_focus == which
     let line_font = th_font(13.0, 400u16)
-    v.stack("$key-box", ui.Box { w: .Fill, h: .Fixed { pt: 64.0 } }, |mut v| {
-        let box_st = v.style(ui.Style {
-            font: line_font
-            bg: .Some(th_white_a(0.06))
-            color: .Some(th_fg())
-            border_w: 1.0
-            border: .Some(ui.Color.clear())
-            radius: 8.0
-            clip_children: true
-        })
-        v.col("$key-static", ui.Box {
-            w: .Fill
-            h: .Fixed { pt: 64.0 }
-            gap: 0.0
-            pad: ui.Insets { left: 11.0, top: 9.0, right: 11.0, bottom: 9.0 }
-            style: box_st
-        }, |mut v| {
-            if !focused {
-                let raw = if value.trim().is_empty() { placeholder.clone() } else { value.clone() }
-                let text_w = if width > 24.0 { width - 24.0 } else { 1.0 }
-                let lines = chat_wrap_lines(mut v, raw.clone(), line_font, text_w)
-                let empty = value.trim().is_empty()
-                let color = if empty { th_muted_fg() } else { th_fg() }
-                let st = v.style(ui.Style { font: line_font, color: .Some(color) })
-                let li = 0u64
-                while li < lines.len() && li < 3u64 {
-                    v.text_box("line-$li", lines[li].clone(), .Fill, .Fixed { pt: 18.0 }, st)
-                    li += 1u64
-                }
-            }
-        })
-        let fg = if focused { th_fg() } else { ui.Color.clear() }
+    let inner_w = if width > 24.0 { width - 26.0 } else { 60.0 }
+    let lines = ta_line_count(mut v, value.clone(), inner_w, line_font)
+    let mut_h = 18.0 + lines.to_f32() * 18.0
+    let height = if mut_h < 64.0 { 64.0 } else if mut_h > 240.0 { 240.0 } else { mut_h }
+    v.stack("$key-box", ui.Box { w: .Fill, h: .Fixed { pt: height } }, |mut v| {
         let field_st = v.style(ui.Style {
             font: line_font
-            bg: .Some(ui.Color.clear())
-            color: .Some(fg)
-            border_w: 0.0
-            radius: 0.0
+            bg: .Some(th_white_a(0.06))
+            color: .Some(if value.is_empty() { th_muted_fg() } else { th_fg() })
+            caret_ink: .Some(th_fg())
+            border_w: 1.0
+            border: .Some(if focused { th_fg_a(0.30) } else { ui.Color.clear() })
+            radius: 8.0
             pad: ui.Insets { left: 11.0, top: 9.0, right: 11.0, bottom: 9.0 }
+            clip_children: true
         })
-        let spec = ui.FieldSpec {
-            w: .Fill
-            h: .Fixed { pt: 64.0 }
-            font: .Some(line_font)
-            style: field_st
+        let pad = ui.Insets { left: 11.0, top: 9.0, right: 11.0, bottom: 9.0 }
+        let area_opt = if which == 1u8 { s.chat.details_hook_area } else { s.chat.details_notes_area }
+        if area_opt is .Some(area) {
+            text_area_draw(
+                mut v,
+                key,
+                placeholder.clone(),
+                area,
+                width,
+                height,
+                field_st,
+                pad,
+                .Some(StudioMsg.Chat(.SaveDetails(which))),
+                |fid: ui.Id, move op: TextAreaOp| StudioMsg.Chat(.Area(which, TextAreaOp.OnField(fid, move op))),
+            )
         }
-        v.field(key, placeholder.clone(), value.clone(), spec, |move val: str| StudioMsg.Chat(.DetailsField(which, move val)))
-        v.on_key(ui.KeyIn.Enter, ui.Mods {}, StudioMsg.Chat(.SaveDetails(which)))
-        v.on_key(ui.KeyIn.Enter, ui.Mods { cmd: true }, StudioMsg.Chat(.SaveDetails(which)))
-        v.on_input(|move ev: ui.InputEvent| -> ui.Reply<StudioMsg> {
-            match ev.kind {
-                .Focus => .Send(StudioMsg.Chat(.DetailsFocus(which))),
-                .Blur => .Send(StudioMsg.Chat(.DetailsBlur(which))),
-                _ => .Pass
-            }
-        })
     })
 }
 
@@ -4622,22 +5510,34 @@ priv fn draw_chat_pending(s: StudioState, mut v: ui.View<StudioMsg>, compact: bo
                 th_muted_fg(),
             )
         } else if is_question {
-            let spec = th_field_on(mut v, th_card())
-            v.field(
-                "chat-answer-$pkey",
-                tr(s.ko, "Answer", "답변"),
-                s.chat.answer_draft.clone(),
-                spec,
-                |move val: str| StudioMsg.Chat(.PendingFor(pkey.clone(), "edit", move val)),
-            )
-            v.on_key(ui.KeyIn.Enter, ui.Mods {}, StudioMsg.Chat(.PendingFor(pkey.clone(), "send", "")))
-            v.on_input(|move ev: ui.InputEvent| -> ui.Reply<StudioMsg> {
-                match ev.kind {
-                    .Focus => .Send(StudioMsg.Chat(.AnswerFocus(true))),
-                    .Blur => .Send(StudioMsg.Chat(.AnswerFocus(false))),
-                    _ => .Pass
-                }
+            let answer_style = v.style(ui.Style {
+                font: th_font(13.0, 400u16)
+                bg: .Some(th_muted())
+                color: .Some(if s.chat.answer_draft.is_empty() { th_muted_fg() } else { th_fg() })
+                caret_ink: .Some(th_fg())
+                border_w: 1.0
+                border: .Some(if s.chat.answer_focus { th_fg_a(0.30) } else { ui.Color.clear() })
+                radius: 8.0
+                pad: ui.Insets { left: 10.0, top: 8.0, right: 10.0, bottom: 8.0 }
             })
+            let ans_pad = ui.Insets { left: 10.0, top: 8.0, right: 10.0, bottom: 8.0 }
+            let ans_lines = ta_line_count(mut v, s.chat.answer_draft.clone(), 300.0, th_font(13.0, 400u16))
+            let mut_ans_h = 16.0 + ans_lines.to_f32() * 18.0
+            let ans_h = if mut_ans_h < 34.0 { 34.0 } else if mut_ans_h > 140.0 { 140.0 } else { mut_ans_h }
+            if s.chat.answer_area is .Some(area) {
+                text_area_draw(
+                    mut v,
+                    "chat-answer-$pkey",
+                    tr(s.ko, "Answer", "답변"),
+                    area,
+                    320.0,
+                    ans_h,
+                    answer_style,
+                    ans_pad,
+                    .Some(StudioMsg.Chat(.PendingFor(pkey.clone(), "send", ""))),
+                    |fid: ui.Id, move op: TextAreaOp| StudioMsg.Chat(.Area(3u8, TextAreaOp.OnField(fid, move op))),
+                )
+            }
             v.row("chat-answer-actions", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }, |mut v| {
                 let can_answer = !s.chat.answer_draft.trim().is_empty()
                 th_button_on(
@@ -4867,6 +5767,75 @@ priv fn chat_feedback_status_color(fb: cutfac.core.Feedback) -> ui.Color {
     }
 }
 
+/// "2026-12-25T20:15:44.417Z" -> "December 25, 2026" (day groups in the chat).
+pub fn chat_day_label(at: str) -> str {
+    if at.len() < 10u64 { return "" }
+    let y = try { std.text.parse_u64(at[0u64..4u64].clone())? } catch {
+        std.Malformed { .. } => 0u64
+        std.Overflow { .. } => 0u64
+    }
+    let m = try { std.text.parse_u64(at[5u64..7u64].clone())? } catch {
+        std.Malformed { .. } => 0u64
+        std.Overflow { .. } => 0u64
+    }
+    let d = try { std.text.parse_u64(at[8u64..10u64].clone())? } catch {
+        std.Malformed { .. } => 0u64
+        std.Overflow { .. } => 0u64
+    }
+    if y < 1970u64 || m < 1u64 || m > 12u64 || d < 1u64 || d > 31u64 { return "" }
+    let names: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+    "${names[m - 1u64]} $d, $y"
+}
+
+/// "2026-12-25T20:15:44.417Z" -> "8:15 PM" (the chat's clock under a message).
+pub fn chat_clock_time(at: str) -> str {
+    if at.len() < 16u64 || at.byte(10u64) != 84u8 { return "" }
+    let hh = try { std.text.parse_u64(at[11u64..13u64].clone())? } catch {
+        std.Malformed { .. } => return ""
+        std.Overflow { .. } => return ""
+    }
+    let mm = try { std.text.parse_u64(at[14u64..16u64].clone())? } catch {
+        std.Malformed { .. } => return ""
+        std.Overflow { .. } => return ""
+    }
+    let h12 = if hh % 12u64 == 0u64 { 12u64 } else { hh % 12u64 }
+    let suffix = if hh >= 12u64 { "PM" } else { "AM" }
+    let min_text = if mm < 10u64 { "0$mm" } else { "$mm" }
+    "$h12:$min_text $suffix"
+}
+
+/// The version a kept request left the video in, when the current head moved past it
+/// (lib/history.ts: pointOf).
+pub fn chat_back_to_point_version(
+    history: cutfac.core.HistoryDoc,
+    fb: cutfac.core.Feedback,
+) -> str {
+    if fb.decision != "approved" { return "" }
+    let media = if !fb.variants_media.is_empty() { fb.variants_media.clone() } else { fb.media.clone() }
+    if media.is_empty() { return "" }
+    let made_ix = -1i64
+    let i = 0u64
+    while i < history.versions.len() {
+        let v = history.versions[i]
+        let fid = if v.feedback_id.is_empty() { v.feedbackId.clone() } else { v.feedback_id.clone() }
+        if v.media == media && v.cause == "edit" && fid == fb.id { made_ix = i.to_i64() }
+        i += 1u64
+    }
+    if made_ix < 0 { return "" }
+    let made = history.versions[made_ix.to_u64()].clone()
+    let held_opt: Option<cutfac.core.MediaHead> = try {
+        .Some(history.heads.get(media.clone())?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+    let held = match held_opt {
+        .Some(h) => h.version.clone()
+        .None => ""
+    }
+    if !held.is_empty() && held == made.id { return "" }
+    made.id.clone()
+}
+
 priv fn draw_chat_feedback(
     s: StudioState,
     mut v: ui.View<StudioMsg>,
@@ -4922,6 +5891,15 @@ priv fn draw_chat_feedback(
                 th_text(mut v, "chat-fb-body", body_text.clone(), 13.0, 400u16, th_fg())
             })
         })
+        let media_name = fb.media.clone()
+        let clock = chat_clock_time(fb.at.clone())
+        let meta_parts: Vec<str> = ["#$number"]
+        if !media_name.is_empty() { meta_parts.push(media_name.clone()) }
+        if !clock.is_empty() { meta_parts.push(clock.clone()) }
+        let meta_line = std.text.join(meta_parts, " · ")
+        v.row("chat-fb-footer", ui.Box { w: .Fill, h: .Hug, justify: .End }, |mut v| {
+            th_text(mut v, "text", meta_line.clone(), 12.0, 500u16, th_muted_fg())
+        })
         let meta = "#${number}"
         v.row("chat-fb-head", ui.Box {
             w: .Fill
@@ -4963,6 +5941,51 @@ priv fn draw_chat_feedback(
                     if !run_status.is_empty() {
                         th_text(mut v, "chat-fb-run-status", run_status, 12.0, 500u16, th_muted_fg())
                     }
+                    let steps: Vec<cutfac.core.RunEvent> = []
+                    for ev in s.chat.events {
+                        if ev.run_id == run.id && ev.kind != "question" && ev.kind != "approval" {
+                            steps.push(ev.clone())
+                        }
+                    }
+                    if steps.len() > 0u64 {
+                        let active = run.status == "running" || run.status == "queued"
+                        let expanded = s.chat.expanded_steps.contains(run.id.clone())
+                        let summary = if s.ko {
+                            if active { "작업 중 · ${steps.len()}단계" } else { "작업 과정 ${steps.len()}단계" }
+                        } else if active {
+                            if steps.len() == 1u64 { "Working · 1 step" } else { "Working · ${steps.len()} steps" }
+                        } else if steps.len() == 1u64 {
+                            "1 step"
+                        } else {
+                            "${steps.len()} steps"
+                        }
+                        v.row("chat-fb-steps-head", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }, |mut v| {
+                            th_text(mut v, "chat-fb-steps-summary", summary, 12.0, 500u16, th_muted_fg())
+                        })
+                        if expanded || steps.len() <= 4u64 {
+                            let s_i = 0u64
+                            while s_i < steps.len() {
+                                let line = chat_event_line(s.ko, steps[s_i].kind.clone(), steps[s_i].text.clone())
+                                if !line.is_empty() {
+                                    th_text(mut v, "chat-fb-step-$s_i", chat_truncate(line, 160u64), 12.0, 400u16, th_muted_fg())
+                                }
+                                s_i += 1u64
+                            }
+                        } else {
+                            th_button_on(
+                                mut v,
+                                "chat-fb-steps-show",
+                                tr(s.ko, "Show all steps", "과정 모두 보기"),
+                                "wrench",
+                                .Ghost,
+                                .Xs,
+                                false,
+                                true,
+                                StudioMsg.Chat(.ToggleSteps(run.id.clone())),
+                                th_card(),
+                            )
+                        }
+                    }
                     if !run.reply.is_empty() {
                         v.col("chat-fb-reply", ui.Box { w: .Fill, h: .Hug }, |mut v| {
                             th_text(mut v, "text", run.reply.clone(), 13.0, 400u16, th_fg())
@@ -4971,6 +5994,33 @@ priv fn draw_chat_feedback(
                     if !run.error.is_empty() {
                         chat_colored_text(mut v, "chat-fb-run-error", run.error.clone(), th_destructive())
                     }
+                    let back = chat_back_to_point_version(s.selected_history.clone(), fb.clone())
+                    if !back.is_empty() {
+                        th_button_on(
+                            mut v,
+                            "chat-fb-back-to",
+                            tr(s.ko, "Back to this point", "이 시점으로"),
+                            "history",
+                            .Ghost,
+                            .Xs,
+                            false,
+                            !busy_run,
+                            StudioMsg.Chat(.RestoreVersion(back.clone())),
+                            th_card(),
+                        )
+                    }
+                    th_button_on(
+                        mut v,
+                        "chat-fb-ask-again",
+                        tr(s.ko, "Ask again", "다시 요청"),
+                        "message-square-reply",
+                        .Ghost,
+                        .Xs,
+                        false,
+                        true,
+                        StudioMsg.Chat(.AskAgain(fid.clone())),
+                        th_card(),
+                    )
                 })
             }
             .None => {}
@@ -4979,6 +6029,31 @@ priv fn draw_chat_feedback(
             draw_chat_compare(s, mut v, fb.clone(), compact)
         }
         v.row("chat-fb-actions-1", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }, |mut v| {
+            th_button(
+                mut v,
+                "chat-fb-ask-again",
+                tr(s.ko, "Ask again", "다시 요청"),
+                "",
+                ThVariant.Ghost,
+                ThSize.Xs,
+                false,
+                true,
+                StudioMsg.Chat(.AskAgain(fid.clone())),
+            )
+            let back = chat_back_to_point_version(s.selected_history.clone(), fb.clone())
+            if !back.is_empty() {
+                th_button(
+                    mut v,
+                    "chat-fb-back-to",
+                    tr(s.ko, "Back to this point", "이 시점으로"),
+                    "",
+                    ThVariant.Ghost,
+                    ThSize.Xs,
+                    false,
+                    !busy_run,
+                    StudioMsg.Chat(.RestoreVersion(back.clone())),
+                )
+            }
             th_button(
                 mut v,
                 "chat-fb-compare",
@@ -4995,7 +6070,7 @@ priv fn draw_chat_feedback(
                 th_button(
                     mut v,
                     "chat-fb-run",
-                    if compact || !has_run { tr(s.ko, "Run", "실행") } else { tr(s.ko, "Run again", "다시 실행") },
+                    if compact || !has_run { tr(s.ko, "Run", "실행") } else { tr(s.ko, "Try again", "다시 시도") },
                     "",
                     ThVariant.Ghost,
                     ThSize.Xs,
@@ -5020,7 +6095,7 @@ priv fn draw_chat_feedback(
                 th_button(
                     mut v,
                     "chat-fb-approve",
-                    tr(s.ko, "Approve", "승인"),
+                    tr(s.ko, "Keep", "유지"),
                     "",
                     ThVariant.Soft,
                     ThSize.Xs,
@@ -5031,7 +6106,7 @@ priv fn draw_chat_feedback(
                 th_button(
                     mut v,
                     "chat-fb-restore",
-                    tr(s.ko, "Restore", "되돌리기"),
+                    tr(s.ko, "Restore before", "이전으로 되돌리기"),
                     "",
                     ThVariant.Ghost,
                     ThSize.Xs,
@@ -5050,9 +6125,17 @@ priv fn draw_chat_review(s: StudioState, mut v: ui.View<StudioMsg>, compact: boo
     }
     if !doc.feedback.is_empty() {
         let i: u64 = 0u64
+        let last_day = ""
         while i < doc.feedback.len() {
             let fb = doc.feedback[i].clone()
-            v.col_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
+            let day = chat_day_label(fb.at.clone())
+            if !day.is_empty() && day != last_day {
+                v.row("chat-day-$i", ui.Box { w: .Fill, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center }, |mut v| {
+                    th_text(mut v, "text", day.clone(), 12.0, 500u16, th_muted_fg())
+                })
+                last_day = day
+            }
+            v.col("chat-fb-wrap-$i", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
                 draw_chat_feedback(s, mut v, fb, i + 1u64, compact)
             })
             i += 1u64
@@ -5392,6 +6475,21 @@ pub fn draw_chat(
                 chat_spacer(mut v, "chat-gap-more", 8.0)
                 need_top = false
             }
+            if s.chat.model_menu {
+                chat_draw_model_menu(s, mut v, if need_top { 12.0 } else { 8.0 })
+                chat_spacer(mut v, "chat-gap-model-menu", 8.0)
+                need_top = false
+            }
+            if s.chat.effort_menu {
+                chat_draw_effort_menu(s, mut v, if need_top { 12.0 } else { 8.0 })
+                chat_spacer(mut v, "chat-gap-effort-menu", 8.0)
+                need_top = false
+            }
+            if s.chat.pill_menu && !chat_caption_editing(s) && s.chat.pill_menu_sig == chat_selection_sig(s) {
+                chat_draw_pill_menu(s, mut v, if need_top { 12.0 } else { 0.0 })
+                chat_spacer(mut v, "chat-gap-pill-menu", 8.0)
+                need_top = false
+            }
             let update_visible = !s.chat.agent_update.is_empty() && !s.chat.agent_update_dismissed
             let conflict = s.chat.draft_conflict
             if conflict {
@@ -5409,6 +6507,7 @@ pub fn draw_chat(
                 mut v,
                 composer_top,
                 if update_visible { 0.0 } else { 12.0 },
+                width,
             )
             if update_visible {
                 chat_spacer(mut v, "chat-gap-update", 8.0)

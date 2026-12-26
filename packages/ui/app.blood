@@ -2,6 +2,9 @@ namespace cutfac.ui
 
 pub fn app_title() -> str { "Cutfac Studio" }
 
+@derive(Copy, Eq)
+pub enum StudioWin { Main, Story }
+
 enum SessionResult {
     Exit { code: u8 }
     Switch { workspace: cutfac.core.Workspace, profile: cutfac.desktop.Profile }
@@ -66,7 +69,7 @@ fn studio_switch_workspace(profile: cutfac.desktop.Profile, target: str, profile
     next
 }
 
-priv fn studio_shell(s: StudioState, mut sh: ui.app.Shell<ui.app.Main, StudioMsg>) {
+priv fn studio_shell(s: StudioState, mut sh: ui.app.Shell<StudioWin, StudioMsg>) {
     let spec = ui.app.WindowSpec {
         kind: .Standard {
             initial_size: ui.app.Size.new(1280.0, 860.0)
@@ -76,9 +79,25 @@ priv fn studio_shell(s: StudioState, mut sh: ui.app.Shell<ui.app.Main, StudioMsg
         }
         capacity: 2048
     }
-    sh.window_with(ui.app.MAIN, app_title(), spec)
+    sh.window_with(StudioWin.Main, app_title(), spec)
     sh.on_close(StudioMsg.Quit)
+    if s.story_window {
+        let story_spec = ui.app.WindowSpec {
+            kind: .Standard {
+                initial_size: ui.app.Size.new(1280.0, 800.0)
+                min: .Some(ui.app.Size.new(960.0, 640.0))
+                toolbar: .None
+                close: .Close
+            }
+            capacity: 2048
+        }
+        sh.window_with(StudioWin.Story, tr(s.ko, "Storyboard", "스토리보드"), story_spec)
+        sh.on_close(StudioMsg.SetStoryWindow(false))
+    }
     sh.on_quit(StudioMsg.Quit)
+    if !s.chat.toast.text.is_empty() {
+        sh.every("toast", std.time.millis(4000), StudioMsg.ToastTick)
+    }
     if active_video(s) {
         let ms: i64 = if s.playing {
             16
@@ -101,8 +120,22 @@ priv fn studio_shell(s: StudioState, mut sh: ui.app.Shell<ui.app.Main, StudioMsg
     sh.every("refresh", std.time.millis(1500), StudioMsg.RefreshTick)
 }
 
-priv fn studio_draw(_w: ui.app.Main, s: StudioState, mut v: ui.View<StudioMsg>) {
+priv fn studio_draw(w: StudioWin, s: StudioState, mut v: ui.View<StudioMsg>) {
+    if w is .Story {
+        let vw = v.width()
+        let vh = v.height()
+        let bg = v.style(ui.Style { bg: .Some(th_bg()), pad: ui.Insets.all(8.0) })
+        v.col("story-window", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(8.0), style: bg }, |mut v| {
+            cutfac.ui.draw_story(s, mut v, vw - 16.0, vh - 16.0)
+        })
+        return
+    }
     draw_studio(s, mut v)
+}
+
+priv fn story_window_sig(s: StudioState) -> str {
+    let sel = std.text.join(s.story.selection, ",")
+    "${s.story.item_id}|${s.story.item_created}|${s.story.rev}|$sel|${s.story.editing_cut}|${s.story.note_text}|${s.story.zoom_menu}|${s.story.refs_menu}|${s.story.sel_menu}|${s.story.mode}|${s.story.error}|${s.story.selection_invalid}|${s.chat.details_conflict}|${s.ko}|${s.story.view_zoom}|${s.story.view_pan_x}|${s.story.view_pan_y}|${s.story.draft_token}|${s.story.current_version}|${s.story.preview_open}|${s.story.locked}|${s.story.tool}|${s.story.line}|${s.story.visual}|${s.story.seconds}"
 }
 
 /// Only lightweight signals cross the shell callback boundary. Neither the GPU
@@ -134,7 +167,7 @@ priv fn release_stale_images(mut s: StudioState, mut window: ui.Window) needs { 
 }
 
 priv fn sync_media(
-    mut r: ui.app.Runner<ui.app.Main, StudioMsg>,
+    mut r: ui.app.Runner<StudioWin, StudioMsg>,
     ws: cutfac.core.Workspace,
     mut s: StudioState,
     mut media: StudioMedia,
@@ -150,7 +183,7 @@ priv fn sync_media(
         s.pending_media_release.is_empty() { return }
 
     let changed = false
-    let opened = r.with_window(ui.app.MAIN, |mut window| {
+    let opened = r.with_window(StudioWin.Main, |mut window| {
         release_stale_images(mut s, mut window)
         if media.player && !video {
             close_player(mut s, mut window)
@@ -174,7 +207,7 @@ priv fn sync_media(
     media.serial = s.media_serial
     media.seek = s.seek_serial
     media.playing = s.playing
-    if changed { r.invalidate(ui.app.MAIN) }
+    if changed { r.invalidate(StudioWin.Main) }
 }
 
 priv fn build_session_state(ws: cutfac.core.Workspace, profile: cutfac.desktop.Profile) -> StudioState
@@ -229,11 +262,11 @@ priv fn update_attention(mut attention: cutfac.desktop.Attention, ws: cutfac.cor
 /// run BEFORE the field's redraw, or View.field sees an external overwrite and
 /// clears its own undo history. Never fall back to video undo on a full inbox.
 fn studio_field_history(
-    mut r: ui.app.Runner<ui.app.Main, StudioMsg>,
+    mut r: ui.app.Runner<StudioWin, StudioMsg>,
     mut s: StudioState,
     redo: bool,
 ) -> bool needs { ui.WindowHost } {
-    let .Some(ix) = r.find_slot(ui.app.MAIN) else { return false }
+    let .Some(ix) = r.find_slot(StudioWin.Main) else { return false }
     let leased = r.take_slot(ix)
     if move leased is .Some(slot) {
         defer r.restore_slot(ix, move slot)
@@ -249,13 +282,14 @@ fn studio_field_history(
 /// Advance the production scene without borrowing a window from the runner
 /// until all native input in this turn has been dispatched.
 fn studio_turn(
-    mut r: ui.app.Runner<ui.app.Main, StudioMsg>,
+    mut r: ui.app.Runner<StudioWin, StudioMsg>,
     ws: cutfac.core.Workspace,
     mut s: StudioState,
     mut before_switch: cutfac.desktop.Profile,
     mut tick: StudioTicks,
 ) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, ui.WindowHost, cutfac.desktop.DesktopHost } {
-    r.next(mut s, studio_shell, studio_draw, |mut st, move msg, mut cmds| {
+    let story_sig_before = story_window_sig(s)
+    let alive = r.next(mut s, studio_shell, studio_draw, |mut st, move msg, mut cmds| {
         if !tick.quit && st.platform.switch_to.is_empty() {
             let focus_now = msg is .PaletteFocus || msg is .TimeFocus
             match move msg {
@@ -300,6 +334,11 @@ fn studio_turn(
             }
         }
     })
+    chat_text_areas_apply(mut r, ws, mut s)
+    if s.story_window && story_window_sig(s) != story_sig_before && r.is_open(StudioWin.Story) {
+        r.invalidate(StudioWin.Story)
+    }
+    alive
 }
 
 /// First-frame agent setup: auto-connect (one readiness probe per session, cached in
@@ -345,7 +384,7 @@ fn run_studio_session(
     // Agent detection for a restored Settings page runs after the first frame, next to
     // auto-connect, so the window opens without waiting for CLI probes.
     let restore_settings = s.active_tab == .Settings
-    let r = ui.app.Runner.open<ui.app.Main, StudioMsg>()
+    let r = ui.app.Runner.open<StudioWin, StudioMsg>()
     defer r.close()
     register_ui_fonts(mut r)
     // A native menu or URL callback does not itself emit a scene message.
@@ -366,7 +405,7 @@ fn run_studio_session(
         let tick = StudioTicks {}
         let alive = studio_turn(mut r, ws, mut s, mut before_switch, mut tick)
         if !opened {
-            if !r.is_open(ui.app.MAIN) { return .Exit { code: 2 } }
+            if !r.is_open(StudioWin.Main) { return .Exit { code: 2 } }
             opened = true
             try { cutfac.desktop.restore_window(profile)? } catch {
                 err => s.status_banner = describe_workspace_error(err)
@@ -380,7 +419,7 @@ fn run_studio_session(
         if auto_connect_pending && opened {
             auto_connect_pending = false
             studio_first_frame_init(ws, mut s, restore_settings)
-            r.invalidate(ui.app.MAIN)
+            r.invalidate(StudioWin.Main)
         }
         if !alive { break }
         if !s.platform.switch_to.is_empty() {
@@ -396,7 +435,7 @@ fn run_studio_session(
                     try { cutfac.desktop.save_profile(before_switch)? } catch {
                         rollback => s.status_banner = describe_workspace_error(rollback)
                     }
-                    r.invalidate(ui.app.MAIN)
+                    r.invalidate(StudioWin.Main)
                     continue
                 }
             }
@@ -420,28 +459,28 @@ fn run_studio_session(
                 break
             }
             s.platform.restart_requested = false
-            r.invalidate(ui.app.MAIN)
+            r.invalidate(StudioWin.Main)
         } else if !action.is_empty() {
             let field_handled = (action == "undo" || action == "redo") &&
                 studio_field_history(mut r, mut s, action == "redo")
             if !field_handled {
                 update_studio(ws, mut s, .Menu(action.clone()))
                 if s.palette_focus_pending {
-                    let _ = r.send(mut s, ui.app.MAIN, .RefreshTick, |mut st, move _m, mut cmds| {
+                    let _ = r.send(mut s, StudioWin.Main, .RefreshTick, |mut st, move _m, mut cmds| {
                         if st.palette_focus_pending && st.commands_open {
                             cmds.after(std.time.millis(30), StudioMsg.PaletteFocus)
                         }
                     })
                 }
             }
-            r.invalidate(ui.app.MAIN)
+            r.invalidate(StudioWin.Main)
         }
         // Leave an incoming link queued while a draft would otherwise be lost.
         if s.board.hook.is_empty() && s.board.editing_id.is_empty() && cutfac.desktop.app_link_waiting() {
             let prompt = cutfac.desktop.take_app_link()
             if !prompt.is_empty() {
                 update_studio(ws, mut s, .NewPrompt(move prompt))
-                r.invalidate(ui.app.MAIN)
+                r.invalidate(StudioWin.Main)
             }
         }
         let attention_id = cutfac.desktop.take_attention(mut attention, ws.root)
@@ -449,7 +488,7 @@ fn run_studio_session(
             for ix in 0..s.items.len() {
                 if s.items[ix].id == attention_id {
                     update_studio(ws, mut s, .Board(.OpenVideo(ix)))
-                    r.invalidate(ui.app.MAIN)
+                    r.invalidate(StudioWin.Main)
                     break
                 }
             }
@@ -463,13 +502,13 @@ fn run_studio_session(
                     // Don't consume a write that raced the refresh itself.
                     last_disk = sig
                 }
-                r.invalidate(ui.app.MAIN)
+                r.invalidate(StudioWin.Main)
             }
             let runs = path_signature(ws, cutfac.core.RUN_STORE_FILE)
             if runs != last_runs || disk_changed {
                 if !disk_changed && !s.chat.active {
                     load_chat(ws, mut s, false)
-                    r.invalidate(ui.app.MAIN)
+                    r.invalidate(StudioWin.Main)
                 }
                 update_attention(mut attention, ws, s)
                 last_runs = runs
@@ -478,7 +517,7 @@ fn run_studio_session(
         if tick.chat && s.chat.active {
             was_pumping = true
             if pump_chat(ws, mut s, mut runner) {
-                r.invalidate(ui.app.MAIN)
+                r.invalidate(StudioWin.Main)
             }
         }
         if was_pumping && !s.chat.active {
@@ -490,14 +529,14 @@ fn run_studio_session(
             } catch {
                 err => {
                     s.status_banner = describe_workspace_error(err)
-                    r.invalidate(ui.app.MAIN)
+                    r.invalidate(StudioWin.Main)
                 }
             }
         }
-        if tick.platform && s.platform.open && pump_platform(ws, mut s) { r.invalidate(ui.app.MAIN) }
+        if tick.platform && s.platform.open && pump_platform(ws, mut s) { r.invalidate(StudioWin.Main) }
         sync_media(mut r, ws, mut s, mut media, tick)
 
-        if r.window(ui.app.MAIN) is .Some(info) {
+        if r.window(StudioWin.Main) is .Some(info) {
             if info.w != last_size.w || info.h != last_size.h {
                 last_size = ui.Size { w: info.w, h: info.h }
                 placement_due = r.now_ns() + 500_000_000
@@ -516,7 +555,7 @@ fn run_studio_session(
     // Save dirty Details fields when the session ends (quit, window close, workspace
     // switch). Quit is never blocked: a refused/stale save leaves the panel state as is.
     studio_exit_save(ws, mut s)
-    let _ = r.with_window(ui.app.MAIN, |mut window| {
+    let _ = r.with_window(StudioWin.Main, |mut window| {
         close_player(mut s, mut window)
         close_gallery(mut s, mut window)
         release_stale_images(mut s, mut window)

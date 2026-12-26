@@ -94,6 +94,14 @@ pub struct StoryState {
     pub locked: bool = false
     /// True while one of the storyboard's text fields holds keyboard focus.
     pub field_focus: bool = false
+    /// Selection bar's "···" actions menu (selection-bar.tsx).
+    pub sel_menu: bool = false
+    /// Right/middle-button canvas panning.
+    pub panning: bool = false
+    pub pan_start_x: f64 = 0.0
+    pub pan_start_y: f64 = 0.0
+    pub pan_px: f32 = 0.0
+    pub pan_py: f32 = 0.0
 }
 
 pub enum StoryMsg {
@@ -137,6 +145,16 @@ pub enum StoryMsg {
     RefsMenu(bool)
     AddReference(str)
     FieldFocus(bool)
+    ToggleSelMenu
+    ClearSelection
+    InspectCut(str)
+    FitSelection
+    Zoom100
+    MinimapDrag(ui.DragEvent)
+    Wheel(f32, f32, f32, f32, f32)
+    PanDown(f32, f32, f32)
+    PanMove(f32, f32, f32)
+    PanUp
 }
 
 pub const STORY_WORLD_W: f32 = 640.0
@@ -895,7 +913,10 @@ pub fn on_story(ws: cutfac.core.Workspace, mut s: StudioState, move msg: StoryMs
         .EditLine(value) => { s.story.edit_line = value }
         .EditVisual(value) => { s.story.edit_visual = value }
         .EditSeconds(value) => { s.story.edit_seconds = value }
-        .EditCut(id) => story_begin_cut_edit(mut s, id)
+        .EditCut(id) => {
+            s.story.mode = 0
+            story_begin_cut_edit(mut s, id)
+        }
         .CancelEdit => story_end_cut_edit(mut s.story)
         .AddCut => story_mutate_cut(ws, mut s, true, false)
         .SaveCut => story_mutate_cut(ws, mut s, false, false)
@@ -981,6 +1002,46 @@ pub fn on_story(ws: cutfac.core.Workspace, mut s: StudioState, move msg: StoryMs
         }
         .AddReference(rel) => story_add_reference(ws, mut s, rel),
         .FieldFocus(on) => { s.story.field_focus = on }
+        .ToggleSelMenu => {
+            s.story.sel_menu = !s.story.sel_menu
+            s.story.zoom_menu = false
+            s.story.refs_menu = false
+        }
+        .ClearSelection => {
+            s.story.selection = []
+            s.story.sel_menu = false
+            story_refresh_selection(mut s.story)
+        }
+        .InspectCut(id) => {
+            s.story.mode = 0
+            story_begin_cut_edit(mut s, id)
+        }
+        .FitSelection => {
+            story_fit_selection(mut s.story)
+        }
+        .Zoom100 => {
+            s.story.view_zoom = 1.0
+            story_clamp_pan(mut s.story)
+        }
+        .MinimapDrag(ev) => {
+            story_on_minimap_drag(mut s.story, ev)
+        }
+        .Wheel(x, y, dx, dy, rect_w) => {
+            story_wheel_zoom(mut s.story, x, y, dx, dy, rect_w)
+        }
+        .PanDown(x, y, _rect_w) => {
+            s.story.panning = true
+            s.story.pan_start_x = s.story.view_pan_x
+            s.story.pan_start_y = s.story.view_pan_y
+            s.story.pan_px = x
+            s.story.pan_py = y
+        }
+        .PanMove(x, y, rect_w) => {
+            if s.story.panning {
+                story_pan_move(mut s.story, x, y, rect_w)
+            }
+        }
+        .PanUp => { s.story.panning = false }
     }
 }
 
@@ -1212,6 +1273,19 @@ priv fn draw_story_versions(s: StudioState, mut v: ui.View<StudioMsg>, width: f3
 pub fn draw_story(s: StudioState, mut v: ui.View<StudioMsg>, width: f32, height: f32) {
     let ko = s.ko
     v.col("story-root", ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: height }, gap: 0.0 }) { mut v =>
+        if !s.story.field_focus {
+            v.key(ui.KeyIn.Char { ch: 118u32 }, ui.Mods {}, StudioMsg.Story(.Tool(0)))
+            v.key(ui.KeyIn.Char { ch: 104u32 }, ui.Mods {}, StudioMsg.Story(.Tool(3)))
+            v.key(ui.KeyIn.Char { ch: 110u32 }, ui.Mods {}, StudioMsg.Story(.AddNote))
+            v.key(ui.KeyIn.Char { ch: 114u32 }, ui.Mods {}, StudioMsg.Story(.Tool(4)))
+            v.key(ui.KeyIn.Escape, ui.Mods {}, StudioMsg.Story(.ClearSelection))
+            v.key(ui.KeyIn.Char { ch: 49u32 }, ui.Mods { shift: true }, StudioMsg.Story(.FitView))
+            v.key(ui.KeyIn.Char { ch: 50u32 }, ui.Mods { shift: true }, StudioMsg.Story(.FitSelection))
+            v.key(ui.KeyIn.Char { ch: 48u32 }, ui.Mods { shift: true }, StudioMsg.Story(.Zoom100))
+            v.key(ui.KeyIn.Char { ch: 61u32 }, ui.Mods {}, StudioMsg.Story(.ZoomIn))
+            v.key(ui.KeyIn.Char { ch: 43u32 }, ui.Mods { shift: true }, StudioMsg.Story(.ZoomIn))
+            v.key(ui.KeyIn.Char { ch: 45u32 }, ui.Mods {}, StudioMsg.Story(.ZoomOut))
+        }
         v.row("story-header", ui.Box {
             w: .Fixed { pt: width }
             h: .Fixed { pt: 36.0 }
@@ -1222,7 +1296,12 @@ pub fn draw_story(s: StudioState, mut v: ui.View<StudioMsg>, width: f32, height:
         }) { mut v =>
             let label_st = v.style(ui.Style { font: th_font(12.0, 400u16), color: .Some(th_fg()) })
             v.text_box("story-title", tr(ko, "Storyboard", "스토리보드"), .Hug, .Fixed { pt: 16.0 }, label_st)
-            th_icon_button(mut v, "story-close", "x", .Ghost, 28.0, 16.0, false, true, StudioMsg.SetTab(StudioTab.Editor.index().to_u8()))
+            let close_msg = if s.story_window {
+                StudioMsg.SetStoryWindow(false)
+            } else {
+                StudioMsg.SetTab(StudioTab.Editor.index().to_u8())
+            }
+            th_icon_button(mut v, "story-close", "x", .Ghost, 28.0, 16.0, false, true, close_msg)
         }
         v.rect("story-gap", ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: 4.0 } })
         let cw = ui.nonneg_f32(width - 32.0)
@@ -1298,7 +1377,66 @@ priv fn draw_story_selection_bar(s: StudioState, mut v: ui.View<StudioMsg>, cw: 
                         th_button_on(mut v, "note-revert", tr(ko, "Revert", "취소"), "", .Ghost, .Xs, false, true, StudioMsg.Story(.RevertNote), th_popover())
                     }
                 } else {
-                    story_small_text(mut v, "story-selected-label", tr(ko, "Selected", "선택됨"), 400u16, th_muted_fg())
+                    let count = s.story.selection.len()
+                    let label = if count == 1u64 {
+                        tr(ko, "1 selected", "1개 선택됨")
+                    } else {
+                        tr(ko, "$count selected", "${count}개 선택됨")
+                    }
+                    story_small_text(mut v, "story-selected-label", label, 500u16, th_fg())
+                    th_icon_button_on(mut v, "story-select-menu", "ellipsis", .Ghost, 24.0, 16.0, false, true, StudioMsg.Story(.ToggleSelMenu), th_popover())
+                    v.describe(0, tr(ko, "Selection actions", "선택 작업"))
+                }
+                let first_cut = ""
+                let cut_count = 0u64
+                for cut in s.story.cuts {
+                    if s.story.selection.contains(cut.id) {
+                        if first_cut.is_empty() { first_cut = cut.id.clone() }
+                        cut_count += 1u64
+                    }
+                }
+                if cut_count > 0u64 {
+                    th_button_on(
+                        mut v,
+                        "story-select-inspect",
+                        tr(ko, "Inspect", "크게 보기"),
+                        "",
+                        .Ghost,
+                        .Xs,
+                        false,
+                        true,
+                        StudioMsg.Story(.InspectCut(first_cut.clone())),
+                        th_popover(),
+                    )
+                    th_button_on(
+                        mut v,
+                        "story-select-edit",
+                        tr(ko, "Edit shot", "컷 편집"),
+                        "",
+                        .Ghost,
+                        .Xs,
+                        false,
+                        !s.story.locked,
+                        StudioMsg.Story(.EditCut(first_cut.clone())),
+                        th_popover(),
+                    )
+                    let apply_msg = if s.story.preview_open && !s.story.adopt_ids.is_empty() {
+                        StudioMsg.Story(.ApplyAdopt)
+                    } else {
+                        StudioMsg.Story(.PreviewAdopt)
+                    }
+                    th_button_on(
+                        mut v,
+                        "story-select-adopt",
+                        tr(ko, "Apply to video", "영상에 적용"),
+                        "check",
+                        .Ghost,
+                        .Xs,
+                        false,
+                        !s.story.locked,
+                        apply_msg,
+                        th_popover(),
+                    )
                 }
                 if has_arrow {
                     let tag_label = if arrow_tag == "subject" { tr(ko, "Subject", "피사체") } else if arrow_tag == "entrance" { tr(ko, "Entrance", "등장") } else { tr(ko, "Camera", "카메라") }
@@ -1306,6 +1444,31 @@ priv fn draw_story_selection_bar(s: StudioState, mut v: ui.View<StudioMsg>, cw: 
                 }
                 th_icon_button_on(mut v, "story-delete", "trash-2", .Ghost, 24.0, 12.0, false, true, StudioMsg.Story(.DeleteSelected), th_popover())
             }
+        }
+        if s.story.sel_menu && !has_note {
+            v.row("story-select-menu-row", ui.Box { w: .Fixed { pt: cw }, h: .Hug, gap: 0.0, align: .Center, justify: .Center }, |mut v| {
+                v.row("story-select-menu", ui.Box {
+                    w: .Hug
+                    h: .Fixed { pt: 32.0 }
+                    gap: 6.0
+                    align: .Center
+                    style: panel_st
+                }, |mut v| {
+                    th_button_on(
+                        mut v,
+                        "story-select-clear",
+                        tr(ko, "Clear selection", "선택 해제"),
+                        "x",
+                        .Ghost,
+                        .Xs,
+                        false,
+                        true,
+                        StudioMsg.Story(.ClearSelection),
+                        th_popover(),
+                    )
+                    th_text(mut v, "story-select-esc", "Esc", 12.0, 400u16, th_muted_fg())
+                })
+            })
         }
     }
 }

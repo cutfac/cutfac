@@ -89,6 +89,8 @@ pub enum StudioMsg {
     RefreshTick
     PlatformTick
     GalleryTick
+    ToastTick
+    SetStoryWindow(bool)
 }
 
 /// Studio UI state. Substates are owned by feature modules and default-constructed here.
@@ -144,6 +146,8 @@ pub struct StudioState {
     pub range_start: f64 = -1.0
     pub range_end: f64 = -1.0
     pub r#region: Option<cutfac.core.Region> = .None
+    /// True while the storyboard canvas is detached into its own window.
+    pub story_window: bool = false
 }
 
 /// Selected workspace item id, or empty when the workspace has no items.
@@ -1122,6 +1126,12 @@ priv fn update_studio_inner(
         .RefreshTick => (),
         .PlatformTick => (),
         .GalleryTick => (),
+        .ToastTick => {
+            if !s.chat.toast.text.is_empty() { cutfac.ui.shell_toast_clear(mut s) }
+        }
+        .SetStoryWindow(open) => {
+            s.story_window = open
+        }
     }
     let after = studio_page(s)
     if before != after && !history {

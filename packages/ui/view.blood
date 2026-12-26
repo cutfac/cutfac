@@ -96,25 +96,49 @@ pub fn error_tone(text: str) -> bool {
     text.contains("Error") || text.contains("missing") || text.contains("없는")
 }
 
-priv fn shell_chat_panel_width(panel_w: f32) -> f32 {
+/// editor-layout.ts PANEL.chat (initial 420, min 300) and center.min 360 + padding 32.
+pub fn shell_chat_panel_width(panel_w: f32) -> f32 {
     let avail = if panel_w > 1.0 { panel_w - 1.0 } else { 0.0 }
-    let want = if avail - 420.0 >= 460.0 {
+    let want = if avail - 420.0 >= 392.0 {
         420.0
     } else {
-        let room = avail - 460.0
-        if room > 320.0 { room } else { 320.0 }
+        let room = avail - 392.0
+        if room > 300.0 { room } else { 300.0 }
     }
     if want > avail { avail } else { want }
 }
 
-priv fn draw_video_workspace(s: StudioState, mut v: ui.View<StudioMsg>, w: f32, h: f32) {
+/// editor-layout.ts widthFor(0) = 300 + 1 + 360 + 32: below this the chat folds under the stage.
+pub fn shell_editor_stacks(w: f32) -> bool {
+    w < 693.0
+}
+
+pub fn draw_video_workspace(s: StudioState, mut v: ui.View<StudioMsg>, w: f32, h: f32) {
     if w <= 1.0 || h <= 1.0 {
+        return
+    }
+    let div_st = v.style(ui.Style { bg: .Some(th_border()) })
+    if shell_editor_stacks(w) {
+        let chat_h_raw = h - 1.0 - 480.0
+        let chat_h = if chat_h_raw < 200.0 { 200.0 } else if chat_h_raw > 320.0 { 320.0 } else { chat_h_raw }
+        let mut_chat_h = if chat_h > h * 0.5 && h > 4.0 { h * 0.5 } else { chat_h }
+        let left_h = if h - mut_chat_h - 1.0 > 1.0 { h - mut_chat_h - 1.0 } else { 1.0 }
+        v.col("video-workspace", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }, |mut v| {
+            v.col("edit-pane", ui.Box { w: .Fill, h: .Fixed { pt: left_h } }, |mut v| {
+                cutfac.ui.draw_edit(s, mut v, w, left_h)
+            })
+            v.col("split-divider", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st }, |mut v| {
+                v.decorative()
+            })
+            v.col("chat-pane", ui.Box { w: .Fill, h: .Fixed { pt: mut_chat_h } }, |mut v| {
+                cutfac.ui.draw_chat(s, mut v, w, mut_chat_h)
+            })
+        })
         return
     }
     let right_w = shell_chat_panel_width(w)
     let left_raw = w - right_w - 1.0
     let left_w = if left_raw > 1.0 { left_raw } else { 1.0 }
-    let div_st = v.style(ui.Style { bg: .Some(th_border()) })
     v.row("video-workspace", ui.Box { w: .Fill, h: .Fill, gap: 0.0, align: .Start }, |mut v| {
         v.col("edit-pane", ui.Box { w: .Fixed { pt: left_w }, h: .Fill }, |mut v| {
             cutfac.ui.draw_edit(s, mut v, left_w, h)
@@ -136,7 +160,7 @@ priv fn draw_stage(s: StudioState, mut v: ui.View<StudioMsg>, w: f32, h: f32) {
     match s.active_tab {
         .Board => cutfac.ui.draw_board(s, mut v, w, h)
         .Editor => draw_video_workspace(s, mut v, w, h)
-        .Storyboard => cutfac.ui.draw_story(s, mut v, w, h)
+        .Storyboard => if s.story_window { draw_video_workspace(s, mut v, w, h) } else { cutfac.ui.draw_story(s, mut v, w, h) }
         .Timeline => draw_video_workspace(s, mut v, w, h)
         .Formats => cutfac.ui.draw_board(s, mut v, w, h)
         .Brief => cutfac.ui.draw_board(s, mut v, w, h)

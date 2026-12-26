@@ -253,7 +253,7 @@ priv fn shell_sm_padded_button(
     v.describe(if enabled { 0u8 } else { ui.DISABLED }, label)
 }
 
-priv fn shell_status_select(s: StudioState, mut v: ui.View<StudioMsg>) {
+priv fn shell_status_select(s: StudioState, mut v: ui.View<StudioMsg>, show_label: bool) {
     let status = match s.selected_summary() {
         .Some(item) => item.status.clone(),
         .None => "drafting"
@@ -268,25 +268,119 @@ priv fn shell_status_select(s: StudioState, mut v: ui.View<StudioMsg>) {
         pad: ui.Insets { left: 13.0, top: 0.0, right: 9.0, bottom: 0.0 }
         focus_for: id
     })
-    v.row("tb-status", ui.Box { w: .Fixed { pt: 58.0 }, h: .Fixed { pt: 28.0 }, gap: 4.0, align: .Center, style: st }, |mut v| {
-        th_status_dot(mut v, "tb-status-dot", status.clone(), 16.0)
-        th_icon(mut v, "tb-status-chevron", "chevron-down", 16.0, th_muted_fg())
-    })
+    let label = board_status_label(s.ko, status.clone())
+    if show_label {
+        v.row("tb-status", ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, gap: 4.0, align: .Center, style: st }, |mut v| {
+            th_status_dot(mut v, "tb-status-dot", status.clone(), 16.0)
+            th_text(mut v, "tb-status-value", label.clone(), 13.0, 400u16, th_fg())
+            th_icon(mut v, "tb-status-chevron", "chevron-down", 16.0, th_muted_fg())
+        })
+    } else {
+        v.row("tb-status", ui.Box { w: .Fixed { pt: 58.0 }, h: .Fixed { pt: 28.0 }, gap: 4.0, align: .Center, style: st }, |mut v| {
+            th_status_dot(mut v, "tb-status-dot", status.clone(), 16.0)
+            th_icon(mut v, "tb-status-chevron", "chevron-down", 16.0, th_muted_fg())
+        })
+    }
     v.on_click(StudioMsg.Menu("status-menu"))
-    v.describe(ui.SELECTABLE, board_status_label(s.ko, status))
+    v.describe(ui.SELECTABLE, label)
 }
 
-priv fn shell_editor_actions(s: StudioState, mut v: ui.View<StudioMsg>) {
+/// A title-bar button whose label shows only when the title container is at least 5xl (1024pt),
+/// mirroring `@max-5xl/title:sr-only` (item-toolbar.tsx).
+priv fn shell_title_button(
+    mut v: ui.View<StudioMsg>,
+    key: str,
+    label: str,
+    icon: str,
+    variant: ThVariant,
+    icon_pt: f32,
+    pad_l: f32,
+    pad_r: f32,
+    box_w: f32,
+    show_label: bool,
+    enabled: bool,
+    move msg: StudioMsg,
+) {
+    if !show_label {
+        shell_icon_only_button(
+            mut v, key, icon, variant, box_w, 28.0, icon_pt, pad_l, pad_r, enabled, move msg,
+        )
+        return
+    }
+    let base = th_vibrancy()
+    let ghost = variant is ThVariant.Ghost
+    let bg = if ghost {
+        shell_clear()
+    } else if variant is ThVariant.Primary {
+        if enabled { th_brand() } else { th_over(base, 0xF3BA25, 0.5) }
+    } else if variant is ThVariant.Outline {
+        if enabled { th_glass(0xFAFAFA, 0.06) } else { th_over(base, 0xFAFAFA, 0.03) }
+    } else {
+        shell_clear()
+    }
+    let hover = if variant is ThVariant.Primary {
+        if enabled { th_brand_hover() } else { bg }
+    } else if variant is ThVariant.Outline {
+        if enabled { th_glass(0xFAFAFA, 0.10) } else { bg }
+    } else if enabled {
+        th_glass(0x2A2A2A, 0.50)
+    } else {
+        shell_clear()
+    }
+    let ink = if !enabled {
+        th_glass_disabled_ink()
+    } else if variant is ThVariant.Primary {
+        th_brand_fg()
+    } else {
+        th_fg()
+    }
+    let id = v.scope_id().child(key)
+    let outer_st = v.style(ui.Style { focus_for: id })
+    let fill_st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(hover)
+        inherit_hover: true
+        radius: 7.0
+    })
+    let content_st = v.style(ui.Style {
+        border_w: 1.0
+        border: .Some(shell_clear())
+        pad: ui.Insets { left: pad_l, top: 0.0, right: pad_r, bottom: 0.0 }
+    })
+    v.stack(key, ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, gap: 0.0, style: outer_st }, |mut v| {
+        v.col("bg-layer", ui.Box { w: .Fill, h: .Fill, gap: 0.0, pad: ui.Insets.all(1.0) }, |mut v| {
+            v.rect("fill", ui.Box { w: .Fill, h: .Fill, style: fill_st })
+            v.decorative()
+        })
+        v.row("content", ui.Box { w: .Hug, h: .Fill, gap: 8.0, align: .Center, style: content_st }, |mut v| {
+            th_icon(mut v, "icon", icon, icon_pt, ink)
+            th_text(mut v, "label", label.clone(), 13.0, 500u16, ink)
+        })
+    })
+    if enabled {
+        v.on_click(move msg)
+    }
+    v.describe(if enabled { 0u8 } else { ui.DISABLED }, label)
+}
+
+/// `@max-5xl/title`: labels show when the title container is 1024pt or wider.
+pub fn shell_title_wide(vw: f32, sidebar_visible: bool) -> bool {
+    let lead_left: f32 = if sidebar_visible { 248.0 } else { 208.0 }
+    vw - lead_left - 24.0 >= 1024.0
+}
+
+priv fn shell_editor_actions(s: StudioState, mut v: ui.View<StudioMsg>, wide: bool) {
     let captioning = shell_editing_caption(s)
-    let can_undo = !captioning && shell_edit_can_undo(s)
-    let can_redo = !captioning && shell_edit_can_redo(s)
+    let running = s.chat.running && s.chat.run_item == s.selected_id()
+    let can_undo = !captioning && !running && shell_edit_can_undo(s)
+    let can_redo = !captioning && !running && shell_edit_can_redo(s)
     let history = if captioning { Option<StudioMsg>.None } else { shell_edit_history_msg(s) }
     let history_on = !captioning && history is .Some(_)
 
     if !captioning {
-        shell_icon_only_button(
-            mut v, "tb-canvas", "panels-top-left", .Ghost, 42.0, 28.0, 16.0, 13.0, 13.0,
-            true, StudioMsg.SetTab(2),
+        shell_title_button(
+            mut v, "tb-canvas", tr(s.ko, "Planning canvas", "기획 캔버스"), "panels-top-left",
+            .Ghost, 16.0, 13.0, 13.0, 42.0, wide, true, StudioMsg.SetTab(2),
         )
         shell_spacer_w(mut v, "tb-gap-canvas", 8.0)
     }
@@ -304,19 +398,26 @@ priv fn shell_editor_actions(s: StudioState, mut v: ui.View<StudioMsg>) {
 
     if !captioning {
         shell_spacer_w(mut v, "tb-gap-keyboard", 8.0)
+        let exporting = s.edit.export_status == "running" || s.edit.export_status == "rendering"
         let export_msg = shell_edit_export_msg(s)
-        let export_on = export_msg is .Some(_)
+        let export_on = export_msg is .Some(_) && !exporting
         let do_export = match export_msg {
             .Some(m) => m,
             .None => StudioMsg.RefreshTick
         }
-        shell_icon_only_button(
-            mut v, "tb-export", "download", .Outline, 38.0, 28.0, 16.0, 9.0, 13.0,
-            export_on, move do_export,
+        let export_label = if exporting {
+            tr(s.ko, "Exporting", "내보내는 중")
+        } else {
+            tr(s.ko, "Export", "내보내기")
+        }
+        let export_icon = if exporting { "loader-circle" } else { "download" }
+        shell_title_button(
+            mut v, "tb-export", export_label, export_icon, .Outline, 16.0, 9.0, 13.0, 38.0,
+            wide, export_on, move do_export,
         )
     }
     shell_spacer_w(mut v, "tb-gap-export", 8.0)
-    shell_status_select(s, mut v)
+    shell_status_select(s, mut v, wide)
 }
 
 pub fn shell_draw_titlebar(
@@ -348,7 +449,7 @@ pub fn shell_draw_titlebar(
             shell_titlebar_lead(s, mut v)
         })
         v.row("titlebar-actions", ui.Box { w: .Hug, h: .Fill, gap: 0.0, align: .Center }, |mut v| {
-            shell_titlebar_actions(s, mut v, vw)
+            shell_titlebar_actions(s, mut v, vw, sidebar_visible)
         })
     })
 }
@@ -396,8 +497,8 @@ priv fn shell_titlebar_lead(s: StudioState, mut v: ui.View<StudioMsg>) {
     }
 }
 
-priv fn shell_titlebar_actions(s: StudioState, mut v: ui.View<StudioMsg>, vw: f32) {
-    let _ = vw
+priv fn shell_titlebar_actions(s: StudioState, mut v: ui.View<StudioMsg>, vw: f32, sidebar_visible: bool) {
+    let wide = shell_title_wide(vw, sidebar_visible)
     if s.platform.open {
         return
     }
@@ -433,7 +534,7 @@ priv fn shell_titlebar_actions(s: StudioState, mut v: ui.View<StudioMsg>, vw: f3
                 .Primary, .Sm, false, true, StudioMsg.Board(.ToggleCreateFormatForm),
             )
         }
-        .Editor | .Timeline => shell_editor_actions(s, mut v),
+        .Editor | .Timeline => shell_editor_actions(s, mut v, wide),
         .Storyboard => {
             th_button_glass(
                 mut v, "tb-agent-chat", tr(s.ko, "Agent chat", "에이전트 채팅"), "message-square",
@@ -442,7 +543,7 @@ priv fn shell_titlebar_actions(s: StudioState, mut v: ui.View<StudioMsg>, vw: f3
             shell_spacer_w(mut v, "tb-gap-agent", 4.0)
             shell_sm_padded_button(
                 mut v, "tb-open-window", tr(s.ko, "Open in new window", "새 창에서 열기"),
-                "app-window", .Outline, false, Option<StudioMsg>.None,
+                "app-window", .Outline, true, .Some(StudioMsg.SetStoryWindow(true)),
             )
         }
         _ => ()
@@ -753,6 +854,23 @@ pub fn shell_draw_sidebar(s: StudioState, mut v: ui.View<StudioMsg>) {
 // Overlays
 // ---------------------------------------------------------------------------
 
+/// A shell-wide toast (sonner-style), top center of the content panel. Held in ChatState.toast.
+pub struct ShellToast {
+    pub text: str = ""
+    pub action_label: str = ""
+    pub action_msg: Option<StudioMsg> = .None
+    pub check: bool = true
+}
+
+/// Show `text` as the shell toast, with an optional action (e.g. "Show in Finder").
+pub fn shell_toast(mut s: StudioState, text: str, action_label: str, action_msg: Option<StudioMsg>) {
+    s.chat.toast = ShellToast { text: text.clone(), action_label: action_label.clone(), action_msg: action_msg.clone(), check: true }
+}
+
+pub fn shell_toast_clear(mut s: StudioState) {
+    s.chat.toast = ShellToast {}
+}
+
 pub fn shell_draw_overlays(
     s: StudioState,
     mut v: ui.View<StudioMsg>,
@@ -761,7 +879,9 @@ pub fn shell_draw_overlays(
     panel_x: f32,
     panel_w: f32,
 ) {
-    if error_tone(s.status_banner) && !s.status_banner.is_empty() {
+    if !s.chat.toast.text.is_empty() {
+        shell_draw_shell_toast(s, mut v, vw, vh, panel_x, panel_w)
+    } else if error_tone(s.status_banner) && !s.status_banner.is_empty() {
         shell_draw_toast(s, mut v, vw, vh, panel_x, panel_w)
     }
     if s.workspace_menu_open {
@@ -827,6 +947,73 @@ priv fn shell_draw_toast(
         let fitted = shell_ellipsize(mut v, s.status_banner.clone(), font, if panel_w > 120.0 { panel_w - 80.0 } else { 40.0 })
         v.row("status-toast", ui.Box { w: .Hug, h: .Hug, gap: 0.0, align: .Center, style: bg_st }, |mut v| {
             v.text("message", fitted, text_st)
+        })
+    })
+}
+
+/// Generic shell toast: top center of the content panel, dark card, check icon, action button.
+priv fn shell_draw_shell_toast(
+    s: StudioState,
+    mut v: ui.View<StudioMsg>,
+    vw: f32,
+    vh: f32,
+    panel_x: f32,
+    panel_w: f32,
+) {
+    let _ = vh
+    let t = s.chat.toast.clone()
+    let layer_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: false
+        pad: ui.Insets {
+            left: panel_x
+            top: 64.0
+            right: vw - panel_x - panel_w
+            bottom: 0.0
+        }
+    })
+    let card_st = v.style(ui.Style {
+        bg: .Some(th_popover())
+        border_w: 1.0
+        border: .Some(th_over(th_popover(), 0xFAFAFA, 0.10))
+        radius: 8.0
+        pad: ui.Insets { left: 14.0, top: 10.0, right: 10.0, bottom: 10.0 }
+        shadow_blur: 12.0
+        shadow_dy: 4.0
+        shadow_alpha: 0.24
+    })
+    let font = th_font(13.0, 400u16)
+    let max_w = if panel_w > 160.0 { panel_w - 120.0 } else { 40.0 }
+    let fitted = shell_ellipsize(mut v, t.text.clone(), font, max_w)
+    let text_st = v.style(ui.Style { font, color: .Some(th_fg()) })
+    v.row("toast-layer", ui.Box {
+        w: .Fill, h: .Fill, gap: 0.0, align: .Start, justify: .Center, style: layer_st
+    }, |mut v| {
+        v.row("shell-toast", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center, style: card_st }, |mut v| {
+            if t.check {
+                th_icon(mut v, "toast-check", "check", 16.0, th_fg())
+            }
+            v.text("toast-message", fitted, text_st)
+            if !t.action_label.is_empty() {
+                let id = v.scope_id().child("toast-action")
+                let st = v.style(ui.Style {
+                    font: th_font(12.0, 500u16)
+                    color: .Some(th_fg())
+                    bg: .Some(th_fg_a(0.08))
+                    hover_bg: .Some(th_fg_a(0.14))
+                    pressed_bg: .Some(th_fg_a(0.20))
+                    radius: 6.0
+                    pad: ui.Insets { left: 10.0, top: 4.0, right: 10.0, bottom: 4.0 }
+                    focus_for: id
+                })
+                v.row("toast-action", ui.Box { w: .Hug, h: .Fixed { pt: 24.0 }, gap: 0.0, align: .Center, justify: .Center, style: st }, |mut v| {
+                    th_text(mut v, "label", t.action_label.clone(), 12.0, 500u16, th_fg())
+                })
+                match t.action_msg {
+                    .Some(m) => v.on_click(m)
+                    .None => {}
+                }
+            }
         })
     })
 }

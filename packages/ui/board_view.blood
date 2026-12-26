@@ -676,32 +676,7 @@ priv fn board_brief_col(w: f32) -> (f32, f32) {
 }
 
 priv fn board_model_label(s: StudioState) -> str {
-    let choice = s.chat.agent.trim().clone()
-    if choice == "queue" {
-        return tr(s.ko, "Queue", "대기열")
-    }
-    let model = s.chat.model.trim().clone()
-    if !model.is_empty() {
-        if model.len() <= 24u64 { return model }
-        let cut = cutfac.core.truncate_bytes(model, 24u64)
-        return "$cut…"
-    }
-    tr(s.ko, "Default model", "기본 모델")
-}
-
-/// Mirrors chat.blood's private effort labels so the new-video picker shows the same words.
-priv fn board_effort_label(ko: bool, value: str) -> str {
-    match value.trim() {
-        "" => tr(ko, "Default", "기본값")
-        "none" => tr(ko, "None", "없음")
-        "minimal" => tr(ko, "Minimal", "최소")
-        "low" => tr(ko, "Low", "낮음")
-        "medium" => tr(ko, "Medium", "보통")
-        "high" => tr(ko, "High", "높음")
-        "xhigh" => tr(ko, "Extra high", "매우 높음")
-        "max" => tr(ko, "Max", "최대")
-        other => other.clone()
-    }
+    chat_model_label(s)
 }
 
 priv fn board_effort_next_index(value: str) -> u8 {
@@ -711,37 +686,6 @@ priv fn board_effort_next_index(value: str) -> u8 {
         "medium" => 3u8
         _ => 0u8
     }
-}
-
-priv fn board_agent_mark(mut v: ui.View<StudioMsg>, agent: str) {
-    let choice = agent.trim().clone()
-    if !(choice == "claude" || choice == "codex" || choice == "opencode" || choice == "antigravity") {
-        return
-    }
-    let label = board_agent_label(false, choice.clone())
-    let letter = if label.is_empty() { "?" } else { label[0..1u64].clone() }
-    let bg = match choice.clone() {
-        "claude" => ui.Color.from_rgb(0xD97757u32, 1.0)
-        "codex" => th_fg()
-        "opencode" => ui.Color.from_rgb(0x3B3B3Bu32, 1.0)
-        _ => th_muted()
-    }
-    let ink = if choice == "codex" { th_bg() } else { th_fg() }
-    let st = v.style(ui.Style { bg: .Some(bg), radius: 4.0 })
-    let tx = v.style(ui.Style {
-        font: ui.Font.aligned(9.0, ui.FACE_SEMIBOLD, .Center)
-        color: .Some(ink)
-    })
-    v.col("composer-model-mark", ui.Box {
-        w: .Fixed { pt: 14.0 }
-        h: .Fixed { pt: 14.0 }
-        align: .Center
-        justify: .Center
-        style: st
-    }, |mut v| {
-        v.decorative()
-        v.text("glyph", letter, tx)
-    })
 }
 
 priv fn draw_composer_model(s: StudioState, mut v: ui.View<StudioMsg>) {
@@ -764,7 +708,7 @@ priv fn draw_composer_model(s: StudioState, mut v: ui.View<StudioMsg>) {
         w: .Hug, h: .Fixed { pt: 24.0 }, gap: 4.0, align: .Center, style: st
     }, |mut v| {
         if agent != "queue" && !agent.is_empty() {
-            board_agent_mark(mut v, agent.clone())
+            chat_agent_mark(mut v, agent.clone())
         }
         th_text(mut v, "label", short.clone(), 13.0, 500u16, th_fg())
         th_icon(mut v, "chev", "chevron-down", 14.0, th_muted_fg())
@@ -785,7 +729,7 @@ priv fn draw_composer_effort(s: StudioState, mut v: ui.View<StudioMsg>) {
         pad: ui.Insets { left: 9.0, top: 0.0, right: 9.0, bottom: 0.0 }
         focus_for: id
     })
-    let shown = board_effort_label(s.ko, s.chat.effort.clone())
+    let shown = chat_effort_shown(s)
     let next = board_effort_next_index(s.chat.effort.clone())
     v.row("composer-effort", ui.Box {
         w: .Hug, h: .Fixed { pt: 24.0 }, gap: 4.0, align: .Center, style: st

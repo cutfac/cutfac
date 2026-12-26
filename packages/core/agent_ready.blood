@@ -1105,3 +1105,241 @@ pub fn connect_codex(
     defer unlock_edit(move lock)
     ar_register_codex(ws, cli_bin, trimmed_program, ws_real)
 }
+
+// ---------------------------------------------------------------------------
+// Claude model catalog (models.ts: claudeCatalog / claudeChoices)
+// ---------------------------------------------------------------------------
+
+/// One entry of the Claude SDK model catalog (models.ts: ClaudeModel).
+pub struct ClaudeCatalogModel {
+    pub value: str = ""
+    pub resolved_model: str = ""
+    pub display_name: str = ""
+    pub supports_effort: bool = true
+    pub efforts: Vec<str> = []
+}
+
+const AR_CLAUDE_MODELS_ID: str = "cutfac-models"
+const AR_CLAUDE_EFFORTS: [str; 5] = ["low", "medium", "high", "xhigh", "max"]
+
+/// Main's built-in catalog when an installed CLI cannot answer initialize.
+priv fn ar_claude_catalog_entry(value: str, resolved: str) -> ClaudeCatalogModel {
+    let efforts: Vec<str> = []
+    for e in AR_CLAUDE_EFFORTS { efforts.push(e.clone()) }
+    ClaudeCatalogModel {
+        value: value.clone()
+        resolved_model: resolved.clone()
+        display_name: ""
+        supports_effort: true
+        efforts: move efforts
+    }
+}
+
+pub fn claude_fallback_catalog() -> Vec<ClaudeCatalogModel> {
+    [
+        ar_claude_catalog_entry("opus", "claude-opus-5-5"),
+        ar_claude_catalog_entry("fable", "claude-fable-5-1"),
+        ar_claude_catalog_entry("sonnet", "claude-sonnet-5-5"),
+        ar_claude_catalog_entry("haiku", "claude-haiku-5-5"),
+    ]
+}
+
+/// The one-line initialize request: list models only (no user turn, hooks, tools or saved session).
+pub fn claude_model_catalog_wire() -> str {
+    "{\"type\":\"control_request\",\"request_id\":\"${AR_CLAUDE_MODELS_ID}\",\"request\":{\"subtype\":\"initialize\"}}\n"
+}
+
+/// The initialization arguments main passes to `claude` (models.ts: claudeCatalog).
+pub fn claude_model_catalog_args() -> Vec<str> {
+    [
+        "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+        "--safe-mode", "--setting-sources", "user", "--strict-mcp-config", "--tools", "",
+        "--no-session-persistence",
+    ]
+}
+
+priv fn ar_catalog_effort(text: str) -> Option<str> {
+    for e in AR_CLAUDE_EFFORTS {
+        if e == text { return .Some(e.clone()) }
+    }
+    .None
+}
+
+priv fn ar_parse_catalog_model(node: view std.json.Value) -> Option<ClaudeCatalogModel> {
+    if !node.is_object() { return .None }
+    let .Some(value_view) = node.get_view("value") else { return .None }
+    let .Some(value) = value_view.as_str() else { return .None }
+    if value.is_empty() { return .None }
+    let resolved = match node.get_view("resolvedModel") {
+        .Some(rv) => match rv.as_str() {
+            .Some(s) => s.clone()
+            .None => ""
+        }
+        .None => ""
+    }
+    let shown = match node.get_view("displayName") {
+        .Some(dv) => match dv.as_str() {
+            .Some(s) => s.clone()
+            .None => ""
+        }
+        .None => ""
+    }
+    let supports = true
+    match node.get_view("supportsEffort") {
+        .Some(sv) => {
+            if sv.as_bool() is .Some(flag) { supports = flag }
+        }
+        .None => {}
+    }
+    let efforts: Vec<str> = []
+    if supports {
+        match node.get_view("supportedEffortLevels") {
+            .Some(lv) => {
+                if lv.is_array() {
+                    let i = 0u64
+                    while i < lv.len() {
+                        match lv.at_view(i) {
+                            .Some(item) => {
+                                if item.as_str() is .Some(level) {
+                                    if ar_catalog_effort(level.clone()) is .Some(effort) {
+                                        if !efforts.contains(effort.clone()) { efforts.push(move effort) }
+                                    }
+                                }
+                            }
+                            .None => {}
+                        }
+                        i += 1u64
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    .Some(ClaudeCatalogModel {
+        value: value.clone()
+        resolved_model: resolved
+        display_name: shown
+        supports_effort: supports
+        efforts: move efforts
+    })
+}
+
+/// Parse one stream-json line: the initialize control_response carrying `models`, or None.
+pub fn parse_claude_model_catalog_line(line: str) -> Option<Vec<ClaudeCatalogModel>> {
+    let trimmed = line.trim().clone()
+    if trimmed.is_empty() { return .None }
+    let root = try {
+        std.json.Value.parse(trimmed.clone())?
+    } catch {
+        std.json.Bad { .. } => return .None
+    }
+    if !root.is_object() { return .None }
+    let .Some(kind) = root.get_view("type") else { return .None }
+    match kind.as_str() {
+        .Some(k) => {
+            if k != "control_response" { return .None }
+        }
+        .None => { return .None }
+    }
+    let .Some(resp) = root.get_view("response") else { return .None }
+    let .Some(subtype) = resp.get_view("subtype") else { return .None }
+    match subtype.as_str() {
+        .Some(k) => {
+            if k != "success" { return .None }
+        }
+        .None => { return .None }
+    }
+    let .Some(rid) = resp.get_view("request_id") else { return .None }
+    match rid.as_str() {
+        .Some(k) => {
+            if k != AR_CLAUDE_MODELS_ID { return .None }
+        }
+        .None => { return .None }
+    }
+    let .Some(inner) = resp.get_view("response") else { return .None }
+    let .Some(models) = inner.get_view("models") else { return .None }
+    if !models.is_array() { return .None }
+    let out: Vec<ClaudeCatalogModel> = []
+    let i = 0u64
+    while i < models.len() {
+        match models.at_view(i) {
+            .Some(m) => match ar_parse_catalog_model(m) {
+                .Some(entry) => out.push(move entry)
+                .None => {}
+            }
+            .None => {}
+        }
+        i += 1u64
+    }
+    .Some(move out)
+}
+
+/// Ask `program` for its model catalog only (no turn, tools or saved session), with a 6s budget;
+/// falls back to main's built-in catalog when the CLI cannot answer. Run off the main thread.
+pub fn claude_model_catalog(program: str) -> Vec<ClaudeCatalogModel> needs { std.sys.Process } {
+    if program.is_empty() { return claude_fallback_catalog() }
+    let cmd = std.sys.command(program)
+    for a in claude_model_catalog_args() {
+        std.sys.arg(mut cmd, a)
+    }
+    let options = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let spawned: std.Result<std.sys.IoChild, std.sys.IoError> = try {
+        .Ok(std.sys.spawn_io(cmd, options)?)
+    } catch {
+        err => .Err(err)
+    }
+    let .Ok(child) = spawned else { return claude_fallback_catalog() }
+    let mut_child = child
+    let wire = claude_model_catalog_wire()
+    let wired: bool = try {
+        std.sys.IoChild.write_all(mut mut_child, std.bytes.of_str(wire))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !wired {
+        std.sys.IoChild.abort(move mut_child)
+        return claude_fallback_catalog()
+    }
+    std.sys.IoChild.close_stdin(mut mut_child)
+    let acc = ""
+    let found: Option<Vec<ClaudeCatalogModel>> = .None
+    let reads: u64 = 0
+    while reads < 8u64 && found is .None {
+        let chunk = std.bytes.Bytes.with_capacity(65536)
+        let res: std.Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.IoChild.read_stdout_within(mut mut_child, mut chunk, 750_000_000)?)
+        } catch {
+            e => .Err(e)
+        }
+        match res {
+            .Ok(0) => break
+            .Ok(_) => {
+                let part = chunk.to_str() ?? ""
+                acc = "${acc}${part}"
+                for line in acc.split("\n") {
+                    match parse_claude_model_catalog_line(line.clone()) {
+                        .Some(models) => {
+                            found = .Some(move models)
+                            break
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            .Err(_) => break
+        }
+        reads += 1u64
+    }
+    std.sys.IoChild.abort(move mut_child)
+    match found {
+        .Some(models) => models,
+        .None => claude_fallback_catalog()
+    }
+}

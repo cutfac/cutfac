@@ -346,14 +346,14 @@ test "native menu undo and redo edit the focused chat draft, not the video" {
             let (ws, _, id, _) = shell_test_workspace()?
             let s = build_initial_state(ws)
             update_studio(ws, mut s, .SelectItem(s.selected_index))
-            let r = ui.app.Runner.open_headless<ui.app.Main, StudioMsg>(.Scale1x)
+            let r = ui.app.Runner.open_headless<StudioWin, StudioMsg>(.Scale1x)
             defer r.close()
             let profile = cutfac.desktop.Profile {}
             let tick = StudioTicks {}
             r.wake_now()
             assert studio_turn(mut r, ws, mut s, mut profile, mut tick)
             assert !studio_field_history(mut r, mut s, false)
-            let .Some(ix) = r.find_slot(ui.app.MAIN) else { assert false; return }
+            let .Some(ix) = r.find_slot(StudioWin.Main) else { assert false; return }
             let leased = r.take_slot(ix)
             if move leased is .Some(slot) {
                 defer r.restore_slot(ix, move slot)
@@ -367,12 +367,12 @@ test "native menu undo and redo edit the focused chat draft, not the video" {
             assert studio_turn(mut r, ws, mut s, mut profile, mut tick)
             assert cutfac.core.load_chat_draft(ws, id)? == "봄"
             assert studio_field_history(mut r, mut s, false)
-            r.invalidate(ui.app.MAIN)
+            r.invalidate(StudioWin.Main)
             r.wake_now()
             assert studio_turn(mut r, ws, mut s, mut profile, mut tick)
             assert s.chat.draft.is_empty() && cutfac.core.load_chat_draft(ws, id)?.is_empty()
             assert studio_field_history(mut r, mut s, true)
-            r.invalidate(ui.app.MAIN)
+            r.invalidate(StudioWin.Main)
             r.wake_now()
             assert studio_turn(mut r, ws, mut s, mut profile, mut tick)
             assert s.chat.draft == "봄" && cutfac.core.load_chat_draft(ws, id)? == "봄"
@@ -380,7 +380,7 @@ test "native menu undo and redo edit the focused chat draft, not the video" {
             update_studio(ws, mut s, .Menu("feedback"))
             assert s.platform.open && s.platform.section == .Feedback
             assert !s.platform.feedback.logs && s.platform.queued.is_empty()
-            r.invalidate(ui.app.MAIN)
+            r.invalidate(StudioWin.Main)
             r.wake_now()
             assert studio_turn(mut r, ws, mut s, mut profile, mut tick)
             let panel = r.take_slot(ix)
@@ -398,14 +398,14 @@ test "studio turn hands the window quit event to the session loop" {
         provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
             let (ws, _, _, _) = shell_test_workspace()?
             let s = build_initial_state(ws)
-            let r = ui.app.Runner.open_headless<ui.app.Main, StudioMsg>(.Scale1x)
+            let r = ui.app.Runner.open_headless<StudioWin, StudioMsg>(.Scale1x)
             defer r.close()
             let profile = cutfac.desktop.Profile {}
             let tick = StudioTicks {}
             r.wake_now()
             assert studio_turn(mut r, ws, mut s, mut profile, mut tick)
             assert !tick.quit
-            let .Some(ix) = r.find_slot(ui.app.MAIN) else { assert false; return }
+            let .Some(ix) = r.find_slot(StudioWin.Main) else { assert false; return }
             let leased = r.take_slot(ix)
             if move leased is .Some(slot) {
                 defer r.restore_slot(ix, move slot)

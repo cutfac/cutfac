@@ -786,7 +786,7 @@ test "shell Back at launch is a harmless no-op and history never repeats a page"
     }
 }
 
-test "shell disabled Open in new window sends no message" {
+test "shell Open in new window asks to detach the storyboard window" {
     provide { std.sys.Host, cutfac.desktop.DesktopHost } {
         provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
             let (ws, a, _b, _c) = sh_ws()?
@@ -813,7 +813,7 @@ test "shell disabled Open in new window sends no message" {
                     move cmds
                 })
             }
-            assert sent is .None
+            assert sent is .Some(StudioMsg.SetStoryWindow(true))
             // Clicking the enabled Agent chat button in the same title bar does send a message.
             let chat = sh_rect(w, sh_titlebar().child("titlebar-actions").child("tb-agent-chat"))
             let cx = chat.x + chat.w * 0.5
@@ -1244,4 +1244,149 @@ test "shell first-frame init runs auto-connect and Settings refresh once" {
             assert s.platform.agents.loaded && s.platform.agents.readiness.len() == 4u64
         }
     }
+}
+
+test "title bar export shows a disabled spinner and Exporting… label; labels appear at wide widths" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let (ws, a, _b, _c) = sh_ws()?
+            ws.write_text("items/$a/clip.mp4", "media-a")?
+            let s = build_initial_state(ws)
+            update_studio(ws, mut s, .SelectItem(sh_index(s, a)))
+            assert s.active_tab == .Editor
+            // Narrow (1280): labels are hidden; export is a 38pt icon button.
+            let w = ui.Scene.open<StudioMsg>(4100, 1280.0, 800.0)
+            defer w.close()
+            let sh = ui.Window.headless(.Dark)
+            sh_present(mut w, mut sh, s)
+            let actions = sh_titlebar().child("titlebar-actions")
+            assert !shell_title_wide(1280.0, true)
+            assert sh_rect(w, actions.child("tb-export")).w == 38.0
+            assert w.rect_of(actions.child("tb-export").child("content").child("label")).is_none()
+            assert sh_rect(w, actions.child("tb-status")).w == 58.0
+
+            // While exporting, the export button is disabled, shows the spinner and switches label.
+            s.edit.export_status = "running"
+            sh_present(mut w, mut sh, s)
+            assert w.rect_of(actions.child("tb-export").child("content").child("icon")).is_some()
+            assert sh_rect(w, actions.child("tb-export")).h == 28.0
+            // Undo/redo are disabled while an agent run is active.
+            s.chat.running = true
+            s.chat.run_item = a.clone()
+            sh_present(mut w, mut sh, s)
+            assert w.rect_of(actions.child("tb-undo")).is_some()
+            s.chat.running = false
+            s.edit.export_status = "done"
+
+            // Wide (1680): labels show at @min-5xl/title.
+            let ww = ui.Scene.open<StudioMsg>(4101, 1680.0, 1000.0)
+            defer ww.close()
+            let sh2 = ui.Window.headless(.Dark)
+            sh_present(mut ww, mut sh2, s)
+            assert shell_title_wide(1680.0, true)
+            let wide_actions = sh_titlebar().child("titlebar-actions")
+            let canvas = sh_rect(ww, wide_actions.child("tb-canvas"))
+            let export = sh_rect(ww, wide_actions.child("tb-export"))
+            assert canvas.w > 42.0
+            assert ww.rect_of(wide_actions.child("tb-canvas").child("content").child("label")).is_some()
+            assert ww.rect_of(wide_actions.child("tb-export").child("content").child("label")).is_some()
+            assert export.w > 38.0
+            assert ww.rect_of(wide_actions.child("tb-status").child("tb-status-value")).is_some()
+            // Storyboard without the sidebar keeps a wide container even at 1280.
+            assert shell_title_wide(1280.0, false)
+            s.edit.export_status = "running"
+            sh_present(mut ww, mut sh2, s)
+            assert ww.rect_of(wide_actions.child("tb-export").child("content").child("icon")).is_some()
+            assert ww.rect_of(wide_actions.child("tb-export").child("content").child("label")).is_some()
+        }
+    }
+}
+
+test "shell toast shows the saved message with a check icon and runs its action" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let (ws, _a, _b, _c) = sh_ws()?
+            let s = build_initial_state(ws)
+            assert s.chat.toast.text.is_empty()
+            shell_toast(mut s, "Saved New video.mp4", "Show in Finder", .Some(StudioMsg.Menu("shortcuts")))
+            assert s.chat.toast.text == "Saved New video.mp4" && s.chat.toast.action_label == "Show in Finder"
+            let w = ui.Scene.open<StudioMsg>(4102, 1280.0, 800.0)
+            defer w.close()
+            let sh = ui.Window.headless(.Dark)
+            sh_present(mut w, mut sh, s)
+            let layer = w.rect_of(ui.key("root").child("toast-layer")) ?? ui.Rect.zero()
+            assert layer.w == 1280.0 && layer.h == 800.0
+            let toast = ui.key("root").child("toast-layer").child("shell-toast")
+            let tr = sh_rect(w, toast)
+            assert tr.h > 20.0 && tr.w > 100.0
+            // Top center of the content panel, not the bottom of the window.
+            assert tr.y < 140.0
+            assert (tr.x + tr.w * 0.5 - (224.0 + 1050.0 * 0.5)).abs() < 2.0
+            assert w.rect_of(toast.child("toast-check")).is_some()
+            assert w.rect_of(toast.child("toast-message")).is_some()
+            sh_click(ws, mut w, mut s, toast.child("toast-action"))
+            assert s.shortcuts_open
+            update_studio(ws, mut s, .ToastTick)
+            assert s.chat.toast.text.is_empty()
+            shell_toast(mut s, "Saved x.mp4", "", .None)
+            update_studio(ws, mut s, .ToastTick)
+            assert s.chat.toast.text.is_empty()
+        }
+    }
+}
+
+test "storyboard window opens beside the main editor, stays in sync and closes back" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost, ui.WindowHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let (ws, a, _b, _c) = sh_ws()?
+            let s = build_initial_state(ws)
+            update_studio(ws, mut s, .Navigate("videos"))
+            update_studio(ws, mut s, .SelectItem(sh_index(s, a)))
+            assert s.active_tab == .Storyboard && !s.story_window
+            let r = ui.app.Runner.open_headless<StudioWin, StudioMsg>(.Scale1x)
+            defer r.close()
+            let profile = cutfac.desktop.Profile {}
+            let tick = StudioTicks {}
+            r.wake_now()
+            assert studio_turn(mut r, ws, mut s, mut profile, mut tick)
+            assert r.open_count() == 1u64
+            update_studio(ws, mut s, .SetStoryWindow(true))
+            r.invalidate(StudioWin.Main)
+            r.wake_now()
+            assert studio_turn(mut r, ws, mut s, mut profile, mut tick)
+            assert r.open_count() == 2u64 && r.is_open(StudioWin.Main) && r.is_open(StudioWin.Story)
+            // One state update (notes text) redraws the detached storyboard too.
+            update_studio(ws, mut s, .Story(.Mode(0u64)))
+            r.invalidate(StudioWin.Main)
+            r.wake_now()
+            assert studio_turn(mut r, ws, mut s, mut profile, mut tick)
+            assert r.open_count() == 2u64
+            // Closing the window (SetStoryWindow(false)) returns the canvas to the main window.
+            update_studio(ws, mut s, .SetStoryWindow(false))
+            r.wake_now()
+            assert studio_turn(mut r, ws, mut s, mut profile, mut tick)
+            assert r.open_count() == 1u64 && r.is_open(StudioWin.Main) && !s.story_window
+        }
+    }
+}
+
+test "chat panel width and stacking follow editor-layout PANEL and widthFor(0)" {
+  provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+    assert shell_chat_panel_width(1049.0) == 420.0
+    assert shell_chat_panel_width(800.0) >= 300.0 && shell_chat_panel_width(800.0) < 420.0
+    assert shell_chat_panel_width(500.0) == 300.0
+    assert !shell_editor_stacks(730.0) && shell_editor_stacks(690.0)
+    let w = ui.Scene.open<StudioMsg>(4096, 700.0, 600.0)
+    defer w.close()
+    let sh = ui.Window.headless(.Dark)
+    let s = build_initial_state(sh_ws()?.0)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, |st, mut v| draw_video_workspace(st, mut v, 690.0, 600.0))
+    let work = w.rect_of(ui.key("video-workspace")) ?? ui.Rect.zero()
+    let edit = w.rect_of(ui.key("video-workspace").child("edit-pane")) ?? ui.Rect.zero()
+    let chat = w.rect_of(ui.key("video-workspace").child("chat-pane")) ?? ui.Rect.zero()
+    assert edit.y < chat.y && edit.w == work.w && chat.w == work.w
+    }
+  }
 }

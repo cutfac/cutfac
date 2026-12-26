@@ -230,6 +230,17 @@ pub fn board_read_prefs(ws: cutfac.core.Workspace) -> (str, str, bool) needs { s
     (locale, layout, dismissed)
 }
 
+priv fn board_pref_extra_lines(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in raw.split("\n") {
+        let l = line.trim().clone()
+        if l.starts_with("chat_model_") || l.starts_with("chat_effort_") {
+            if !l.is_empty() { out.push(l) }
+        }
+    }
+    out
+}
+
 pub fn board_write_prefs(
     ws: cutfac.core.Workspace,
     ko: bool,
@@ -238,9 +249,52 @@ pub fn board_write_prefs(
 ) -> Option<str> needs { std.sys.Fs } {
     let loc = if ko { "ko" } else { "en" }
     let dismissed = if hint_dismissed { "true" } else { "false" }
-    let body = "locale: $loc\nlayout: $layout\nlearn_hint_dismissed: $dismissed\n"
+    let old = ws.read_text(BOARD_PREFS_FILE) ?? ""
+    let extra = board_pref_extra_lines(old)
+    let mut_body = "locale: $loc\nlayout: $layout\nlearn_hint_dismissed: $dismissed\n"
+    for line in extra { mut_body = "${mut_body}${line}\n" }
     let failed: Option<str> = try {
-        ws.write_text(BOARD_PREFS_FILE, body)?
+        ws.write_text(BOARD_PREFS_FILE, mut_body)?
+        .None
+    } catch {
+        e => .Some(describe_workspace_error(e))
+    }
+    failed
+}
+
+/// Saved composer model/effort picks for one agent (useModelPicks storage in `.cutfac/preferences.yaml`).
+pub struct ChatModelPref {
+    pub agent: str = ""
+    pub model: str = ""
+    pub effort: str = ""
+}
+
+pub fn board_chat_picks_read(ws: cutfac.core.Workspace) -> Vec<ChatModelPref> needs { std.sys.Fs } {
+    let raw = ws.read_text(BOARD_PREFS_FILE) ?? ""
+    let out: Vec<ChatModelPref> = []
+    if raw.is_empty() { return out }
+    for id in ["claude", "codex", "opencode", "antigravity"] {
+        let model = board_pref_value(raw, "chat_model_$id")
+        let effort = board_pref_value(raw, "chat_effort_$id")
+        if !model.is_empty() || !effort.is_empty() {
+            out.push(ChatModelPref { agent: id.clone(), model: model, effort: effort })
+        }
+    }
+    out
+}
+
+pub fn board_chat_picks_write(ws: cutfac.core.Workspace, picks: Vec<ChatModelPref>) -> Option<str> needs { std.sys.Fs } {
+    let (locale, layout, dismissed) = board_read_prefs(ws)
+    let loc = if locale == "ko" { "ko" } else { "en" }
+    let lay = if layout.is_empty() { "gallery" } else { layout }
+    let dis = if dismissed { "true" } else { "false" }
+    let mut_body = "locale: $loc\nlayout: $lay\nlearn_hint_dismissed: $dis\n"
+    for p in picks {
+        if !p.model.is_empty() { mut_body = "${mut_body}chat_model_${p.agent}: ${p.model}\n" }
+        if !p.effort.is_empty() { mut_body = "${mut_body}chat_effort_${p.agent}: ${p.effort}\n" }
+    }
+    let failed: Option<str> = try {
+        ws.write_text(BOARD_PREFS_FILE, mut_body)?
         .None
     } catch {
         e => .Some(describe_workspace_error(e))

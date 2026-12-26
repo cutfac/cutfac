@@ -1068,3 +1068,41 @@ test "connect_codex does not accept get alone when the post-add list misses the 
         assert ar_test_count("$base/codex-calls.log", "mcp add") == 1
     }
 }
+
+test "claude_model_catalog asks a fake CLI for initialize only and parses its models, falling back on silence" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("cutfac-claude-catalog-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = std.test.TempDir.path(tmp).clone()
+        let log = "$base/calls.log"
+        let stdin_log = "$base/stdin.log"
+        let fake = r#"#!/bin/sh
+printf '%s\n' "$*" >> '__LOG__'
+IFS= read -r line || true
+printf '%s\n' "$line" >> '__STDIN__'
+printf '%s\n' '{"type":"control_response","response":{"subtype":"success","request_id":"cutfac-models","response":{"models":[{"value":"opus","resolvedModel":"claude-opus-5-6","displayName":"Opus 5.6","supportsEffort":true,"supportedEffortLevels":["low","medium","high","xhigh","max"]},{"value":"default","resolvedModel":"claude-sonnet-5-6","supportedEffortLevels":["low","high"]},{"value":"bad","supportsEffort":false}]}}}'
+exit 0
+"#
+        let script = fake.replace("__LOG__", log.clone()).replace("__STDIN__", stdin_log.clone())
+        let cli = "$base/claude-fake"
+        ar_test_write_exec(cli.clone(), script)?
+        let models = claude_model_catalog(cli)
+        assert models.len() == 3u64
+        assert models[0].value == "opus" && models[0].resolved_model == "claude-opus-5-6"
+        assert models[0].display_name == "Opus 5.6" && models[0].efforts.len() == 5u64
+        assert models[1].value == "default" && models[1].efforts.len() == 2u64
+        assert models[2].value == "bad" && models[2].supports_effort == false && models[2].efforts.is_empty()
+        let args = ar_test_read(log.clone())
+        assert args.contains("-p --input-format stream-json --output-format stream-json --verbose --safe-mode --setting-sources user --strict-mcp-config --tools  --no-session-persistence")
+        let sent = ar_test_read(stdin_log.clone())
+        assert sent.contains("\"type\":\"control_request\"") && sent.contains("\"request_id\":\"cutfac-models\"")
+        assert sent.contains("\"subtype\":\"initialize\"")
+
+        let quiet = "$base/claude-quiet"
+        ar_test_write_exec(quiet.clone(), "#!/bin/sh\nexit 0\n")?
+        let fallback = claude_model_catalog(quiet)
+        assert fallback.len() == 4u64 && fallback[0].value == "opus" && fallback[0].resolved_model == "claude-opus-5-5"
+        let missing = claude_model_catalog("$base/does-not-exist")
+        assert missing.len() == 4u64
+    }
+}

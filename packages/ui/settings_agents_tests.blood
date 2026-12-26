@@ -761,3 +761,89 @@ test "connected detection matches the exact workspace root, never a path prefix"
         }
     }
 }
+
+priv fn sa_write_file(path: str, text: str) needs { std.sys.Fs } {
+    let parts = path.split("/")
+    let cur = ""
+    let i = 0u64
+    while i + 1u64 < parts.len() {
+        if !parts[i].is_empty() {
+            cur = "$cur/${parts[i]}"
+            let _ = try {
+                std.sys.Fs.create_dir(cur.clone())?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+        }
+        i += 1u64
+    }
+    let _ = try {
+        std.sys.write_text(path.clone(), text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+test "model picks read configured Claude and Codex files without starting an agent" {
+    provide { std.sys.MemFs } {
+        sa_write_file("/cfg-home/.claude/settings.json", "{\"model\": \"claude-opus-5-5\", \"env\": {}}")
+        sa_write_file("/cfg-ws/.claude/settings.local.json", "{\"model\": \"claude-sonnet-5-5\"}")
+        sa_write_file("/cfg-home/.codex/config.toml", "model = \"gpt-6.3-astra\"\nprofile = \"work\"\n[profiles.work]\nmodel = \"gpt-6.3-astra-mini\"\n")
+        sa_write_file("/cfg-home/.config/opencode/opencode.json", "{\"model\": \"anthropic/claude-sonnet-5-5\"}")
+
+        let claude = settings_agent_model_pick("claude", "/cfg-ws", "/cfg-home", "")
+        assert claude.model == "claude-sonnet-5-5"
+        assert claude.default_model == "Sonnet 5.5"
+        assert claude.effort == "medium"
+        assert claude.efforts.len() == 5u64 && claude.efforts.contains("medium")
+        assert claude.models.len() == 4u64 && claude.models[0].label == "Opus 5.5"
+
+        // User settings win when the workspace sets no model; the alias `opus[1m]` maps to the catalog.
+        let user = settings_agent_model_pick("claude", "/cfg-empty", "/cfg-home", "")
+        assert user.default_model == "Opus 5.5"
+        // An environment override wins over every file (tested through the explicit argument).
+        let env = settings_agent_model_pick("claude", "/cfg-ws", "/cfg-home", "claude-haiku-5-5")
+        assert env.default_model == "Haiku 5.5"
+        assert settings_claude_model_name("opus[1m]") == "Opus 5.5"
+        assert settings_claude_model_name("default") == ""
+        assert settings_claude_model_name("claude-sonnet-5-5") == "Sonnet 5.5"
+
+        let codex = settings_agent_model_pick("codex", "/cfg-ws", "/cfg-home", "")
+        assert codex.default_model == "gpt-6.3-astra-mini"
+        assert codex.model.is_empty() && codex.models.is_empty() && codex.efforts.is_empty()
+        assert settings_codex_config_model("model = \"a\"\n") == "a"
+
+        let opencode = settings_agent_model_pick("opencode", "/cfg-ws", "/cfg-home", "")
+        assert opencode.default_model == "anthropic/claude-sonnet-5-5"
+
+        let missing = settings_agent_model_pick("claude", "/nope", "/nope", "")
+        assert missing.default_model == "Opus 5.5"
+    }
+}
+
+test "Claude catalog choices mirror claudeChoices and apply to the chat picker" {
+    provide { std.sys.MemFs } {
+    let catalog: Vec<cutfac.core.ClaudeCatalogModel> = [
+        cutfac.core.ClaudeCatalogModel { value: "opus", resolved_model: "claude-opus-5-6", display_name: "Opus 5.6", efforts: ["low", "medium", "high", "xhigh", "max"] },
+        cutfac.core.ClaudeCatalogModel { value: "default", resolved_model: "claude-sonnet-5-6", display_name: "", efforts: ["low", "high"] },
+    ]
+    let pick = claude_pick_from_catalog("opus[1m]", "", "", catalog.clone())
+    assert pick.default_model == "Opus 5.6"
+    assert pick.model == "claude-opus-5-6" && pick.effort == "medium"
+    assert pick.models.len() == 2u64 && pick.models[0].label == "Opus 5.6" && pick.models[1].label == "Sonnet 5.6"
+    // The default model's efforts intersect with every model's (low/high).
+    assert pick.efforts.len() == 2u64 && pick.efforts.contains("low") && pick.efforts.contains("high")
+    let kept = claude_pick_from_catalog("opus[1m]", "claude-sonnet-5-6", "high", catalog.clone())
+    assert kept.model == "claude-sonnet-5-6" && kept.effort == "high"
+
+    let s = StudioState { workspace_name: "Studio", workspace_root: "/studio" }
+    s.chat.agent = "claude"
+    s.chat.model_picks = [AgentModelPick { agent: "claude", configured: "opus[1m]" }]
+    assert chat_model_label(s) == "Default model"
+    chat_model_catalog_apply(mut s, catalog)
+    assert chat_model_label(s) == "Opus 5.6" && chat_effort_shown(s) == "Medium"
+    assert s.chat.model == "claude-opus-5-6" && s.chat.effort == "medium"
+    }
+}

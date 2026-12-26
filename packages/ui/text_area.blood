@@ -1,0 +1,746 @@
+namespace cutfac.ui
+
+// Reusable multi-line text area over Blood's `ui.SharedDocument`: real wrapped/IME editing
+// through `View.editor_in_styled` + `View.on_input`, with ops applied to the live Scene later
+// (`text_area_apply`) because only the runner owns the `Scene`.
+
+pub enum TextAreaOp {
+    OnField(ui.Id, TextAreaOp)
+    Focus(ui.Id)
+    Blur
+    Insert(str)
+    Newline
+    DeleteRange(u64, u64)
+    SetSelection(u64, u64)
+    PointerDown(u64, u32)
+    PointerMove(u64)
+    PointerUp
+    Compose(str, u32)
+    Copy
+    Cut
+    Paste
+    Undo
+    Redo
+}
+
+pub struct TextArea {
+    pub key: str = ""
+    pub field_id: ui.Id = ui.Id.none()
+    pub doc: ui.SharedDocument
+    pub pane: ui.authority.Owner
+    pub text: str = ""
+    pub sel_anchor: u64 = 0
+    pub sel_caret: u64 = 0
+    pub rev: u64 = 0
+    pub focused: bool = false
+    pub composing: str = ""
+    pub dragging: bool = false
+    pub drag_anchor: u64 = 0
+    pub scroll_y: f32 = 0.0
+    pub clipboard: str = ""
+    pub clip_out: str = ""
+    pub ops: Vec<TextAreaOp> = []
+    pub undo: Vec<TextAreaSnap> = []
+    pub redo: Vec<TextAreaSnap> = []
+    pub synced: str = ""
+}
+
+pub struct TextAreaSnap {
+    pub text: str = ""
+    pub anchor: u64 = 0
+    pub caret: u64 = 0
+}
+
+pub fn text_area_new(key: str, text: str) -> Option<TextArea> {
+    let id = ui.key(key)
+    let .Some(doc) = ui.SharedDocument.new(id, text.clone(), ui.doc.HistoryLimit {}, 2u64) else {
+        return .None
+    }
+    let .Some(pane) = doc.mount(id.child("pane"), 1u64) else { return .None }
+    let end = text.len()
+    .Some(TextArea {
+        key: key.clone()
+        field_id: ui.Id.none()
+        doc: move doc
+        pane: pane
+        text: text.clone()
+        sel_anchor: end
+        sel_caret: end
+        synced: text.clone()
+    })
+}
+
+/// Recreate the document with `text` (external change: item switch, disk draft reload).
+pub fn text_area_reset(mut a: TextArea, text: str) {
+    let .Some(fresh) = text_area_new(a.key.clone(), text.clone()) else { return }
+    a.doc = fresh.doc
+    a.pane = fresh.pane
+    a.text = text.clone()
+    a.rev = 0u64
+    a.sel_anchor = text.len()
+    a.sel_caret = text.len()
+    a.composing = ""
+    a.undo.clear()
+    a.redo.clear()
+    a.synced = text.clone()
+}
+
+// ---------------------------------------------------------------------------
+// Byte/line helpers
+// ---------------------------------------------------------------------------
+
+fn ta_is_cont(b: u8) -> bool { (b & 192u8) == 128u8 }
+
+pub fn ta_prev_boundary(text: str, pos: u64) -> u64 {
+    let p = if pos > text.len() { text.len() } else { pos }
+    if p == 0u64 { return 0u64 }
+    let i = p - 1u64
+    if !ta_is_cont(text.byte(i)) { return i }
+    let k = i
+    while k > 0u64 && ta_is_cont(text.byte(k)) { k -= 1u64 }
+    k
+}
+
+pub fn ta_next_boundary(text: str, pos: u64) -> u64 {
+    if pos >= text.len() { return text.len() }
+    let i = pos + 1u64
+    while i < text.len() && ta_is_cont(text.byte(i)) { i += 1u64 }
+    i
+}
+
+fn ta_is_word(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b >= 128u8 || b == 95u8
+}
+
+pub fn ta_line_start(text: str, pos: u64) -> u64 {
+    let p = if pos > text.len() { text.len() } else { pos }
+    let i = p
+    while i > 0u64 && text.byte(i - 1u64) != 10u8 { i -= 1u64 }
+    i
+}
+
+pub fn ta_line_end(text: str, pos: u64) -> u64 {
+    let p = if pos > text.len() { text.len() } else { pos }
+    let i = p
+    while i < text.len() && text.byte(i) != 10u8 { i += 1u64 }
+    i
+}
+
+fn ta_word_left(text: str, pos: u64) -> u64 {
+    let i = if pos > text.len() { text.len() } else { pos }
+    while i > 0u64 && text.byte(i - 1u64) == 32u8 { i -= 1u64 }
+    if i == 0u64 { return 0u64 }
+    let w = ta_is_word(text.byte(i - 1u64))
+    while i > 0u64 {
+        let b = text.byte(i - 1u64)
+        if ta_is_word(b) != w || b == 10u8 { break }
+        i -= 1u64
+    }
+    i
+}
+
+fn ta_word_right(text: str, pos: u64) -> u64 {
+    let i = if pos > text.len() { text.len() } else { pos }
+    while i < text.len() && text.byte(i) == 32u8 { i += 1u64 }
+    if i >= text.len() { return text.len() }
+    let w = ta_is_word(text.byte(i))
+    while i < text.len() {
+        let b = text.byte(i)
+        if ta_is_word(b) != w || b == 10u8 { break }
+        i += 1u64
+    }
+    i
+}
+
+pub struct TaLine {
+    pub start: u64 = 0
+    pub end: u64 = 0
+    pub width: f32 = 0.0
+}
+
+pub struct TaStop {
+    pub line: u64 = 0
+    pub byte: u64 = 0
+    pub x: f32 = 0.0
+}
+
+/// Greedy soft-wrap of `text` into lines at `max_w` (measured with the view's text host).
+pub fn ta_layout<Msg>(mut v: ui.View<Msg>, text: str, max_w: f32, font: ui.Font) -> (Vec<TaLine>, Vec<TaStop>) {
+    let lines: Vec<TaLine> = []
+    let stops: Vec<TaStop> = []
+    let line_ix = 0u64
+    let para_start = 0u64
+    let i = 0u64
+    while i <= text.len() {
+        let at_end = i == text.len()
+        let b = if at_end { 10u8 } else { text.byte(i) }
+        if b == 10u8 {
+            // Finish the current paragraph, soft-wrapping `seg`.
+            let pstart = para_start
+            let pend = i
+            let cur = pstart
+            // Greedy wrap: accumulate chars; break at the last space (word wrap) when possible.
+            let line_start = cur
+            let line_x = 0.0f32
+            let j = cur
+            while j < pend {
+                let next = ta_next_boundary(text, j)
+                let piece = text[line_start..next].clone()
+                let w = v.measure_text(piece.clone(), font)
+                if w > max_w && j > line_start && line_x > 0.0 {
+                    // Break before the current char; if there's a space in the line break after it.
+                    let br = j
+                    let k = j
+                    while k > line_start {
+                        let p = ta_prev_boundary(text, k)
+                        if text.byte(p) == 32u8 { br = k; break }
+                        k = p
+                    }
+                    let line_end = if br < j { br } else { j }
+                    let lw = v.measure_text(text[line_start..line_end].clone(), font)
+                    lines.push(TaLine { start: line_start, end: line_end, width: lw })
+                    let s = line_start
+                    while s < line_end {
+                        stops.push(TaStop { line: line_ix, byte: s, x: v.measure_text(text[line_start..s].clone(), font) })
+                        s = ta_next_boundary(text, s)
+                    }
+                    stops.push(TaStop { line: line_ix, byte: line_end, x: lw })
+                    line_ix += 1u64
+                    line_start = if line_end < pend && text.byte(line_end) == 32u8 { ta_next_boundary(text, line_end) } else { line_end }
+                    line_x = 0.0
+                    j = line_start
+                    continue
+                }
+                line_x = w
+                j = next
+            }
+            let lw = v.measure_text(text[line_start..pend].clone(), font)
+            lines.push(TaLine { start: line_start, end: pend, width: lw })
+            let s = line_start
+            while s < pend {
+                stops.push(TaStop { line: line_ix, byte: s, x: v.measure_text(text[line_start..s].clone(), font) })
+                s = ta_next_boundary(text, s)
+            }
+            stops.push(TaStop { line: line_ix, byte: pend, x: lw })
+            line_ix += 1u64
+            i += 1u64
+            para_start = i
+            if at_end { break }
+            continue
+        }
+        i += 1u64
+    }
+    (lines, stops)
+}
+
+pub fn ta_line_count<Msg>(mut v: ui.View<Msg>, text: str, max_w: f32, font: ui.Font) -> u64 {
+    let (lines, _stops) = ta_layout(mut v, text, max_w, font)
+    if lines.len() == 0u64 { 1u64 } else { lines.len() }
+}
+
+fn ta_stop_of(stops: Vec<TaStop>, line: u64, byte: u64) -> Option<TaStop> {
+    for st in stops {
+        if st.line == line && st.byte == byte { return .Some(st.clone()) }
+    }
+    .None
+}
+
+fn ta_x_of(stops: Vec<TaStop>, line: u64, byte: u64) -> f32 {
+    match ta_stop_of(stops.clone(), line, byte) {
+        .Some(st) => st.x
+        .None => 0.0
+    }
+}
+
+fn ta_line_of(stops: Vec<TaStop>, byte: u64, fallback: u64) -> u64 {
+    let best = fallback
+    let found = false
+    for st in stops {
+        if st.byte == byte { best = st.line; found = true }
+    }
+    if !found { fallback } else { best }
+}
+
+fn ta_byte_at_line_x(lines: Vec<TaLine>, stops: Vec<TaStop>, line_ix: u64, x: f32) -> u64 {
+    let best_byte = 0u64
+    let best_d = 1e30f32
+    let has = false
+    for st in stops {
+        if st.line == line_ix {
+            let d = (st.x - x).abs()
+            if d < best_d {
+                best_d = d
+                best_byte = st.byte
+                has = true
+            }
+        }
+    }
+    if !has && line_ix < lines.len() { lines[line_ix].start } else { best_byte }
+}
+
+fn ta_clamped_byte(text: str, pos: u64) -> u64 {
+    if pos > text.len() {
+        ta_prev_boundary(text, text.len())
+    } else if pos > 0u64 && pos < text.len() && ta_is_cont(text.byte(pos)) {
+        ta_prev_boundary(text, pos)
+    } else { pos }
+}
+
+fn ta_sel(a: u64, b: u64) -> (u64, u64) {
+    if a <= b { (a, b) } else { (b, a) }
+}
+
+// ---------------------------------------------------------------------------
+// Drawing
+// ---------------------------------------------------------------------------
+
+/// Draw a text area bound to `area` with `style` (padding/font/colors) at `height`.
+/// Input arrives through `View.on_input`; `emit` turns the resolved op into the app message.
+/// `enter_msg` (composer send / details save) is sent on plain Enter; Shift+Enter always inserts
+/// a newline, and Enter during IME composition never sends.
+pub fn text_area_draw<Msg: Clone>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    area: TextArea,
+    width: f32,
+    height: f32,
+    style: ui.StyleId,
+    pad: ui.Insets,
+    enter_msg: Option<Msg>,
+    emit: |ui.Id, move TextAreaOp| -> Msg,
+) {
+    v.editor_in_styled(key, label, .Fill, .Fixed { pt: height }, style, area.doc, area.pane)
+    let field_id = v.last_id()
+    // Layout for pointer hit-testing and caret movement over wrapped lines.
+    let font = th_font(13.0, 400u16)
+    let max_w = if width > pad.left + pad.right + 4.0 { width - pad.left - pad.right } else { 120.0 }
+    let (lines, stops) = ta_layout(mut v, area.text.clone(), max_w, font)
+    let text_len = area.text.len()
+    let anchor0 = ta_clamped_byte(area.text.clone(), area.sel_anchor)
+    let caret0 = ta_clamped_byte(area.text.clone(), area.sel_caret)
+    let dragging0 = area.dragging
+    let composing0 = !area.composing.is_empty()
+    let text0 = area.text.clone()
+    let _ = field_id
+    v.on_input(|move ev: ui.InputEvent| -> ui.Reply<Msg> {
+        match ev.kind.clone() {
+            .Focus => .Send(emit(field_id, TextAreaOp.Focus(field_id))),
+            .Blur => .Send(emit(field_id, TextAreaOp.Blur)),
+            .Text { text } => {
+                if text.is_empty() { .Pass } else { .Send(emit(field_id, TextAreaOp.Insert(text))) }
+            }
+            .Composing { text, caret } => {
+                .Send(emit(field_id, TextAreaOp.Compose(text, caret.to_u32())))
+            }
+            .Key { key: k, repeat: _ } => {
+                let cmd = ev.mods.cmd
+                let shift = ev.mods.shift
+                let alt = ev.mods.opt || ev.mods.ctrl
+                match k {
+                    ui.KeyIn.Char { ch } => {
+                        if cmd && (ch == 97u32 || ch == 65u32) {
+                            .Send(emit(field_id, TextAreaOp.SetSelection(0u64, text_len)))
+                        } else if cmd && (ch == 99u32 || ch == 67u32) {
+                            .Send(emit(field_id, TextAreaOp.Copy))
+                        } else if cmd && (ch == 120u32 || ch == 88u32) {
+                            .Send(emit(field_id, TextAreaOp.Cut))
+                        } else if cmd && (ch == 118u32 || ch == 86u32) {
+                            .Send(emit(field_id, TextAreaOp.Paste))
+                        } else if cmd && (ch == 122u32 || ch == 90u32) {
+                            if shift { .Send(emit(field_id, TextAreaOp.Redo)) } else { .Send(emit(field_id, TextAreaOp.Undo)) }
+                        } else if cmd && (ch == 121u32 || ch == 89u32) {
+                            .Send(emit(field_id, TextAreaOp.Redo))
+                        } else if cmd || alt {
+                            .Pass
+                        } else {
+                            .Send(emit(field_id, TextAreaOp.Insert(std.text.from_scalar(ch))))
+                        }
+                    }
+                    ui.KeyIn.Space => {
+                        if cmd { .Pass } else { .Send(emit(field_id, TextAreaOp.Insert(" "))) }
+                    }
+                    ui.KeyIn.Enter => {
+                        if composing0 { .Take } else if shift || enter_msg is .None {
+                            .Send(emit(field_id, TextAreaOp.Newline))
+                        } else {
+                            match enter_msg.clone() {
+                                .Some(m) => .Send(m)
+                                .None => .Pass
+                            }
+                        }
+                    }
+                    ui.KeyIn.Backspace => {
+                        let (lo, hi) = ta_sel(anchor0, caret0)
+                        if lo != hi {
+                            .Send(emit(field_id, TextAreaOp.DeleteRange(lo, hi)))
+                        } else if cmd {
+                            .Send(emit(field_id, TextAreaOp.DeleteRange(ta_line_start(text0.clone(), lo), lo)))
+                        } else if alt {
+                            .Send(emit(field_id, TextAreaOp.DeleteRange(ta_word_left(text0.clone(), lo), lo)))
+                        } else if lo > 0u64 {
+                            .Send(emit(field_id, TextAreaOp.DeleteRange(ta_prev_boundary(text0.clone(), lo), lo)))
+                        } else { .Take }
+                    }
+                    ui.KeyIn.Delete => {
+                        let (lo, hi) = ta_sel(anchor0, caret0)
+                        if lo != hi {
+                            .Send(emit(field_id, TextAreaOp.DeleteRange(lo, hi)))
+                        } else if alt {
+                            .Send(emit(field_id, TextAreaOp.DeleteRange(hi, ta_word_right(text0.clone(), hi))))
+                        } else if hi < text_len {
+                            .Send(emit(field_id, TextAreaOp.DeleteRange(hi, ta_next_boundary(text0.clone(), hi))))
+                        } else { .Take }
+                    }
+                    ui.KeyIn.Left => {
+                        let cur = if !shift && anchor0 != caret0 {
+                            ta_sel(anchor0, caret0).0
+                        } else if cmd {
+                            ta_line_start(text0.clone(), caret0)
+                        } else if alt {
+                            ta_word_left(text0.clone(), caret0)
+                        } else {
+                            ta_prev_boundary(text0.clone(), caret0)
+                        };
+                        let anchor = if shift { anchor0 } else { cur };
+                        .Send(emit(field_id, TextAreaOp.SetSelection(anchor, cur)))
+                    }
+                    ui.KeyIn.Right => {
+                        let cur = if !shift && anchor0 != caret0 {
+                            ta_sel(anchor0, caret0).1
+                        } else if cmd {
+                            ta_line_end(text0.clone(), caret0)
+                        } else if alt {
+                            ta_word_right(text0.clone(), caret0)
+                        } else {
+                            ta_next_boundary(text0.clone(), caret0)
+                        };
+                        let anchor = if shift { anchor0 } else { cur };
+                        .Send(emit(field_id, TextAreaOp.SetSelection(anchor, cur)))
+                    }
+                    ui.KeyIn.Home => {
+                        let cur = ta_line_start(text0.clone(), caret0)
+                        let anchor = if shift { anchor0 } else { cur }
+                        .Send(emit(field_id, TextAreaOp.SetSelection(anchor, cur)))
+                    }
+                    ui.KeyIn.End => {
+                        let cur = ta_line_end(text0.clone(), caret0)
+                        let anchor = if shift { anchor0 } else { cur }
+                        .Send(emit(field_id, TextAreaOp.SetSelection(anchor, cur)))
+                    }
+                    ui.KeyIn.Up => {
+                        let lc = ta_line_of(stops.clone(), caret0, 0u64)
+                        let target = if lc > 0u64 { lc - 1u64 } else { 0u64 }
+                        let x = ta_x_of(stops.clone(), lc, caret0)
+                        let cur = ta_byte_at_line_x(lines.clone(), stops.clone(), target, x)
+                        let anchor = if shift { anchor0 } else { cur }
+                        .Send(emit(field_id, TextAreaOp.SetSelection(anchor, cur)))
+                    }
+                    ui.KeyIn.Down => {
+                        let lc = ta_line_of(stops.clone(), caret0, 0u64)
+                        let last = if lines.len() > 0u64 { lines.len() - 1u64 } else { 0u64 }
+                        let target = if lc < last { lc + 1u64 } else { last }
+                        let x = ta_x_of(stops.clone(), lc, caret0)
+                        let cur = ta_byte_at_line_x(lines.clone(), stops.clone(), target, x)
+                        let anchor = if shift { anchor0 } else { cur }
+                        .Send(emit(field_id, TextAreaOp.SetSelection(anchor, cur)))
+                    }
+                    ui.KeyIn.Tab => .Pass,
+                    _ => .Take
+                }
+            }
+            .Down { button, clicks } => {
+                if !(button is .Left) { return .Take }
+                let off = ta_offset_at(pad, lines.clone(), stops.clone(), ev.x, ev.y, text0.clone())
+                if ev.mods.shift {
+                    .Send(emit(field_id, TextAreaOp.SetSelection(anchor0, off)))
+                } else {
+                    .Send(emit(field_id, TextAreaOp.PointerDown(off, clicks)))
+                }
+            }
+            .Move => {
+                if dragging0 {
+                    let off = ta_offset_at(pad, lines.clone(), stops.clone(), ev.x, ev.y, text0.clone())
+                    .Send(emit(field_id, TextAreaOp.PointerMove(off)))
+                } else { .Pass }
+            }
+            .Up { .. } => .Send(emit(field_id, TextAreaOp.PointerUp)),
+            .Cancel => .Send(emit(field_id, TextAreaOp.PointerUp)),
+            _ => .Pass
+        }
+    })
+}
+
+priv fn ta_offset_at(
+    pad: ui.Insets,
+    lines: Vec<TaLine>,
+    stops: Vec<TaStop>,
+    x: f32,
+    y: f32,
+    text: str,
+) -> u64 {
+    let count = if lines.len() == 0u64 { 1u64 } else { lines.len() }
+    let raw = (y - pad.top) / 18.0
+    let li = if raw < 0.0 { 0u64 } else { raw.to_u64() }
+    let line = if li >= count { count - 1u64 } else { li }
+    let lx = x - pad.left
+    ta_clamped_byte(text.clone(), ta_byte_at_line_x(lines, stops, line, lx))
+}
+
+// ---------------------------------------------------------------------------
+// Applying queued ops (app.blood runner calls this with the leased Scene)
+// ---------------------------------------------------------------------------
+
+fn ta_snapshot(a: TextArea) -> TextAreaSnap {
+    TextAreaSnap { text: a.text.clone(), anchor: a.sel_anchor, caret: a.sel_caret }
+}
+
+fn ta_push_undo(mut a: TextArea) {
+    a.undo.push(ta_snapshot(a))
+    a.redo.clear()
+}
+
+fn ta_commit<Msg>(
+    mut a: TextArea,
+    mut scene: ui.Scene<Msg>,
+    field: ui.Id,
+    anchor: u64,
+    caret: u64,
+    edit: ui.doc.Edit,
+) -> bool {
+    let .Some(delta) = scene.edit_document(mut a.doc, field, a.rev, edit) else { return false }
+    a.rev = delta.rev
+    true
+}
+
+fn ta_replace_range<Msg>(
+    mut a: TextArea,
+    mut scene: ui.Scene<Msg>,
+    field: ui.Id,
+    start: u64,
+    end: u64,
+    insert: str,
+) -> bool {
+    let lo = ta_clamped_byte(a.text.clone(), if start < end { start } else { end })
+    let hi = ta_clamped_byte(a.text.clone(), if start < end { end } else { start })
+    if a.composing.is_empty() {
+        ta_push_undo(mut a)
+    }
+    let next = "${a.text[0u64..lo]}${insert}${a.text[hi..a.text.len()]}"
+    let sel = ui.doc.Selection { anchor: lo, caret: hi }
+    if !ta_commit(mut a, mut scene, field, lo, hi, ui.doc.Edit.Replace { selection: sel, text: insert.clone() }) {
+        return false
+    }
+    a.text = next
+    let c = lo + insert.len()
+    a.sel_anchor = c
+    a.sel_caret = c
+    true
+}
+
+fn ta_clear_preedit<Msg>(mut a: TextArea, mut scene: ui.Scene<Msg>, field: ui.Id) {
+    if a.composing.is_empty() { return }
+    a.composing = ""
+    let empty: [u8] = []
+    let _ = scene.mark_document(a.doc, field, empty, 0u32, 0u32)
+}
+
+/// Apply every queued op in order against the current revision. Returns the clipboard text to
+/// write to the system pasteboard ("" when none); `clip_in` is the system clipboard for Paste.
+pub fn text_area_apply<Msg: std.Clone + std.Storable>(
+    mut a: TextArea,
+    mut scene: ui.Scene<Msg>,
+    clip_in: str,
+) -> str {
+    a.clip_out = ""
+    let ops = std.mem.take(mut a.ops)
+    let n = ops.len()
+    let i = 0u64
+    while i < n {
+        let op0 = ops[i].clone()
+        if op0 is .OnField(_, _) {
+            match op0.clone() {
+                .OnField(id, _) => { a.field_id = id }
+                _ => {}
+            }
+        }
+        let op = match op0 {
+            .OnField(_, inner) => inner,
+            other => other
+        }
+        let field = a.field_id
+        match op {
+            .OnField(_, _) => {}
+            .Focus(id) => {
+                a.focused = true
+                if !id.is_none() { a.field_id = id }
+            }
+            .Blur => {
+                a.focused = false
+                a.dragging = false
+                ta_clear_preedit(mut a, mut scene, field)
+            }
+            .Insert(text) => {
+                let had_comp = !a.composing.is_empty()
+                ta_clear_preedit(mut a, mut scene, field)
+                if had_comp {
+                    // The commit replaces the preedit; record undo once.
+                    ta_push_undo(mut a)
+                    let lo = ta_clamped_byte(a.text.clone(), a.sel_anchor)
+                    let hi = ta_clamped_byte(a.text.clone(), a.sel_caret)
+                    let s = ta_sel(lo, hi)
+                    let next = "${a.text[0u64..s.0]}${text}${a.text[s.1..a.text.len()]}"
+                    let sel = ui.doc.Selection { anchor: s.0, caret: s.1 }
+                    if ta_commit(mut a, mut scene, field, s.0, s.1, ui.doc.Edit.Replace { selection: sel, text: text.clone() }) {
+                        a.text = next
+                        let c = s.0 + text.len()
+                        a.sel_anchor = c
+                        a.sel_caret = c
+                    }
+                } else {
+                    let _ = ta_replace_range(mut a, mut scene, field, a.sel_anchor, a.sel_caret, text)
+                }
+            }
+            .Newline => {
+                let _ = ta_replace_range(mut a, mut scene, field, a.sel_anchor, a.sel_caret, "\n")
+            }
+            .DeleteRange(s, e) => {
+                if s != e {
+                    let _ = ta_replace_range(mut a, mut scene, field, s, e, "")
+                }
+            }
+            .SetSelection(anchor, caret) => {
+                a.sel_anchor = ta_clamped_byte(a.text.clone(), anchor)
+                a.sel_caret = ta_clamped_byte(a.text.clone(), caret)
+            }
+            .PointerDown(off, clicks) => {
+                let pos = ta_clamped_byte(a.text.clone(), off)
+                if clicks >= 3u32 {
+                    let s = ta_line_start(a.text.clone(), pos)
+                    let e = ta_line_end(a.text.clone(), pos)
+                    a.sel_anchor = s
+                    a.sel_caret = e
+                } else if clicks == 2u32 {
+                    let s = ta_word_bounds(a.text.clone(), pos)
+                    a.sel_anchor = s.0
+                    a.sel_caret = s.1
+                } else {
+                    a.sel_anchor = pos
+                    a.sel_caret = pos
+                    a.drag_anchor = pos
+                    a.dragging = true
+                }
+                a.focused = true
+            }
+            .PointerMove(off) => {
+                if a.dragging {
+                    a.sel_anchor = a.drag_anchor
+                    a.sel_caret = ta_clamped_byte(a.text.clone(), off)
+                }
+            }
+            .PointerUp => { a.dragging = false }
+            .Compose(text, caret) => {
+                if text.is_empty() {
+                    a.composing = ""
+                    let empty: [u8] = []
+                    let _ = scene.mark_document(a.doc, field, empty, 0u32, 0u32)
+                } else {
+                    let bytes = std.bytes.of_str(text.clone())
+                    let lo = ta_clamped_byte(a.text.clone(), a.sel_anchor)
+                    let hi = ta_clamped_byte(a.text.clone(), a.sel_caret)
+                    let (s, e) = ta_sel(lo, hi)
+                    if scene.mark_document(a.doc, field, bytes.view_of(), 0u32, bytes.len().to_u32()) {
+                        a.composing = text
+                        let _ = (s, e, caret)
+                    }
+                }
+            }
+            .Copy => {
+                let s = ta_selected(a)
+                if !s.is_empty() { a.clip_out = s }
+            }
+            .Cut => {
+                let s = ta_selected(a)
+                if !s.is_empty() {
+                    a.clip_out = s.clone()
+                    let lo = ta_clamped_byte(a.text.clone(), a.sel_anchor)
+                    let hi = ta_clamped_byte(a.text.clone(), a.sel_caret)
+                    let _ = ta_replace_range(mut a, mut scene, field, lo, hi, "")
+                }
+            }
+            .Paste => {
+                if !clip_in.is_empty() {
+                    let _ = ta_replace_range(mut a, mut scene, field, a.sel_anchor, a.sel_caret, clip_in)
+                } else if !a.clipboard.is_empty() {
+                    let text = a.clipboard.clone()
+                    let _ = ta_replace_range(mut a, mut scene, field, a.sel_anchor, a.sel_caret, text)
+                }
+            }
+            .Undo => {
+                let snap_opt: Option<TextAreaSnap> = try {
+                    .Some(a.undo.pop()?)
+                } catch {
+                    std.NotFound { .. } => .None
+                }
+                match snap_opt {
+                    .Some(snap) => {
+                        a.redo.push(ta_snapshot(a))
+                        ta_apply_snap(mut a, mut scene, field, snap, false)
+                    }
+                    .None => {}
+                }
+            }
+            .Redo => {
+                let snap_opt: Option<TextAreaSnap> = try {
+                    .Some(a.redo.pop()?)
+                } catch {
+                    std.NotFound { .. } => .None
+                }
+                match snap_opt {
+                    .Some(snap) => {
+                        a.undo.push(ta_snapshot(a))
+                        ta_apply_snap(mut a, mut scene, field, snap, true)
+                    }
+                    .None => {}
+                }
+            }
+        }
+        i += 1u64
+    }
+    if !a.clip_out.is_empty() { a.clipboard = a.clip_out.clone() }
+    a.clip_out.clone()
+}
+
+fn ta_apply_snap<Msg: std.Clone + std.Storable>(mut a: TextArea, mut scene: ui.Scene<Msg>, field: ui.Id, snap: TextAreaSnap, redo: bool) {
+    let old_len = a.text.len()
+    let sel = ui.doc.Selection { anchor: 0u64, caret: old_len }
+    if ta_commit(mut a, mut scene, field, 0u64, old_len, ui.doc.Edit.Replace { selection: sel, text: snap.text.clone() }) {
+        a.text = snap.text.clone()
+        a.sel_anchor = ta_clamped_byte(a.text.clone(), snap.anchor)
+        a.sel_caret = ta_clamped_byte(a.text.clone(), snap.caret)
+        if redo { a.redo.clear() }
+    }
+}
+
+fn ta_selected(a: TextArea) -> str {
+    let lo = ta_clamped_byte(a.text.clone(), if a.sel_anchor < a.sel_caret { a.sel_anchor } else { a.sel_caret })
+    let hi = ta_clamped_byte(a.text.clone(), if a.sel_anchor < a.sel_caret { a.sel_caret } else { a.sel_anchor })
+    if hi > lo { a.text[lo..hi].clone() } else { "" }
+}
+
+fn ta_word_bounds(text: str, pos: u64) -> (u64, u64) {
+    if text.is_empty() { return (0u64, 0u64) }
+    let p = if pos >= text.len() { ta_prev_boundary(text.clone(), text.len()) } else { pos }
+    let b = text.byte(p)
+    if b == 10u8 { return (p, ta_next_boundary(text.clone(), p)) }
+    if !ta_is_word(b) {
+        let e = p
+        while e < text.len() && text.byte(e) == b { e += 1u64 }
+        return (p, e)
+    }
+    let s = p
+    let e = p
+    while s > 0u64 && ta_is_word(text.byte(s - 1u64)) && text.byte(s - 1u64) != 10u8 { s -= 1u64 }
+    while e < text.len() && ta_is_word(text.byte(e)) && text.byte(e) != 10u8 { e += 1u64 }
+    (s, e)
+}

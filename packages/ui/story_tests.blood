@@ -664,3 +664,183 @@ test "storyboard notes select by clicking the canvas; sketch has no button" {
         }
     }
 }
+
+test "storyboard shows details conflict buttons, cut cards and the selection actions menu" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let ws = st_ws()?
+            let (id, _) = cutfac.core.create_item(ws, "Story Content", "reel", "Hook", "")?
+            let doc = cutfac.core.PlanningDoc {
+                rev: 2
+                cuts: [
+                    cutfac.core.StoryCut { id: "cut-1", seconds: 2.0, line: "First line", visual: "Stage wide" },
+                    cutfac.core.StoryCut { id: "cut-2", seconds: 1.5, line: "Second line", visual: "Close up" },
+                ]
+                canvas: [
+                    cutfac.core.CanvasItem { id: "n1", kind: "note", x: 200.0, y: 120.0, w: 160.0, h: 80.0, text: "Memo", rev: 2 },
+                ]
+            }
+            let _ = cutfac.core.save_planning(ws, id, doc)?
+            let s = build_initial_state(ws)
+            assert s.story.cuts.len() == 2u64
+            let scene = ui.Scene.open<StudioMsg>(258, 1268.0, 746.0)
+            defer scene.close()
+            let sh = ui.Window.headless(.Dark)
+            let _ = scene.step_with(s, mut sh, ui.OutlineText {}, st_board_draw)
+            let root = ui.key("story-root")
+            let board = root.child("story-board-row").child("story-canvas-board")
+            // Cut cards: frame placeholder, shot line and voice row for each cut.
+            assert scene.rect_of(board.child("story-cut-card-0")) is .Some(_)
+            assert scene.rect_of(board.child("story-cut-card-0").child("card-row").child("story-cut-card-body").child("frame")) is .Some(_)
+            assert scene.rect_of(board.child("story-cut-card-0").child("card-row").child("story-cut-card-body").child("voice")).is_some()
+            assert scene.rect_of(board.child("story-cut-card-1")).is_some()
+            assert scene.rect_of(board.child("story-bottom-anchor").child("story-minimap-row").child("story-minimap").child("story-minimap-paint")).is_some()
+
+            // Details conflict actions are visible and clickable on the storyboard page.
+            s.chat.details_conflict = true
+            scene.invalidate()
+            let _ = scene.step_with(s, mut sh, ui.OutlineText {}, st_board_draw)
+            let conflict = board.child("story-conflict-anchor").child("story-conflict-row").child("story-details-conflict")
+            assert scene.rect_of(conflict).is_some()
+            let keep = st_click_board(mut scene, s, conflict.child("story-conflict-keep"))
+            let .Some(m1) = keep else { assert false; return }
+            assert m1 is .Chat(.DetailsKeepMine)
+            let use = st_click_board(mut scene, s, conflict.child("story-conflict-use"))
+            let .Some(m2) = use else { assert false; return }
+            assert m2 is .Chat(.DetailsUseDisk)
+            s.chat.details_conflict = false
+
+            // Selection bar shows the count, its actions menu and Clear selection.
+            s.story.selection = ["n1"]
+            s.story.note_id = ""
+            scene.invalidate()
+            let _ = scene.step_with(s, mut sh, ui.OutlineText {}, st_board_draw)
+            let bar = board.child("story-select-anchor").child("story-select-row").child("story-select")
+            assert scene.rect_of(bar.child("story-select-menu")).is_some()
+            let menu_msg = st_click_board(mut scene, s, bar.child("story-select-menu"))
+            let .Some(m3) = menu_msg else { assert false; return }
+            assert m3 is .Story(.ToggleSelMenu)
+            s.story.sel_menu = true
+            scene.invalidate()
+            let _ = scene.step_with(s, mut sh, ui.OutlineText {}, st_board_draw)
+            let clear = board.child("story-select-anchor").child("story-select-menu-row").child("story-select-menu").child("story-select-clear")
+            assert scene.rect_of(clear).is_some()
+            let clear_msg = st_click_board(mut scene, s, clear)
+            let .Some(m4) = clear_msg else { assert false; return }
+            assert m4 is .Story(.ClearSelection)
+        }
+    }
+}
+
+test "storyboard selection bar edits, inspects and applies selected cuts; minimap drag and zoom shortcuts move the view" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let ws = st_ws()?
+            let (id, _) = cutfac.core.create_item(ws, "Story Actions", "reel", "Hook", "")?
+            let doc = cutfac.core.PlanningDoc {
+                rev: 2
+                cuts: [
+                    cutfac.core.StoryCut { id: "cut-1", seconds: 2.0, line: "One", visual: "Stage" },
+                    cutfac.core.StoryCut { id: "cut-2", seconds: 2.0, line: "Two", visual: "Close" },
+                ]
+            }
+            let _ = cutfac.core.save_planning(ws, id, doc)?
+            let s = build_initial_state(ws)
+            let first_cut_id = if s.story.cuts.len() > 0u64 { s.story.cuts[0].id.clone() } else { "" }
+            s.story.selection = [first_cut_id.clone()]
+            s.story.note_id = ""
+            let scene = ui.Scene.open<StudioMsg>(259, 1268.0, 746.0)
+            defer scene.close()
+            let sh = ui.Window.headless(.Dark)
+            let _ = scene.step_with(s, mut sh, ui.OutlineText {}, st_board_draw)
+            let root = ui.key("story-root")
+            let bar = root.child("story-board-row").child("story-canvas-board").child("story-select-anchor").child("story-select-row").child("story-select")
+            let edit_msg = st_click_board(mut scene, s, bar.child("story-select-edit"))
+            let .Some(m1) = edit_msg else { assert false; return }
+            let first_id = if s.story.cuts.len() > 0u64 { s.story.cuts[0].id.clone() } else { "" }
+            match m1 {
+                .Story(.EditCut(cid)) => assert cid == first_id
+                _ => assert false
+            }
+            let inspect_msg = st_click_board(mut scene, s, bar.child("story-select-inspect"))
+            let .Some(m2) = inspect_msg else { assert false; return }
+            match m2 {
+                .Story(.InspectCut(cid)) => assert cid == first_id
+                _ => assert false
+            }
+            let adopt_msg = st_click_board(mut scene, s, bar.child("story-select-adopt"))
+            let .Some(m3) = adopt_msg else { assert false; return }
+            assert m3 is .Story(.PreviewAdopt)
+
+            // Minimap drag pans toward the clicked world point; FitSelection and Zoom100 update view.
+            s.story.view_zoom = 2.0
+            s.story.view_pan_x = 0.0
+            s.story.view_pan_y = 0.0
+            let ev = ui.DragEvent {
+                kind: ui.DragKind.Start
+                x: 50.0
+                y: 30.0
+                start_x: 50.0
+                start_y: 30.0
+                dx: 0.0
+                dy: 0.0
+                rect: ui.Rect.new(0.0, 0.0, 88.0, 48.0)
+            }
+            on_story(ws, mut s, .MinimapDrag(ev))
+            assert s.story.view_pan_x > 0.0 && s.story.view_pan_y > 0.0
+            on_story(ws, mut s, .Zoom100)
+            assert s.story.view_zoom == 1.0
+            on_story(ws, mut s, .ZoomIn)
+            assert s.story.view_zoom > 1.0
+            on_story(ws, mut s, .ZoomOut)
+            assert s.story.view_zoom < 1.25
+            on_story(ws, mut s, .FitSelection)
+            assert s.story.view_zoom > 0.2 && s.story.view_zoom <= 4.0
+            on_story(ws, mut s, .ClearSelection)
+            assert s.story.selection.is_empty()
+        }
+    }
+}
+
+test "storyboard canvas wheel zoom keeps the pointer point and right-drag pans" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let ws = st_ws()?
+            let (id, _) = cutfac.core.create_item(ws, "Wheel Zoom", "reel", "Hook", "")?
+            let _ = cutfac.core.save_planning(ws, id, cutfac.core.PlanningDoc { rev: 2 })?
+            let s = build_initial_state(ws)
+            assert s.story.view_zoom == 1.2
+            let w = 1268.0f32
+            let base = (w / STORY_WORLD_W).to_f64()
+            let wx_before = s.story.view_pan_x + 400.0 / (base * s.story.view_zoom)
+            on_story(ws, mut s, .Wheel(400.0, 300.0, 0.0, -120.0, w))
+            assert s.story.view_zoom > 1.2 && s.story.view_zoom <= 2.5
+            let wx_after = s.story.view_pan_x + 400.0 / (base * s.story.view_zoom)
+            assert (wx_after - wx_before).abs() < 0.001
+            on_story(ws, mut s, .Wheel(400.0, 300.0, 0.0, 100000.0, w))
+            assert s.story.view_zoom == 0.12
+            on_story(ws, mut s, .Wheel(400.0, 300.0, 0.0, -100000.0, w))
+            assert s.story.view_zoom == 2.5
+            let px0 = s.story.view_pan_x
+            on_story(ws, mut s, .PanDown(100.0, 100.0, w))
+            on_story(ws, mut s, .PanMove(140.0, 100.0, w))
+            assert s.story.panning && s.story.view_pan_x != px0
+            on_story(ws, mut s, .PanUp)
+            assert !s.story.panning
+            // A 200-node board opens at the readable minimum (28%) rather than shrinking to 8%.
+            let many: Vec<cutfac.core.CanvasItem> = []
+            for i in 0..200u64 {
+                many.push(cutfac.core.CanvasItem { id: "n$i", kind: "note", x: ((i % 10u64).to_f64()) * 320.0, y: ((i / 10u64).to_f64()) * 260.0, w: 240.0, h: 140.0, text: "Note $i", rev: 2 })
+            }
+            let (id2, _) = cutfac.core.create_item(ws, "Many Notes", "reel", "Hook", "")?
+            let _ = cutfac.core.save_planning(ws, id2, cutfac.core.PlanningDoc { rev: 2, canvas: many })?
+            let s2 = build_initial_state(ws)
+            let ix: u64 = 0u64
+            let found_ix = 0u64
+            for it in s2.items { if it.id == id2 { found_ix = ix }; ix += 1u64 }
+            update_studio(ws, mut s2, .SelectItem(found_ix))
+            assert s2.story.canvas.len() == 200u64
+            assert s2.story.view_zoom >= 0.28 && s2.story.view_zoom <= 1.0
+        }
+    }
+}

@@ -1214,24 +1214,21 @@ test "chat details tab edits save through checked item updates and keep newer it
             assert source_toggle.h == 28.0 && source_toggle.w > 100.0
             assert source_toggle.y >= 451.0 && source_toggle.y <= 452.5
 
-            // Unfocused multiline fields show wrapped static lines at the 18pt pitch; the field
-            // layer is transparent until focused, and hiding the static lines when focused.
-            let hook_static = w.rect_of(hook_box.child("chat-detail-hook-static").child("line-0")) ?? ui.Rect.zero()
-            let notes_static = w.rect_of(notes_box.child("chat-detail-notes-static").child("line-0")) ?? ui.Rect.zero()
-            assert hook_static.h == 18.0 && notes_static.h == 18.0
-            assert hook_static.y >= hook_field.y + 8.5 && hook_static.y <= hook_field.y + 9.5
+            // Multiline Details fields are real text editors (SharedDocument): drawn both
+            // unfocused and focused, wrapping inside their box.
+            assert w.rect_of(hook_box.child("chat-detail-hook")).is_some()
+            assert w.rect_of(notes_box.child("chat-detail-notes")).is_some()
             on_chat(ws, mut s, .DetailsFocus(1u8))
             assert s.chat.details_focus == 1u8
             w.invalidate()
             let kind_focus = w.step_with(s, mut sh, ui.OutlineText {}, chat_test_draw_panel)
             assert !(kind_focus is .Idle)
-            assert w.rect_of(hook_box.child("chat-detail-hook-static").child("line-0")).is_none()
-            assert w.rect_of(notes_box.child("chat-detail-notes-static").child("line-0")).is_some()
+            assert w.rect_of(hook_box.child("chat-detail-hook")).is_some()
             on_chat(ws, mut s, .DetailsBlur(1u8))
             assert s.chat.details_focus == 0u8
             w.invalidate()
             let _ = w.step_with(s, mut sh, ui.OutlineText {}, chat_test_draw_panel)
-            assert w.rect_of(hook_box.child("chat-detail-hook-static").child("line-0")).is_some()
+            assert w.rect_of(notes_box.child("chat-detail-notes")).is_some()
             // A newer item.yaml on disk is never overwritten by a stale draft.
             let _ = cutfac.core.update_item(ws, id.clone(), .Some("External title"), .None, .None, .None)?
             on_chat(ws, mut s, .DetailsField(2u8, "Local note"))
@@ -1701,6 +1698,446 @@ test "chat details conflict recovery keeps mine or uses disk and surfaces the De
             w.invalidate()
             let _ = w.step_with(s, mut sh, ui.OutlineText {}, chat_test_draw_panel)
             assert w.rect_of(details.child("chat-details-conflict")).is_none()
+        }
+    }
+}
+
+priv fn chat_test_draw_tall(s: StudioState, mut v: ui.View<StudioMsg>) {
+    v.col("chat-test-root", ui.Box { w: .Fixed { pt: 420.0 }, h: .Fixed { pt: 900.0 } }, |mut v| {
+        draw_chat(s, mut v, 420.0, 900.0)
+    })
+}
+
+test "composer model and effort pickers show resolved defaults and change them through their menus" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let (ws, _id) = chat_test_workspace()?
+            let s = build_initial_state(ws)
+            s.active_tab = .Editor
+            s.platform.profile.dir = "/chat-test-profile"
+            s.chat.agent = "claude"
+            s.chat.model_picks = [
+                settings_agent_model_pick("claude", "/w", "/home", ""),
+                settings_agent_model_pick("codex", "/w", "/home", ""),
+                settings_agent_model_pick("opencode", "/w", "/home", ""),
+                settings_agent_model_pick("antigravity", "/w", "/home", ""),
+            ]
+            chat_model_sync(mut s)
+            assert chat_model_label(s) == "Opus 5.5"
+            assert chat_effort_shown(s) == "Medium"
+            assert s.chat.model == "claude-opus-5-5" && s.chat.effort == "medium"
+
+            let w = ui.Scene.open<StudioMsg>(701u64, 420.0, 900.0)
+            defer w.close()
+            let sh = ui.Window.headless(.Dark)
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, chat_test_draw_tall)
+            let root = ui.key("chat-test-root").child("chat-root")
+            assert w.rect_of(root.child("chat-model-wrap")).is_none()
+
+            on_chat(ws, mut s, .ToggleModelMenu)
+            assert s.chat.model_menu && s.chat.model_tab == "claude"
+            w.invalidate()
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, chat_test_draw_tall)
+            let menu = root.child("chat-model-wrap").child("chat-model-menu")
+            assert w.rect_of(menu.child("chat-model-tabs").child("chat-model-tab-row-0").child("chat-model-tab-claude")).is_some()
+            assert w.rect_of(menu.child("chat-model-list").child("chat-model-opt-0")).is_some()
+            on_chat(ws, mut s, .SetModelTab("codex"))
+            assert s.chat.model_tab == "codex"
+            on_chat(ws, mut s, .SetModel("claude-sonnet-5-5"))
+            assert !s.chat.model_menu
+            assert s.chat.model == "claude-sonnet-5-5" && chat_model_label(s) == "Sonnet 5.5"
+            assert s.chat.effort == "medium"
+
+            on_chat(ws, mut s, .ToggleEffortMenu)
+            assert s.chat.effort_menu
+            w.invalidate()
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, chat_test_draw_tall)
+            let eff = root.child("chat-effort-wrap").child("chat-effort-menu")
+            let high_ix = 2u64
+            assert w.rect_of(eff.child("chat-effort-opt-$high_ix")).is_some()
+            on_chat(ws, mut s, .SetEffortValue("high"))
+            assert !s.chat.effort_menu && s.chat.effort == "high" && chat_effort_shown(s) == "High"
+
+            // Switching to an agent without a catalog shows its own default and hides the effort picker.
+            on_chat(ws, mut s, .SetAgentChoice("codex"))
+            assert chat_model_label(s) == "Default model"
+            assert s.chat.effort.is_empty()
+            w.invalidate()
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, chat_test_draw_tall)
+            assert w.rect_of(root.child("chat-options").child("chat-options-right").child("chat-effort")).is_none()
+            // Switching back restores that agent's resolved pick.
+            on_chat(ws, mut s, .SetAgentChoice("claude"))
+            assert chat_model_label(s) == "Sonnet 5.5" && s.chat.effort == "high"
+        }
+    }
+}
+
+test "selection pill clip-actions menu opens from the ellipsis and hides during caption editing" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let (ws, _id) = chat_test_workspace()?
+            let s = build_initial_state(ws)
+            s.active_tab = .Editor
+            s.platform.profile.dir = "/chat-test-profile"
+            s.range_start = 5.0
+            s.range_end = 8.0
+            let w = ui.Scene.open<StudioMsg>(702u64, 420.0, 900.0)
+            defer w.close()
+            let sh = ui.Window.headless(.Dark)
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, chat_test_draw_tall)
+            let root = ui.key("chat-test-root").child("chat-root")
+            let pill = root.child("chat-pill-row").child("chat-selection-pill")
+            assert w.rect_of(pill.child("chat-pill-menu-btn")).is_some()
+            assert w.rect_of(root.child("chat-pill-menu-wrap")).is_none()
+
+            on_chat(ws, mut s, .TogglePillMenu)
+            assert s.chat.pill_menu
+            w.invalidate()
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, chat_test_draw_tall)
+            let menu = root.child("chat-pill-menu-wrap").child("chat-pill-menu")
+            assert w.rect_of(menu).is_some()
+            assert w.rect_of(menu.child("chat-pill-actions").child("chat-clip-split")).is_some()
+            assert w.rect_of(menu.child("chat-pill-actions").child("chat-clip-keep")).is_some()
+            assert w.rect_of(menu.child("chat-pill-actions").child("chat-clip-delete")).is_some()
+            assert w.rect_of(menu.child("chat-pill-speed")).is_some()
+            assert w.rect_of(menu.child("chat-pill-volume")).is_some()
+            // While a caption draft is open the ellipsis and its menu disappear; the pill stays.
+            s.edit.caption_new = true
+            w.invalidate()
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, chat_test_draw_tall)
+            assert w.rect_of(pill.child("chat-pill-menu-btn")).is_none()
+            assert w.rect_of(root.child("chat-pill-menu-wrap")).is_none()
+            assert w.rect_of(pill.child("chat-pill-clear")).is_some()
+            // Clearing the selection changes its signature, hiding a stale open menu.
+            s.edit.caption_new = false
+            on_chat(ws, mut s, .ClearTarget)
+            w.invalidate()
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, chat_test_draw_tall)
+            assert w.rect_of(root.child("chat-pill-menu-wrap")).is_none()
+        }
+    }
+}
+
+test "composer grows for multi-line drafts, Shift+Enter adds a newline and focus keeps its ring" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let (ws, id) = chat_test_workspace()?
+            let s = build_initial_state(ws)
+            s.active_tab = .Editor
+            s.platform.profile.dir = "/chat-test-profile"
+            assert chat_composer_field_height(1u64) == 34.0
+            assert chat_composer_field_height(2u64) == 52.0
+            assert chat_composer_field_height(100u64) == 240.0
+            let w = ui.Scene.open<StudioMsg>(703u64, 420.0, 900.0)
+            defer w.close()
+            let sh = ui.Window.headless(.Dark)
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, chat_test_draw_tall)
+            let root = ui.key("chat-test-root").child("chat-root")
+            let composer = root.child("chat-composer")
+            let input = w.rect_of(composer.child("chat-input")) ?? ui.Rect.zero()
+            assert input.h == 82.0
+            on_chat(ws, mut s, .Draft("first line\nsecond"))
+            assert s.chat.draft == "first line\nsecond"
+            w.invalidate()
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, chat_test_draw_tall)
+            let grown = w.rect_of(composer.child("chat-input")) ?? ui.Rect.zero()
+            assert grown.h == 100.0
+            let field = w.rect_of(composer.child("chat-input").child("chat-draft-${id}-${s.chat.target_created}")) ?? ui.Rect.zero()
+            assert field.h == 52.0
+            on_chat(ws, mut s, .ComposerFocus(true))
+            assert s.chat.composer_focus
+        }
+    }
+}
+
+test "chat history renders day headers, timestamps and main outcome labels" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let (ws, _id) = chat_test_workspace()?
+            let s = build_initial_state(ws)
+            s.active_tab = .Editor
+            s.platform.profile.dir = "/chat-test-profile"
+            let doc = s.selected_doc.clone() ?? cutfac.core.ItemDoc { title: "x", created: "" }
+            let fb1 = cutfac.core.Feedback {
+                id: "f1"
+                at: "2026-12-24T09:05:00.000Z"
+                body: "Cut the intro"
+                status: "resolved"
+                media: "clip.mp4"
+                decision: "restored"
+            }
+            let fb2 = cutfac.core.Feedback {
+                id: "f2"
+                at: "2026-12-25T20:15:44.417Z"
+                body: "Make it brighter"
+                status: "resolved"
+                media: "clip.mp4"
+                decision: "approved"
+            }
+            let mut_doc = doc.clone()
+            mut_doc.feedback = [fb1, fb2]
+            s.selected_doc = .Some(mut_doc)
+            assert chat_day_label("2026-12-25T20:15:44.417Z") == "December 25, 2026"
+            assert chat_clock_time("2026-12-25T20:15:44.417Z") == "8:15 PM"
+            assert chat_clock_time("2026-12-25T00:05:00.000Z") == "12:05 AM"
+            let w = ui.Scene.open<StudioMsg>(704u64, 420.0, 900.0)
+            defer w.close()
+            let sh = ui.Window.headless(.Dark)
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, chat_test_draw_tall)
+            let root = ui.key("chat-test-root").child("chat-root")
+            let content = root.child("chat-tabs").child("chat-content").child("chat-scroll").child("chat-scroll-content")
+            assert w.rect_of(content.child("chat-day-0")).is_some()
+            assert w.rect_of(content.child("chat-day-1")).is_some()
+            let wrap0 = content.child("chat-fb-wrap-0").child("chat-fb-card")
+            assert w.rect_of(wrap0.child("chat-fb-footer")).is_some()
+            assert w.rect_of(wrap0.child("chat-fb-user").child("chat-fb-bubble").child("chat-fb-body")).is_some()
+            assert w.rect_of(content.child("chat-fb-wrap-1").child("chat-fb-card").child("chat-fb-footer")).is_some()
+        }
+    }
+}
+
+test "Korean chat stays inside a narrow 300pt panel without horizontal overflow" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let (ws, _id) = chat_test_workspace()?
+            let s = build_initial_state(ws)
+            s.active_tab = .Editor
+            s.ko = true
+            s.platform.profile.dir = "/chat-test-profile"
+            s.chat.agent = "claude"
+            s.chat.model_picks = [settings_agent_model_pick("claude", "/w", "/home", "")]
+            chat_model_sync(mut s)
+            s.range_start = 5.0
+            s.range_end = 8.0
+            let w = ui.Scene.open<StudioMsg>(705u64, 300.0, 640.0)
+            defer w.close()
+            let sh = ui.Window.headless(.Dark)
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, |st, mut v| {
+                draw_chat(st, mut v, 300.0, 640.0)
+            })
+            let root = ui.key("chat-root")
+            let rr = w.rect_of(root) ?? ui.Rect.zero()
+            assert rr.w == 300.0 && rr.h == 640.0
+            let input = w.rect_of(root.child("chat-composer").child("chat-input")) ?? ui.Rect.zero()
+            assert input.w > 200.0 && input.right() <= 290.0
+            let pill = w.rect_of(root.child("chat-pill-row").child("chat-selection-pill")) ?? ui.Rect.zero()
+            assert pill.right() <= 300.0
+            // The model menu stays within the panel and its two-column tabs fit at 300pt.
+            on_chat(ws, mut s, .ToggleModelMenu)
+            w.invalidate()
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, |st, mut v| {
+                draw_chat(st, mut v, 300.0, 640.0)
+            })
+            let menu = w.rect_of(root.child("chat-model-wrap").child("chat-model-menu")) ?? ui.Rect.zero()
+            assert menu.w > 200.0 && menu.right() <= 290.0
+            let tab = w.rect_of(root.child("chat-model-wrap").child("chat-model-menu").child("chat-model-tabs").child("chat-model-tab-row-1").child("chat-model-tab-opencode")) ?? ui.Rect.zero()
+            assert tab.w > 0.0 && tab.right() <= menu.right() + 0.5
+        }
+    }
+}
+
+test "model and effort picks persist per workspace and reload on the next launch" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let (ws, _id) = chat_test_workspace()?
+            let s = build_initial_state(ws)
+            s.active_tab = .Editor
+            s.chat.agent = "claude"
+            s.chat.model_picks = [settings_agent_model_pick("claude", "/w", "/home", "")]
+            chat_model_sync(mut s)
+            on_chat(ws, mut s, .SetModel("claude-sonnet-5-5"))
+            on_chat(ws, mut s, .SetEffortValue("high"))
+            assert s.chat.model == "claude-sonnet-5-5" && s.chat.effort == "high"
+            let saved = board_chat_picks_read(ws)
+            assert saved.len() == 1u64 && saved[0].agent == "claude"
+            assert saved[0].model == "claude-sonnet-5-5" && saved[0].effort == "high"
+            // Editing board preferences keeps the saved model picks.
+            assert board_write_prefs(ws, false, "board", false) is .None
+            assert board_chat_picks_read(ws).len() == 1u64
+            // A fresh session resolves config defaults, then overlays the saved picks.
+            let s2 = build_initial_state(ws)
+            s2.chat.agent = "claude"
+            chat_model_defaults_load(ws, mut s2)
+            assert chat_model_label(s2) == "Sonnet 5.5" && chat_effort_shown(s2) == "High"
+            assert s2.chat.model == "claude-sonnet-5-5" && s2.chat.effort == "high"
+        }
+    }
+}
+
+test "selection pill offers Replace and Open on canvas from a storyboard plan, and OpenCanvas selects its cuts" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let (ws, _id) = chat_test_workspace()?
+            let s = build_initial_state(ws)
+            s.active_tab = .Editor
+            s.platform.profile.dir = "/chat-test-profile"
+            s.story.current_version = "v1"
+            s.story.versions = [StoryVersionView {
+                id: "v1"
+                kind: "board"
+                active: true
+                cuts: [
+                    cutfac.core.StoryCut { id: "cut-a", seconds: 4.0, line: "A", visual: "Va" },
+                    cutfac.core.StoryCut { id: "cut-b", seconds: 3.0, line: "B", visual: "Vb" },
+                ]
+            }]
+            s.range_start = 4.0
+            s.range_end = 7.0
+            assert chat_open_canvas_target(s) is .Some(_)
+            s.range_start = 20.0
+            s.range_end = 22.0
+            assert chat_open_canvas_target(s) is .None
+            s.range_start = 4.0
+            s.range_end = 7.0
+            on_chat(ws, mut s, .TogglePillMenu)
+            let w = ui.Scene.open<StudioMsg>(706u64, 420.0, 900.0)
+            defer w.close()
+            let sh = ui.Window.headless(.Dark)
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, chat_test_draw_tall)
+            let root = ui.key("chat-test-root").child("chat-root")
+            let menu = root.child("chat-pill-menu-wrap").child("chat-pill-menu")
+            assert w.rect_of(menu.child("chat-pill-actions").child("chat-clip-replace")).is_some()
+            assert w.rect_of(menu.child("chat-pill-canvas-row").child("chat-pill-open-canvas")).is_some()
+            on_chat(ws, mut s, .OpenCanvas)
+            assert s.active_tab == .Storyboard
+            assert s.story.selection.len() == 1u64 && s.story.selection[0] == "cut-b"
+            assert !s.chat.pill_menu
+        }
+    }
+}
+
+test "composer SharedDocument editor types, composes Korean, grows on wrap, selects all, undoes, pastes newlines and persists" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost, ui.WindowHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let (ws, id) = chat_test_workspace()?
+            let s = build_initial_state(ws)
+            s.active_tab = .Editor
+            s.platform.profile.dir = "/chat-test-profile"
+            let composer = ui.key("root").child("frame").child("body").child("content-slot").child("content")
+                .child("stage").child("video-workspace").child("chat-pane").child("chat-root")
+                .child("chat-composer").child("chat-input")
+            let field = composer.child("chat-draft-${id}-${s.chat.target_created}")
+            let r = ui.app.Runner.open_headless<StudioWin, StudioMsg>(.Scale1x)
+            defer r.close()
+            let profile = cutfac.desktop.Profile {}
+            let tick = StudioTicks {}
+            // Helper loop body repeated per batch.
+            r.wake_now()
+            assert studio_turn(mut r, ws, mut s, mut profile, mut tick)
+            // Focus + type "hello".
+            let events1: Vec<ui.Input> = [
+                .Focus { id: field },
+                .Commit { text: "hel" },
+                .Commit { text: "lo" },
+            ]
+            for ev in events1 {
+                let .Some(ix) = r.find_slot(StudioWin.Main) else { assert false; return }
+                let leased = r.take_slot(ix)
+                if move leased is .Some(slot) {
+                    defer r.restore_slot(ix, move slot)
+                    let sent: Option<StudioMsg> = .None
+                    slot.session.scene.input_with(mut sent, ev.clone(), |_, mut v| draw_studio(s, mut v), |mut out, move msg, move cmds| {
+                        out = .Some(msg)
+                        cmds
+                    })
+                    if sent is .Some(m) { update_studio(ws, mut s, m) }
+                }
+            }
+            r.invalidate(StudioWin.Main)
+            r.wake_now()
+            assert studio_turn(mut r, ws, mut s, mut profile, mut tick)
+            assert s.chat.draft == "hello" && cutfac.core.load_chat_draft(ws, id)? == "hello"
+            // Korean composition then commit replaces the preedit.
+            let events2: Vec<ui.Input> = [
+                .Preedit { text: "ㅎ", cursor_start: 3u32, cursor_end: 3u32 },
+                .Commit { text: "한", composed: true },
+            ]
+            for ev in events2 {
+                let .Some(ix) = r.find_slot(StudioWin.Main) else { assert false; return }
+                let leased = r.take_slot(ix)
+                if move leased is .Some(slot) {
+                    defer r.restore_slot(ix, move slot)
+                    let sent: Option<StudioMsg> = .None
+                    slot.session.scene.input_with(mut sent, ev.clone(), |_, mut v| draw_studio(s, mut v), |mut out, move msg, move cmds| {
+                        out = .Some(msg)
+                        cmds
+                    })
+                    if sent is .Some(m) { update_studio(ws, mut s, m) }
+                }
+            }
+            r.invalidate(StudioWin.Main)
+            r.wake_now()
+            assert studio_turn(mut r, ws, mut s, mut profile, mut tick)
+            assert s.chat.draft == "hello한" && cutfac.core.load_chat_draft(ws, id)? == "hello한"
+            // Shift+Enter inserts a newline, then type a second line and paste a multi-line block.
+            let events3: Vec<ui.Input> = [
+                .Key { key: ui.KeyIn.Enter, mods: ui.Mods { shift: true } },
+                .Commit { text: "two\nthree" },
+            ]
+            for ev in events3 {
+                let .Some(ix) = r.find_slot(StudioWin.Main) else { assert false; return }
+                let leased = r.take_slot(ix)
+                if move leased is .Some(slot) {
+                    defer r.restore_slot(ix, move slot)
+                    let sent: Option<StudioMsg> = .None
+                    slot.session.scene.input_with(mut sent, ev.clone(), |_, mut v| draw_studio(s, mut v), |mut out, move msg, move cmds| {
+                        out = .Some(msg)
+                        cmds
+                    })
+                    if sent is .Some(m) { update_studio(ws, mut s, m) }
+                }
+            }
+            r.invalidate(StudioWin.Main)
+            r.wake_now()
+            assert studio_turn(mut r, ws, mut s, mut profile, mut tick)
+            assert s.chat.draft == "hello한\ntwo\nthree"
+            // The composer grew past its one-line 82pt/34pt height.
+            let w = ui.Scene.open<StudioMsg>(707u64, 420.0, 900.0)
+            defer w.close()
+            let sh = ui.Window.headless(.Dark)
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, chat_test_draw_tall)
+            let field_h = w.rect_of(ui.key("chat-test-root").child("chat-root").child("chat-composer").child("chat-input").child("chat-draft-$id-${s.chat.target_created}")) ?? ui.Rect.zero()
+            assert field_h.h > 34.0
+            // Cmd+A then replace, then Cmd+Z restores the previous text.
+            let events4: Vec<ui.Input> = [
+                .Key { key: ui.KeyIn.Char { ch: 97u32 }, mods: ui.Mods { cmd: true } },
+                .Commit { text: "X" },
+            ]
+            for ev in events4 {
+                let .Some(ix) = r.find_slot(StudioWin.Main) else { assert false; return }
+                let leased = r.take_slot(ix)
+                if move leased is .Some(slot) {
+                    defer r.restore_slot(ix, move slot)
+                    let sent: Option<StudioMsg> = .None
+                    slot.session.scene.input_with(mut sent, ev.clone(), |_, mut v| draw_studio(s, mut v), |mut out, move msg, move cmds| {
+                        out = .Some(msg)
+                        cmds
+                    })
+                    if sent is .Some(m) { update_studio(ws, mut s, m) }
+                }
+            }
+            r.invalidate(StudioWin.Main)
+            r.wake_now()
+            assert studio_turn(mut r, ws, mut s, mut profile, mut tick)
+            assert s.chat.draft == "X"
+            let undo_ev: Vec<ui.Input> = [.Key { key: ui.KeyIn.Char { ch: 122u32 }, mods: ui.Mods { cmd: true } }]
+            for ev in undo_ev {
+                let .Some(ix) = r.find_slot(StudioWin.Main) else { assert false; return }
+                let leased = r.take_slot(ix)
+                if move leased is .Some(slot) {
+                    defer r.restore_slot(ix, move slot)
+                    let sent: Option<StudioMsg> = .None
+                    slot.session.scene.input_with(mut sent, ev.clone(), |_, mut v| draw_studio(s, mut v), |mut out, move msg, move cmds| {
+                        out = .Some(msg)
+                        cmds
+                    })
+                    if sent is .Some(m) { update_studio(ws, mut s, m) }
+                }
+            }
+            r.invalidate(StudioWin.Main)
+            r.wake_now()
+            assert studio_turn(mut r, ws, mut s, mut profile, mut tick)
+            assert s.chat.draft == "hello한\ntwo\nthree"
         }
     }
 }

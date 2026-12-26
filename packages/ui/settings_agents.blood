@@ -556,6 +556,514 @@ pub fn settings_agent_set_permission(profile_dir: str, agent: str, mode: str) ->
 }
 
 // ---------------------------------------------------------------------------
+// Model and effort defaults (read-only config, no agent process)
+// ---------------------------------------------------------------------------
+
+/// One model the agent offers in the composer picker (mirrors main's ModelOption).
+pub struct AgentModelOption {
+    pub id: str
+    pub label: str
+    pub efforts: Vec<str>
+    pub default_effort: str = ""
+}
+
+/// The resolved model and effort for one agent: the picker's data and current choice.
+/// `model == ""` means the agent's own default (`default_model`); `effort == ""` means no
+/// effort choice applies (the picker is hidden when `efforts` is empty).
+pub struct AgentModelPick {
+    pub agent: str = ""
+    pub model: str = ""
+    pub effort: str = ""
+    pub default_model: str = ""
+    /// The raw configured model name (claude settings `model` or env), used to resolve a catalog.
+    pub configured: str = ""
+    pub models: Vec<AgentModelOption> = []
+    pub efforts: Vec<str> = []
+}
+
+const SA_CLAUDE_EFFORTS: [str; 5] = ["low", "medium", "high", "xhigh", "max"]
+
+priv fn sa_find_from(hay: str, needle: str, from: u64) -> i64 {
+    if from >= hay.len() || needle.is_empty() { return -1i64 }
+    let found = try {
+        std.text.find(hay[from..hay.len()], needle)?
+    } catch {
+        NotFound { .. } => return -1i64
+    }
+    (from + found).to_i64()
+}
+
+priv fn sa_json_string_field(text: str, key: str) -> str {
+    let needle = "\"$key\""
+    let at = 0u64
+    while at < text.len() {
+        let pos = sa_find_from(text, needle, at)
+        if pos < 0i64 { return "" }
+        let p = (pos + needle.len().to_i64()).to_u64()
+        while p < text.len() && (text.byte(p) == 32u8 || text.byte(p) == 9u8 || text.byte(p) == 10u8 || text.byte(p) == 13u8) {
+            p += 1u64
+        }
+        if p < text.len() && text.byte(p) == 58u8 {
+            p += 1u64
+            while p < text.len() && (text.byte(p) == 32u8 || text.byte(p) == 9u8 || text.byte(p) == 10u8 || text.byte(p) == 13u8) {
+                p += 1u64
+            }
+            if p < text.len() && text.byte(p) == 34u8 {
+                p += 1u64
+                let out = ""
+                while p < text.len() {
+                    let b = text.byte(p)
+                    if b == 34u8 { return out }
+                    if b == 92u8 && p + 1u64 < text.len() {
+                        p += 1u64
+                        let esc = text.byte(p)
+                        if esc == 110u8 { std.text.push(mut out, "\n") }
+                        else if esc == 116u8 { std.text.push(mut out, "\t") }
+                        else if esc != 47u8 { std.text.push(mut out, text[p..p + 1u64].clone()) }
+                    } else {
+                        std.text.push(mut out, text[p..p + 1u64].clone())
+                    }
+                    p += 1u64
+                }
+                return ""
+            }
+        }
+        at = (pos + 1i64).to_u64()
+    }
+    ""
+}
+
+priv fn sa_unquote(raw: str) -> str {
+    let t = raw.trim().clone()
+    if t.len() >= 2u64 && t.byte(0u64) == 34u8 && t.byte(t.len() - 1u64) == 34u8 {
+        return t[1u64..t.len() - 1u64].clone()
+    }
+    if t.len() >= 2u64 && t.byte(0u64) == 39u8 && t.byte(t.len() - 1u64) == 39u8 {
+        return t[1u64..t.len() - 1u64].clone()
+    }
+    t
+}
+
+/// The model a Codex `config.toml` sets: its profile's, else its own.
+pub fn settings_codex_config_model(toml: str) -> str {
+    let own = ""
+    let profile = ""
+    let in_profiles = false
+    let profile_section = ""
+    let section_model = ""
+    for raw in toml.split("\n") {
+        let line = raw.trim().clone()
+        if line.is_empty() || line.starts_with("#") { continue }
+        if line.starts_with("[") {
+            in_profiles = line.starts_with("[profiles.")
+            profile_section = if in_profiles && line.len() > 11u64 {
+                sa_unquote(line[10u64..line.len() - 1u64].clone())
+            } else { "" }
+            continue
+        }
+        if line.starts_with("model") && line.contains("=") {
+            let at = sa_find_from(line.clone(), "=", 0u64)
+            if at >= 0i64 {
+                let val = sa_unquote(line[(at + 1i64).to_u64()..line.len()].clone())
+                if in_profiles {
+                    if !profile.is_empty() && profile_section == profile { section_model = val }
+                } else if !line.starts_with("model_") && !line.starts_with("model.") && !line.starts_with("models") {
+                    own = val
+                }
+            }
+        } else if line.starts_with("profile") && line.contains("=") {
+            let rest = if line.len() > 7u64 { line[7u64..line.len()].trim().clone() } else { "" }
+            if rest.starts_with("=") {
+                profile = sa_unquote(rest[1u64..rest.len()].clone())
+            }
+        }
+    }
+    if !profile.is_empty() && !section_model.is_empty() { section_model } else { own }
+}
+
+priv fn sa_read_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    if !path.starts_with("/") || path.contains("..") { return .None }
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+}
+
+/// A Claude model name as people say it: `claude-opus-5-5` is Opus 5.5, the alias `opus` is the
+/// Opus of main's built-in fallback catalog, and `default` is unknown (empty).
+pub fn settings_claude_model_name(model: str) -> str {
+    let id = sa_ascii_lower(model.trim().clone())
+    if id.len() > 0u64 && id.byte(id.len() - 1u64) == 93u8 {
+        let open = id.len()
+        let i = 0u64
+        while i < id.len() {
+            if id.byte(i) == 91u8 { open = i }
+            i += 1u64
+        }
+        if open > 0u64 && open < id.len() { id = id[0..open].trim().clone() }
+    }
+    if id.is_empty() || id == "default" { return "" }
+    let resolved = match id.clone() {
+        "opus" => "claude-opus-5-5"
+        "fable" => "claude-fable-5-1"
+        "sonnet" => "claude-sonnet-5-5"
+        "haiku" => "claude-haiku-5-5"
+        _ => id.clone()
+    }
+    if resolved.starts_with("claude-") {
+        let parts = resolved.split("-")
+        if parts.len() >= 4u64 && parts[0] == "claude" {
+            let family = parts[1].clone()
+            let major = parts[2].clone()
+            let minor = parts[3].clone()
+            if major.len() <= 2u64 && minor.len() <= 2u64 && major.byte(0u64) >= 48u8 && major.byte(0u64) <= 57u8 {
+                let fam = if family == "opus" { "Opus" } else if family == "sonnet" { "Sonnet" } else if family == "haiku" { "Haiku" } else if family == "fable" { "Fable" } else { family.clone() }
+                if family == "opus" || family == "sonnet" || family == "haiku" || family == "fable" {
+                    return "$fam $major.$minor"
+                }
+            }
+        }
+    }
+    model.trim().clone()
+}
+
+priv fn sa_ascii_lower(text: str) -> str {
+    let out = std.text.with_capacity(text.len())
+    let i = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            std.text.push_byte(mut out, b + 32u8)
+        } else if b < 128u8 {
+            std.text.push_byte(mut out, b)
+        } else {
+            return text.clone()
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn sa_claude_option(id: str, label: str) -> AgentModelOption {
+    let efforts: Vec<str> = []
+    for e in SA_CLAUDE_EFFORTS { efforts.push(e.clone()) }
+    AgentModelOption { id: id.clone(), label: label.clone(), efforts: move efforts, default_effort: "" }
+}
+
+priv fn sa_pick_default_effort(efforts: Vec<str>, own: str) -> str {
+    for e in efforts {
+        if e == "medium" { return e.clone() }
+    }
+    for e in efforts {
+        if !own.is_empty() && e == own { return e.clone() }
+    }
+    let n = efforts.len()
+    if n == 0u64 { return "" }
+    efforts[n / 2u64].clone()
+}
+
+/// The picker data for one agent, read from its config files only (no CLI process, no credentials).
+/// `env_model` is the caller's ANTHROPIC_MODEL-style override, `""` when unset.
+pub fn settings_agent_model_pick(
+    agent: str,
+    ws_root: str,
+    home: str,
+    env_model: str,
+) -> AgentModelPick needs { std.sys.Fs } {
+    let pick = AgentModelPick { agent: agent.clone() }
+    let top = if home.starts_with("/") && !home.contains("..") { home.clone() } else { "" }
+    if agent == "claude" {
+        let models: Vec<AgentModelOption> = [
+            sa_claude_option("claude-opus-5-5", "Opus 5.5"),
+            sa_claude_option("claude-fable-5-1", "Fable 5.1"),
+            sa_claude_option("claude-sonnet-5-5", "Sonnet 5.5"),
+            sa_claude_option("claude-haiku-5-5", "Haiku 5.5"),
+        ]
+        let efforts: Vec<str> = []
+        for e in models[0].efforts { efforts.push(e.clone()) }
+        let configured = if !env_model.trim().is_empty() {
+            env_model.trim().clone()
+        } else if !ws_root.is_empty() && ws_root.starts_with("/") {
+            let local = sa_json_string_field(sa_read_text("$ws_root/.claude/settings.local.json") ?? "", "model")
+            if !local.is_empty() { local } else {
+                let proj = sa_json_string_field(sa_read_text("$ws_root/.claude/settings.json") ?? "", "model")
+                if !proj.is_empty() { proj } else if !top.is_empty() {
+                    sa_json_string_field(sa_read_text("$top/.claude/settings.json") ?? "", "model")
+                } else { "" }
+            }
+        } else if !top.is_empty() {
+            sa_json_string_field(sa_read_text("$top/.claude/settings.json") ?? "", "model")
+        } else { "" }
+        let selected = settings_claude_model_name(configured.clone())
+        let chosen = models[0].id.clone()
+        let found = false
+        for m in models {
+            if !selected.is_empty() && (m.label == selected || m.id == configured.trim() || m.id == selected || configured.trim().starts_with(m.id.clone())) {
+                chosen = m.id.clone()
+                found = true
+            }
+        }
+        let label = ""
+        for m in models {
+            if m.id == chosen { label = m.label.clone() }
+        }
+        if !selected.is_empty() && !found { label = selected.clone() }
+        if label.is_empty() { label = "Default model" }
+        pick.model = chosen
+        pick.default_model = label
+        pick.configured = configured.clone()
+        pick.models = models
+        pick.effort = sa_pick_default_effort(efforts.clone(), "")
+        pick.efforts = efforts
+        return pick
+    }
+    if agent == "codex" {
+        let configured = ""
+        if !top.is_empty() {
+            let toml = sa_read_text("$top/.codex/config.toml") ?? ""
+            configured = settings_codex_config_model(toml)
+        }
+        pick.default_model = configured
+        return pick
+    }
+    if agent == "opencode" {
+        let configured = ""
+        if !top.is_empty() {
+            let jsonc = sa_read_text("$top/.config/opencode/opencode.jsonc") ?? ""
+            let json = sa_read_text("$top/.config/opencode/opencode.json") ?? ""
+            configured = sa_json_string_field(jsonc, "model")
+            if configured.is_empty() { configured = sa_json_string_field(json, "model") }
+        }
+        pick.default_model = configured
+        return pick
+    }
+    pick
+}
+
+/// The Claude catalog name for a configured model: its alias entry's display name, else the
+/// formatted catalog id (models.ts: claudeModelName).
+pub fn claude_catalog_model_name(
+    configured: str,
+    catalog: Vec<cutfac.core.ClaudeCatalogModel>,
+) -> str {
+    let raw = configured.trim().clone()
+    let lower = sa_ascii_lower(raw.clone())
+    if lower.is_empty() || lower == "default" { return "" }
+    let bare = if lower.len() > 0u64 && lower.byte(lower.len() - 1u64) == 93u8 {
+        let open = sa_last_open_bracket(lower.clone())
+        if open > 0u64 && open < lower.len() { sa_trim(lower[0u64..open].clone()) } else { lower.clone() }
+    } else { lower.clone() }
+    for entry in catalog {
+        if entry.value == raw || entry.value == bare {
+            let label = sa_trim(entry.display_name.clone())
+            if !label.is_empty() { return label }
+            let resolved = if entry.resolved_model.is_empty() { entry.value.clone() } else { entry.resolved_model.clone() }
+            let formatted = settings_claude_model_name(resolved.clone())
+            return if formatted.is_empty() { raw.clone() } else { formatted }
+        }
+    }
+    let formatted = settings_claude_model_name(raw.clone())
+    formatted
+}
+
+priv fn sa_trim(text: str) -> str {
+    std.text.trim(text).clone()
+}
+
+priv fn sa_last_open_bracket(text: str) -> u64 {
+    let open = 0u64
+    let i = 0u64
+    while i < text.len() {
+        if text.byte(i) == 91u8 { open = i }
+        i += 1u64
+    }
+    open
+}
+
+/// Build the Claude picker choices from a live catalog, mirroring models.ts: claudeChoices and
+/// usableSettings for the configured model (and keeping a still-valid picked model).
+pub fn claude_pick_from_catalog(
+    configured: str,
+    keep_model: str,
+    keep_effort: str,
+    catalog: Vec<cutfac.core.ClaudeCatalogModel>,
+) -> AgentModelPick {
+    let named: Vec<cutfac.core.ClaudeCatalogModel> = []
+    let defaults: Vec<cutfac.core.ClaudeCatalogModel> = []
+    for entry in catalog {
+        if entry.value == "default" { defaults.push(entry.clone()) } else { named.push(entry.clone()) }
+    }
+    for entry in defaults { named.push(entry.clone()) }
+    let models: Vec<AgentModelOption> = []
+    let ids: Vec<str> = []
+    for entry in named {
+        let id = if entry.resolved_model.is_empty() { entry.value.clone() } else { entry.resolved_model.clone() }
+        if id == "default" || id.is_empty() || ids.contains(id.clone()) { continue }
+        ids.push(id.clone())
+        let label = if entry.value == "default" {
+            ""
+        } else {
+            sa_trim(entry.display_name.clone())
+        }
+        let shown = if !label.is_empty() {
+            label
+        } else {
+            let formatted = settings_claude_model_name(id.clone())
+            if formatted.is_empty() { id.clone() } else { formatted }
+        }
+        models.push(AgentModelOption {
+            id: id.clone()
+            label: shown
+            efforts: entry.efforts.clone()
+            default_effort: ""
+        })
+    }
+    let efforts: Vec<str> = []
+    if models.len() > 0u64 {
+        for e in models[0].efforts {
+            let all = true
+            let j = 1u64
+            while j < models.len() {
+                if !models[j].efforts.contains(e) { all = false }
+                j += 1u64
+            }
+            if all && !efforts.contains(e.clone()) { efforts.push(e.clone()) }
+        }
+    }
+    let default_id = ""
+    if defaults.len() > 0u64 {
+        default_id = if defaults[0].resolved_model.is_empty() { "" } else { defaults[0].resolved_model.clone() }
+    }
+    let name = claude_catalog_model_name(configured.clone(), catalog)
+    let default_model = if !name.is_empty() {
+        name.clone()
+    } else {
+        let found = ""
+        for m in models.clone() {
+            if m.id == default_id { found = m.label.clone() }
+        }
+        found
+    }
+    let chosen = ""
+    if models.len() > 0u64 {
+        chosen = models[0].id.clone()
+        if !keep_model.is_empty() && ids.contains(keep_model.clone()) {
+            chosen = keep_model.clone()
+        } else if !name.is_empty() {
+            for m in models.clone() {
+                if m.label == name { chosen = m.id.clone() }
+            }
+        } else if !default_id.is_empty() && ids.contains(default_id.clone()) {
+            chosen = default_id.clone()
+        }
+    }
+    let model_efforts: Vec<str> = []
+    for m in models.clone() {
+        if m.id == chosen { model_efforts = m.efforts.clone() }
+    }
+    if model_efforts.is_empty() { model_efforts = efforts.clone() }
+    let effort = if !keep_effort.is_empty() && model_efforts.contains(keep_effort.clone()) {
+        keep_effort
+    } else {
+        sa_pick_default_effort(model_efforts.clone(), "")
+    }
+    AgentModelPick {
+        agent: "claude"
+        model: chosen
+        effort: effort
+        default_model: default_model
+        configured: configured.clone()
+        models: models
+        efforts: move efforts
+    }
+}
+
+/// Apply a worker-fetched Claude model catalog to the chat picker (no files, no process).
+pub fn chat_model_catalog_apply(
+    mut s: StudioState,
+    catalog: Vec<cutfac.core.ClaudeCatalogModel>,
+) {
+    let configured = ""
+    let keep_model = ""
+    let keep_effort = ""
+    let found = false
+    let i = 0u64
+    while i < s.chat.model_picks.len() {
+        if s.chat.model_picks[i].agent == "claude" {
+            configured = s.chat.model_picks[i].configured.clone()
+            keep_model = s.chat.model_picks[i].model.clone()
+            keep_effort = s.chat.model_picks[i].effort.clone()
+            found = true
+        }
+        i += 1u64
+    }
+    let pick = claude_pick_from_catalog(configured, keep_model, keep_effort, catalog)
+    if found {
+        let j = 0u64
+        while j < s.chat.model_picks.len() {
+            if s.chat.model_picks[j].agent == "claude" { s.chat.model_picks[j] = pick.clone() }
+            j += 1u64
+        }
+    } else {
+        s.chat.model_picks.push(pick.clone())
+    }
+    cutfac.ui.chat_model_sync(mut s)
+}
+
+/// Resolve all four agents' model and effort defaults into `s.chat.model_picks` and sync the
+/// active agent's visible model/effort.
+pub fn chat_model_defaults_load(
+    ws: cutfac.core.Workspace,
+    mut s: StudioState,
+) needs { std.sys.Fs, cutfac.desktop.DesktopHost } {
+    let home = cutfac.desktop.account_home()
+    let picks: Vec<AgentModelPick> = []
+    for id in settings_agent_ids() {
+        picks.push(settings_agent_model_pick(id.clone(), ws.root, home, ""))
+    }
+    let saved = board_chat_picks_read(ws)
+    if !saved.is_empty() {
+        let i = 0u64
+        while i < picks.len() {
+            let pref: Option<ChatModelPref> = .None
+            let si = 0u64
+            while si < saved.len() {
+                if saved[si].agent == picks[i].agent { pref = .Some(saved[si].clone()) }
+                si += 1u64
+            }
+            let .Some(pref) = pref else {
+                i += 1u64
+                continue
+            }
+            if !pref.model.is_empty() {
+                if picks[i].models.len() > 0u64 {
+                    let ok = false
+                    for m in picks[i].models {
+                        if m.id == pref.model {
+                            ok = true
+                            picks[i].model = m.id.clone()
+                            picks[i].efforts = m.efforts.clone()
+                        }
+                    }
+                    if !ok { picks[i].model = picks[i].models[0].id.clone() }
+                } else {
+                    picks[i].model = pref.model.clone()
+                }
+            }
+            if !pref.effort.is_empty() {
+                if picks[i].efforts.is_empty() || picks[i].efforts.contains(pref.effort.clone()) {
+                    picks[i].effort = pref.effort.clone()
+                }
+            }
+            i += 1u64
+        }
+    }
+    s.chat.model_picks = move picks
+    cutfac.ui.chat_model_sync(mut s)
+}
+
 // Wrapped text and card drawing (ref 12)
 // ---------------------------------------------------------------------------
 
@@ -850,6 +1358,9 @@ pub fn platform_auto_connect_agents(
     ws: cutfac.core.Workspace,
     mut s: StudioState,
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopHost } {
+    if s.chat.model_picks.is_empty() {
+        chat_model_defaults_load(ws, mut s)
+    }
     let dir = s.platform.profile.dir.clone()
     if dir.is_empty() || !dir.starts_with("/") || ws.root.is_empty() { return }
     // Cheap file check first: when any agent is already connected there is nothing to do and no

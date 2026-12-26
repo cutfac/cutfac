@@ -80,7 +80,9 @@ pub fn story_fit_view(mut st: StoryState) {
     let zy = STORY_WORLD_H.to_f64() / (if ch > 1.0 { ch } else { 1.0 })
     let z = if zx < zy { zx } else { zy }
     if z > 1.0 { z = 1.0 }
-    if z < 0.08 { z = 0.08 }
+    // canvas-viewport.ts INITIAL_FIT_MIN_ZOOM: large boards open readable at ~28% instead of
+    // shrinking until only the top rows are visible.
+    if z < 0.28 { z = 0.28 }
     st.view_zoom = z
     st.view_pan_x = min_x - 12.0
     st.view_pan_y = min_y - 12.0
@@ -90,8 +92,8 @@ pub fn story_fit_view(mut st: StoryState) {
 pub fn story_zoom_by(mut st: StoryState, factor: f64) {
     let old = if st.view_zoom > 0.05 { st.view_zoom } else { 1.0 }
     let z = old * factor
-    if z < 0.1 { z = 0.1 }
-    if z > 4.0 { z = 4.0 }
+    if z < 0.12 { z = 0.12 }
+    if z > 2.5 { z = 2.5 }
     let cx = st.view_pan_x + (STORY_WORLD_W.to_f64() * 0.5) / old
     let cy = st.view_pan_y + (STORY_WORLD_H.to_f64() * 0.5) / old
     st.view_zoom = z
@@ -1171,7 +1173,62 @@ priv fn draw_story_bottom(s: StudioState, mut v: ui.View<StudioMsg>, cw: f32, ch
     let top = ch - 16.0 - 36.0
     if top < 0.0 { top = 0.0 }
     v.col("story-bottom-anchor", ui.Box { w: .Fixed { pt: cw }, h: .Fixed { pt: ch }, gap: 0.0 }) { mut v =>
-        story_vspace(mut v, "bottom-top", top)
+        let (lo_x, hi_x, lo_y, hi_y) = story_pan_limit(s.story.canvas.clone(), s.story.view_zoom)
+        let show_mini = (!s.story.canvas.is_empty() || !s.story.cuts.is_empty()) && (hi_x > lo_x || hi_y > lo_y) && top - 56.0 > 0.0
+        if show_mini {
+            let mini_top = top - 56.0
+            if mini_top > 0.0 {
+                story_vspace(mut v, "story-minimap-top", mini_top)
+                v.row("story-minimap-row", ui.Box { w: .Fixed { pt: cw }, h: .Fixed { pt: 48.0 }, gap: 0.0, align: .Center }, |mut v| {
+                    story_hspace(mut v, "story-minimap-gap", if cw > 112.0 { cw - 112.0 } else { 0.0 })
+                    let mini_st = v.style(ui.Style {
+                        bg: .Some(th_popover())
+                        border_w: 1.0
+                        border: .Some(th_over(th_popover(), 0xFAFAFA, 0.10))
+                        radius: 6.0
+                    })
+                    v.col("story-minimap", ui.Box { w: .Fixed { pt: 88.0 }, h: .Fixed { pt: 48.0 }, style: mini_st }, |mut v| {
+                        v.on_drag(|ev: ui.DragEvent| -> Option<StudioMsg> {
+                            .Some(StudioMsg.Story(.MinimapDrag(ev)))
+                        })
+                        v.describe(0, tr(s.ko, "Minimap", "미니맵"))
+                        let (min_x, min_y, max_x, max_y) = story_content_bounds(s.story.canvas.clone())
+                        let n = s.story.cuts.len()
+                        let rows = (n + 2u64) / 3u64
+                        let mx1 = if n > 0u64 && 612.0 > max_x { 612.0 } else { max_x }
+                        let my1 = if n > 0u64 && 20.0 + rows.to_f64() * 212.0 > max_y { 20.0 + rows.to_f64() * 212.0 } else { max_y }
+                        let wspan = if mx1 > min_x { mx1 - min_x } else { 1.0 }
+                        let hspan = if my1 > min_y { my1 - min_y } else { 1.0 }
+                        let zoom = if s.story.view_zoom > 0.05 { s.story.view_zoom } else { 1.0 }
+                        let vw = STORY_WORLD_W.to_f64() / zoom
+                        let vh = STORY_WORLD_H.to_f64() / zoom
+                        let px = s.story.view_pan_x
+                        let py = s.story.view_pan_y
+                        let vx0 = ((px - min_x) / wspan * 88.0).to_f32()
+                        let vy0 = ((py - min_y) / hspan * 48.0).to_f32()
+                        let vx1 = ((px + vw - min_x) / wspan * 88.0).to_f32()
+                        let vy1 = ((py + vh - min_y) / hspan * 48.0).to_f32()
+                        v.canvas_static("story-minimap-paint", ui.Size { w: 88.0, h: 48.0 }, |mut c| {
+                            let ink = th_brand()
+                            let st = ui.canvas.StrokeStyle { width: 1.0, ink, caps: 0u32 }
+                            let x0 = if vx0 < 0.0 { 0.0 } else if vx0 > 88.0 { 88.0 } else { vx0 }
+                            let y0 = if vy0 < 0.0 { 0.0 } else if vy0 > 48.0 { 48.0 } else { vy0 }
+                            let x1 = if vx1 < 0.0 { 0.0 } else if vx1 > 88.0 { 88.0 } else { vx1 }
+                            let y1 = if vy1 < 0.0 { 0.0 } else if vy1 > 48.0 { 48.0 } else { vy1 }
+                            ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x1, y0), st)
+                            ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x1, y0), ui.canvas.Pt.new(x1, y1), st)
+                            ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x1, y1), ui.canvas.Pt.new(x0, y1), st)
+                            ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x0, y1), ui.canvas.Pt.new(x0, y0), st)
+                        })
+                    })
+                })
+            }
+        }
+        if show_mini {
+            story_vspace(mut v, "minimap-gap", 8.0)
+        } else {
+            story_vspace(mut v, "bottom-top", top)
+        }
         v.row("story-tools-row", ui.Box {
             w: .Fixed { pt: cw }
             h: .Fixed { pt: 36.0 }
@@ -1340,6 +1397,234 @@ priv fn story_draw_text_overlays(s: StudioState, mut v: ui.View<StudioMsg>, cw: 
     }
 }
 
+/// Details auto-commit conflict (Keep mine / Use disk version) is reachable from the storyboard too.
+priv fn story_draw_conflict(s: StudioState, mut v: ui.View<StudioMsg>, cw: f32, ch: f32) {
+    let ko = s.ko
+    let panel_st = v.style(ui.Style {
+        bg: .Some(th_popover())
+        border_w: 1.0
+        border: .Some(th_over(th_popover(), 0xFAFAFA, 0.10))
+        radius: 8.0
+        pad: ui.Insets { left: 12.0, top: 4.0, right: 4.0, bottom: 4.0 }
+    })
+    v.col("story-conflict-anchor", ui.Box { w: .Fixed { pt: cw }, h: .Fixed { pt: ch }, gap: 0.0 }) { mut v =>
+        v.rect("story-conflict-top", ui.Box { w: .Fill, h: .Fixed { pt: 8.0 } })
+        v.row("story-conflict-row", ui.Box { w: .Fixed { pt: cw }, h: .Fixed { pt: 40.0 }, gap: 0.0, align: .Center, justify: .Center }) { mut v =>
+            v.row("story-details-conflict", ui.Box { w: .Hug, h: .Fixed { pt: 36.0 }, gap: 6.0, align: .Center, style: panel_st }) { mut v =>
+                story_text(
+                    mut v,
+                    "story-conflict-text",
+                    tr(ko, "Details changed on disk", "상세 정보가 디스크에서 바뀌었습니다"),
+                    12.0,
+                    400u16,
+                    th_fg(),
+                    .Hug,
+                    .Fixed { pt: 16.0 },
+                    .Left,
+                )
+                th_button_on(
+                    mut v,
+                    "story-conflict-keep",
+                    tr(ko, "Keep mine", "내 것 유지"),
+                    "",
+                    .Soft,
+                    .Xs,
+                    false,
+                    true,
+                    StudioMsg.Chat(.DetailsKeepMine),
+                    th_popover(),
+                )
+                th_button_on(
+                    mut v,
+                    "story-conflict-use",
+                    tr(ko, "Use disk version", "디스크 버전 사용"),
+                    "",
+                    .Ghost,
+                    .Xs,
+                    false,
+                    true,
+                    StudioMsg.Chat(.DetailsUseDisk),
+                    th_popover(),
+                )
+            }
+        }
+    }
+}
+
+/// Storyboard shot cards: a placeholder frame, shot number, line (script) and visual/voice row.
+priv fn story_draw_cut_cards(s: StudioState, mut v: ui.View<StudioMsg>, cw: f32, ch: f32) {
+    let ko = s.ko
+    let n = s.story.cuts.len()
+    if n == 0u64 { return }
+    let base = if cw > 0.0 { cw / STORY_WORLD_W } else { 1.0 }
+    let zoom = if s.story.view_zoom > 0.05 { s.story.view_zoom } else { 1.0 }
+    let scale = (base.to_f64() * zoom).to_f32()
+    let pan_x = s.story.view_pan_x.to_f32()
+    let pan_y = s.story.view_pan_y.to_f32()
+    let card_w = 176.0 * scale
+    let card_h = 196.0 * scale
+    if card_w < 60.0 || card_h < 60.0 { return }
+    let gap = 20.0 * scale
+    let cols: u64 = if cw > (card_w + gap) * 3.0 { 3u64 } else if cw > (card_w + gap) * 2.0 { 2u64 } else { 1u64 }
+    let frame_st = v.style(ui.Style { bg: .Some(th_muted()), radius: 6.0 })
+    let card_st = v.style(ui.Style {
+        bg: .Some(th_card())
+        border_w: 1.0
+        border: .Some(th_over(th_card(), 0xFFFFFF, 0.08))
+        radius: 8.0
+    })
+    let num_font = th_font(12.0, 500u16)
+    let line_font = th_font(13.0, 400u16)
+    let drawn = 0u64
+    let i = 0u64
+    while i < n && drawn < 12u64 {
+        let cut = s.story.cuts[i].clone()
+        let col = i % cols
+        let row = i / cols
+        let wx = 24.0 + col.to_f32() * (176.0 + 20.0)
+        let wy = 20.0 + row.to_f32() * (196.0 + 16.0)
+        let x = (wx - pan_x) * scale
+        let y = (wy - pan_y) * scale
+        if x + card_w > -10.0 && x < cw + 10.0 && y + card_h > -10.0 && y < ch + 10.0 {
+            let tx = if x < 0.0 { 0.0 } else { x }
+            let ty = if y < 0.0 { 0.0 } else { y }
+            let tw = if tx + card_w > cw { cw - tx } else { card_w }
+            let th = if ty + card_h > ch { ch - ty } else { card_h }
+            if tw > 40.0 && th > 40.0 {
+                let sel = story_selected(s, cut.id.clone())
+                let key = "story-cut-card-$i"
+                let title = if cut.line.is_empty() { tr(ko, "Silent cut", "무음 컷") } else { cut.line.clone() }
+                let vis = if cut.visual.is_empty() { tr(ko, "No visual", "화면 없음") } else { cut.visual.clone() }
+                let voice = tr(ko, "Voice · ${fmt1(cutfac.core.voice_rate(cut.line, cut.seconds))}×", "음성 · ${fmt1(cutfac.core.voice_rate(cut.line, cut.seconds))}×")
+                let duration = "${fmt1(cut.seconds)}s"
+                v.col(key, ui.Box { w: .Fixed { pt: cw }, h: .Fixed { pt: ch }, gap: 0.0 }) { mut v =>
+                    story_vspace(mut v, "top", ty)
+                    v.row("card-row", ui.Box { w: .Fixed { pt: cw }, h: .Fixed { pt: th }, gap: 0.0, align: .Start }) { mut v =>
+                        story_hspace(mut v, "left", tx)
+                        v.col("story-cut-card-body", ui.Box {
+                            w: .Fixed { pt: tw }
+                            h: .Fixed { pt: th }
+                            gap: 6.0
+                            pad: ui.Insets.all(8.0)
+                            style: if sel {
+                                v.style(ui.Style {
+                                    bg: .Some(th_card())
+                                    border_w: 1.0
+                                    border: .Some(th_brand())
+                                    radius: 8.0
+                                })
+                            } else { card_st }
+                        }) { mut v =>
+                            v.col("frame", ui.Box {
+                                w: .Fill
+                                h: .Fixed { pt: if th > 140.0 { 84.0 } else { 40.0 } }
+                                align: .Center
+                                justify: .Center
+                                style: frame_st
+                            }) { mut v =>
+                                th_icon(mut v, "icon", "film", 24.0, th_muted_fg())
+                            }
+                            v.row("num-row", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                                th_text(mut v, "num", "#${i + 1u64}", 12.0, 500u16, th_fg())
+                                th_text(mut v, "dur", duration, 12.0, 400u16, th_muted_fg())
+                            }
+                            v.text_box("line", title, .Fill, .Fixed { pt: 36.0 }, v.style(ui.Style { font: line_font, color: .Some(th_fg()) }))
+                            v.text_box("visual", vis, .Fill, .Fixed { pt: 18.0 }, v.style(ui.Style { font: num_font, color: .Some(th_muted_fg()) }))
+                            v.text_box("voice", voice, .Fill, .Fixed { pt: 16.0 }, v.style(ui.Style { font: num_font, color: .Some(th_muted_fg()) }))
+                        }
+                    }
+                }
+                drawn += 1u64
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Fit the selected canvas items (or the whole world when nothing measurable is selected).
+pub fn story_fit_selection(mut st: StoryState) {
+    if st.selection.is_empty() {
+        story_fit_view(mut st)
+        return
+    }
+    let min_x = STORY_WORLD_W.to_f64()
+    let min_y = STORY_WORLD_H.to_f64()
+    let max_x = 0.0
+    let max_y = 0.0
+    let found = false
+    for item in st.canvas {
+        if st.selection.contains(item.id) {
+            found = true
+            if item.x < min_x { min_x = item.x }
+            if item.y < min_y { min_y = item.y }
+            if item.x + item.w > max_x { max_x = item.x + item.w }
+            if item.y + item.h > max_y { max_y = item.y + item.h }
+        }
+    }
+    if !found {
+        story_fit_view(mut st)
+        return
+    }
+    let w = if max_x > min_x { max_x - min_x } else { STORY_WORLD_W.to_f64() }
+    let h = if max_y > min_y { max_y - min_y } else { STORY_WORLD_H.to_f64() }
+    let sx = STORY_WORLD_W.to_f64() / (w + 48.0)
+    let sy = STORY_WORLD_H.to_f64() / (h + 48.0)
+    let z = if sx < sy { sx } else { sy }
+    st.view_zoom = story_clamp_f64(z, 0.2, 4.0)
+    st.view_pan_x = (min_x + max_x) * 0.5 - STORY_WORLD_W.to_f64() / (2.0 * st.view_zoom)
+    st.view_pan_y = (min_y + max_y) * 0.5 - STORY_WORLD_H.to_f64() / (2.0 * st.view_zoom)
+    story_clamp_pan(mut st)
+}
+
+/// Dragging the minimap pans the canvas to the world point under the pointer.
+pub fn story_on_minimap_drag(mut st: StoryState, ev: ui.DragEvent) {
+    if ev.rect.w <= 1.0 || ev.rect.h <= 1.0 { return }
+    let (min_x, min_y, max_x, max_y) = story_content_bounds(st.canvas.clone())
+    let n = st.cuts.len()
+    let rows = (n + 2u64) / 3u64
+    let mx1 = if n > 0u64 && 612.0 > max_x { 612.0 } else { max_x }
+    let my1 = if n > 0u64 && 20.0 + rows.to_f64() * 212.0 > max_y { 20.0 + rows.to_f64() * 212.0 } else { max_y }
+    let wspan = if mx1 > min_x { mx1 - min_x } else { 1.0 }
+    let hspan = if my1 > min_y { my1 - min_y } else { 1.0 }
+    let fx = ((ev.x - ev.rect.x) / ev.rect.w).to_f64()
+    let fy = ((ev.y - ev.rect.y) / ev.rect.h).to_f64()
+    let zoom = if st.view_zoom > 0.05 { st.view_zoom } else { 1.0 }
+    st.view_pan_x = min_x + story_clamp_f64(fx, 0.0, 1.0) * wspan - STORY_WORLD_W.to_f64() / (2.0 * zoom)
+    st.view_pan_y = min_y + story_clamp_f64(fy, 0.0, 1.0) * hspan - STORY_WORLD_H.to_f64() / (2.0 * zoom)
+    story_clamp_pan(mut st)
+}
+
+/// canvas-flow.ts minZoom/maxZoom (0.12..2.5) and React Flow's wheel zoom toward the pointer.
+pub fn story_wheel_zoom(mut st: StoryState, x: f32, y: f32, dx: f32, dy: f32, rect_w: f32) {
+    let _ = dx
+    if rect_w <= 1.0 { return }
+    let old = if st.view_zoom > 0.05 { st.view_zoom } else { 1.0 }
+    let delta = if dy.abs() > 60.0 { dy / 3.0 } else { dy }
+    let factor = std.f64.exp((0.0 - delta.to_f64()) * 0.002)
+    let next_raw = old * factor
+    let next = if next_raw < 0.12 { 0.12 } else if next_raw > 2.5 { 2.5 } else { next_raw }
+    if next == old { return }
+    let base = (rect_w / STORY_WORLD_W).to_f64()
+    let px = x.to_f64()
+    let py = y.to_f64()
+    let wx = st.view_pan_x + px / (base * old)
+    let wy = st.view_pan_y + py / (base * old)
+    st.view_zoom = next
+    st.view_pan_x = wx - px / (base * next)
+    st.view_pan_y = wy - py / (base * next)
+    story_clamp_pan(mut st)
+}
+
+pub fn story_pan_move(mut st: StoryState, x: f32, y: f32, rect_w: f32) {
+    if rect_w <= 1.0 { return }
+    let zoom = if st.view_zoom > 0.05 { st.view_zoom } else { 1.0 }
+    let base = (rect_w / STORY_WORLD_W).to_f64()
+    let scale = base * zoom
+    st.view_pan_x = st.pan_start_x - (x - st.pan_px).to_f64() / scale
+    st.view_pan_y = st.pan_start_y - (y - st.pan_py).to_f64() / scale
+    story_clamp_pan(mut st)
+}
+
 pub fn draw_story_board(s: StudioState, mut v: ui.View<StudioMsg>, cw: f32, ch: f32) {
     let ko = s.ko
     let board_st = v.style(ui.Style {
@@ -1394,6 +1679,7 @@ pub fn draw_story_board(s: StudioState, mut v: ui.View<StudioMsg>, cw: f32, ch: 
             story_paint_canvas(s, mut c, cw, ch)
         })
         story_draw_text_overlays(s, mut v, cw, ch)
+        story_draw_cut_cards(s, mut v, cw, ch)
         // Center hint on an empty canvas.
         if s.story.canvas.is_empty() && s.story.cuts.is_empty() && s.story.error.is_empty() {
             let hint = tr(ko, "N for note · R for shape · Add references below", "N: 메모 · R: 도형 · 아래에서 참조 추가")
@@ -1409,7 +1695,29 @@ pub fn draw_story_board(s: StudioState, mut v: ui.View<StudioMsg>, cw: f32, ch: 
         // Drag surface (under the interactive overlays).
         v.rect("story-canvas-hit", ui.Box { w: .Fixed { pt: cw }, h: .Fixed { pt: ch } })
         v.on_drag(|ev| .Some(StudioMsg.Story(StoryMsg.CanvasDrag(ev))))
+        v.on_input(|move ev: ui.InputEvent| -> ui.Reply<StudioMsg> {
+            let rw = ev.rect.w
+            match ev.kind {
+                .Wheel { dx, dy, precise: _ } => .Send(StudioMsg.Story(.Wheel(ev.x, ev.y, dx, dy, rw))),
+                .Down { button, clicks: _ } => {
+                    if button is .Right || button is .Middle {
+                        .Send(StudioMsg.Story(.PanDown(ev.x, ev.y, rw)))
+                    } else { .Pass }
+                }
+                .Move => {
+                    if s.story.panning { .Send(StudioMsg.Story(.PanMove(ev.x, ev.y, rw))) } else { .Pass }
+                }
+                .Up { .. } => {
+                    if s.story.panning { .Send(StudioMsg.Story(.PanUp)) } else { .Pass }
+                }
+                .Cancel => .Send(StudioMsg.Story(.PanUp)),
+                _ => .Pass
+            }
+        })
         v.describe(ui.SELECTABLE, tr(ko, "Storyboard canvas", "스토리보드 캔버스"))
+        if s.chat.details_conflict {
+            story_draw_conflict(s, mut v, cw, ch)
+        }
         if !s.story.error.is_empty() {
             draw_story_error(s, mut v, cw, ch)
         }
