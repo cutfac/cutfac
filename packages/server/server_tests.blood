@@ -115,11 +115,42 @@ test "legacy health, root status page, unknown API, workspace, and items CRUD" {
         assert std.text.contains(created.body, "\"title\":\"Launch Reel\"")
         let created_id = cutfac.core.text_revision(created.body)
         assert !created_id.is_empty()
+        ws.write_text("items/launch-reel/clip.mp4", "video")?
 
         let list = dispatch_request(ws, "GET", "/api/items", "")
         assert list.status == 200
         assert std.text.contains(list.body, "\"launch-reel\"")
         assert std.text.contains(list.body, "\"revision\"")
+        let item_raw = ws.read_text("items/launch-reel/item.yaml")?
+        let item_doc = cutfac.core.parse_item_yaml(item_raw)?
+        assert !item_doc.created.is_empty()
+        let listed_val = std.json.Value.parse(list.body) ?? std.json.Value.Null
+        let listed_items = cutfac.core.pj_array_items(listed_val) ?? []
+        assert listed_items.len() == 1u64
+        assert cutfac.core.pj_get_str(listed_items[0].clone(), "created") == .Some(item_doc.created)
+        let updated_at = cutfac.core.pj_get_u64(listed_items[0].clone(), "updatedAt")
+        assert updated_at.is_some()
+        let updated_marker = "\"updatedAt\":"
+        let updated_at_pos = std.text.find(list.body, updated_marker) ?? list.body.len()
+        assert updated_at_pos < list.body.len()
+        let after_updated = list.body[(updated_at_pos + updated_marker.len())..list.body.len()]
+        let updated_end = std.text.find(after_updated, "}") ?? after_updated.len()
+        let updated_text = after_updated[0..updated_end]
+        assert !updated_text.is_empty()
+        assert !updated_text.contains(".")
+        let listed_media = cutfac.core.pj_get(listed_items[0].clone(), "media") ?? std.json.Value.Null
+        let media_items = cutfac.core.pj_array_items(listed_media) ?? []
+        assert media_items.len() == 1u64
+        assert cutfac.core.pj_get_u64(media_items[0].clone(), "mtime").is_some()
+        let media_json = std.json.encode(media_items[0].clone())
+        let mtime_marker = "\"mtime\":"
+        let mtime_pos = std.text.find(media_json, mtime_marker) ?? media_json.len()
+        assert mtime_pos < media_json.len()
+        let after_mtime = media_json[(mtime_pos + mtime_marker.len())..media_json.len()]
+        let mtime_end = std.text.find(after_mtime, "}") ?? after_mtime.len()
+        let mtime_text = after_mtime[0..mtime_end]
+        assert !mtime_text.is_empty()
+        assert !mtime_text.contains(".")
 
         let detail = dispatch_request(ws, "GET", "/api/item?id=launch-reel", "")
         assert detail.status == 200

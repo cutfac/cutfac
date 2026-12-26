@@ -932,8 +932,8 @@ priv fn api_stat_rel(ws: cutfac.core.Workspace, rel: str) -> Option<std.sys.Stat
     .Some(st)
 }
 
-priv fn api_mtime_ms(st: std.sys.Stat) -> f64 {
-    (st.modified.ns / 1_000_000).to_f64()
+priv fn api_mtime_ms(st: std.sys.Stat) -> u64 {
+    (st.modified.ns / 1_000_000).to_u64()
 }
 
 priv fn api_media_json(ws: cutfac.core.Workspace, dir: str) -> str needs { std.sys.Fs } {
@@ -949,7 +949,7 @@ priv fn api_media_json(ws: cutfac.core.Workspace, dir: str) -> str needs { std.s
             if !media_kind.is_empty() {
                 let st_opt = api_stat_rel(ws, "$dir/$name")
                 let size: u64 = 0
-                let mtime: f64 = 0.0
+                let mtime: u64 = 0
                 match st_opt {
                     .Some(st) => {
                         size = st.len
@@ -971,7 +971,7 @@ priv fn api_media_json(ws: cutfac.core.Workspace, dir: str) -> str needs { std.s
                     }
                 }
                 w.field_u64("size", size)
-                w.field_f64("mtime", mtime)
+                w.field_u64("mtime", mtime)
                 w.end_object()
             }
         }
@@ -1001,9 +1001,9 @@ priv fn api_docs_json(ws: cutfac.core.Workspace, dir: str) -> str needs { std.sy
 }
 
 /// Max mtime of anything directly in the item folder, in epoch milliseconds.
-priv fn api_dir_mtime_ms(ws: cutfac.core.Workspace, dir: str) -> f64 needs { std.sys.Fs } {
+priv fn api_dir_mtime_ms(ws: cutfac.core.Workspace, dir: str) -> u64 needs { std.sys.Fs } {
     let entries = ws.list_dir(dir) ?? []
-    let best: f64 = 0.0
+    let best: u64 = 0
     let i: u64 = 0
     while i < entries.len() {
         let name = entries[i].name.clone()
@@ -1046,7 +1046,7 @@ priv fn api_draft_frame(ws: cutfac.core.Workspace, dir: str) -> Option<f64> need
     match api_stat_rel(ws, "$dir/frames/preview.jpg") {
         .Some(st) => {
             if st.kind == .File && st.len > 0 && st.len <= API_MAX_PREVIEW_BYTES {
-                .Some(api_mtime_ms(st))
+                .Some(api_mtime_ms(st).to_f64())
             } else {
                 .None
             }
@@ -1104,7 +1104,7 @@ priv fn api_references_value(ws: cutfac.core.Workspace, id: str) -> std.json.Val
             let obj = cutfac.core.pj_set(
                 obj,
                 "mtime",
-                cutfac.core.pj_f64(ref_entry.mtime.to_f64()),
+                cutfac.core.pj_u64(ref_entry.mtime.to_u64()),
             )
             let obj = match ref_entry.files {
                 .Some(n) => cutfac.core.pj_set(obj, "files", cutfac.core.pj_u64(n))
@@ -1275,7 +1275,7 @@ priv fn api_board_detail(
     let detail = cutfac.core.pj_set(
         detail,
         "updatedAt",
-        cutfac.core.pj_f64(dir_mtime),
+        cutfac.core.pj_u64(dir_mtime),
     )
     let detail = cutfac.core.pj_set(
         detail,
@@ -1367,15 +1367,35 @@ priv fn api_items_reply(ws: cutfac.core.Workspace) -> HttpReply needs { std.sys.
         } catch {
             cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => .None
         }
-        if doc_opt is .Some(doc) {
-            let j: u64 = 0
-            while j < doc.feedback.len() {
-                let fb = doc.feedback[j].clone()
-                if fb.is_open() || fb.awaits_decision() {
-                    requests.push(api_parse_value(cutfac.core.feedback_json(fb)))
+        let mut_val = match doc_opt {
+            .Some(doc) => {
+                let j: u64 = 0
+                while j < doc.feedback.len() {
+                    let fb = doc.feedback[j].clone()
+                    if fb.is_open() || fb.awaits_decision() {
+                        requests.push(api_parse_value(cutfac.core.feedback_json(fb)))
+                    }
+                    j += 1
                 }
-                j += 1
+                // Mirror the original: `created` is `item.doc.created`, so an item.yaml
+                // without the key omits it while an explicit empty string is kept.
+                let has_created = if !doc.created.is_empty() {
+                    true
+                } else {
+                    try {
+                        let item_val = api_parse_value(cutfac.core.yaml_to_json(doc.raw_yaml)?)
+                        cutfac.core.pj_has(item_val, "created")
+                    } catch {
+                        cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => false
+                    }
+                }
+                if has_created {
+                    cutfac.core.pj_set(mut_val, "created", cutfac.core.pj_str(doc.created))
+                } else {
+                    mut_val
+                }
             }
+            .None => mut_val
         }
         let mut_val = cutfac.core.pj_set(
             mut_val,
@@ -1404,7 +1424,7 @@ priv fn api_items_reply(ws: cutfac.core.Workspace) -> HttpReply needs { std.sys.
         let mut_val = cutfac.core.pj_set(
             mut_val,
             "updatedAt",
-            cutfac.core.pj_f64(api_dir_mtime_ms(ws, item_dir.clone())),
+            cutfac.core.pj_u64(api_dir_mtime_ms(ws, item_dir.clone())),
         )
         let mut_val = match api_render_value(ws, id.clone()) {
             .Some(render_state) => cutfac.core.pj_set(mut_val, "render", render_state)
