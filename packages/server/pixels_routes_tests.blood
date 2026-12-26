@@ -68,8 +68,11 @@ priv fn px_t_get(ws: cutfac.core.Workspace, method: str, path: str, query: str, 
 }
 
 test "caption routes validate text surfaces and return real PNG headers" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
-        let ws = px_t_setup()?
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("cutfac-pixels-routes-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = std.path.join(std.test.TempDir.path(t), "studio")
+        let ws = px_t_setup_disk(root)?
         let (id, _) = cutfac.core.create_item(ws, "Caption Item", "", "", "")?
 
         assert px_t_get(ws, "GET", "/api/item/composition/source", "", "").status == 400

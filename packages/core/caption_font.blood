@@ -1,0 +1,1650 @@
+namespace cutfac.core
+
+// Self-contained OpenType/CFF reader, shaper and glyph path builder for the
+// bundled Pretendard Bold. Only the tables captions need are read; glyph
+// outlines stay in font units until a caller places them.
+
+const CF_FONT_REL: str = "fonts/Pretendard-Bold.otf"
+const CF_FONT_TOOL: str = "Pretendard-Bold.otf"
+
+@derive(Copy)
+priv struct CfSpan {
+    start: u64
+    end: u64
+}
+
+priv struct CfIndex {
+    count: u64
+    off_pos: u64
+    off_size: u64
+    base: u64
+}
+
+@derive(Copy)
+priv struct CfGroup {
+    start: u64
+    end: u64
+    gid: u64
+}
+
+priv struct CfCmap {
+    fmt: u64
+    groups: Vec<CfGroup>
+    end: Vec<u16>
+    start: Vec<u16>
+    delta: Vec<i16>
+    range_off: Vec<u16>
+    range_base: u64
+}
+
+@derive(Copy)
+priv struct CfDict {
+    charstrings: u64
+    private_size: u64
+    private_off: u64
+    fdarray: u64
+    fdselect: u64
+    subrs: u64
+    has_matrix: bool
+    matrix: [f64; 6]
+}
+
+priv struct CfFont {
+    data: Vec<u8>
+    upem: f64
+    matrix: [f64; 6]
+    num_glyphs: u64
+    hmtx_off: u64
+    nhm: u64
+    cmap: CfCmap
+    charstrings: CfIndex
+    local_subrs: CfIndex
+    global_subrs: CfIndex
+    gsub_off: u64
+    gpos_off: u64
+    gsub_lookups: Vec<u64>
+    gpos_lookups: Vec<u64>
+}
+
+@derive(Copy)
+priv struct CfGlyph {
+    gid: u64
+    xadv: f64
+    yadv: f64
+    xoff: f64
+    yoff: f64
+}
+
+priv struct CfLookup {
+    typ: u64
+    flag: u64
+    subs: Vec<u64>
+}
+
+@derive(Copy)
+priv struct CfRec {
+    seq: u64
+    lookup: u64
+}
+
+@derive(Copy)
+priv struct CfValue {
+    xp: f64
+    yp: f64
+    xa: f64
+    ya: f64
+}
+
+@derive(Copy)
+priv struct CfPaint {
+    ax: f64
+    cx: f64
+    ay: f64
+    dy: f64
+    base_x: f64
+    base_y: f64
+}
+
+priv struct CfDraw {
+    stack: Vec<f64>
+    x: f64
+    y: f64
+    have_width: bool
+    nstems: u64
+    active: bool
+    done: bool
+    paint: CfPaint
+}
+
+priv fn cf_bad(message: str) -> MediaError {
+    MediaError.ParseFailed { message: message.clone() }
+}
+
+priv fn cf_u16(data: [u8], at: u64) -> u64 {
+    std.bytes.load_u16_be(data, at).to_u64()
+}
+
+priv fn cf_u32(data: [u8], at: u64) -> u64 {
+    std.bytes.load_u32_be(data, at).to_u64()
+}
+
+priv fn cf_s16(v: u16) -> i64 {
+    if v >= 32768 { v.to_i64() - 65536 } else { v.to_i64() }
+}
+
+priv fn cf_s32(v: u32) -> i64 {
+    if v >= 2_147_483_648 { v.to_i64() - 4_294_967_296 } else { v.to_i64() }
+}
+
+priv fn cf_i16(data: [u8], at: u64) -> f64 {
+    cf_s16(std.bytes.load_u16_be(data, at)).to_f64()
+}
+
+priv fn cf_tag_is(data: [u8], at: u64, tag: str) -> bool {
+    data[at] == tag.byte(0) && data[at + 1] == tag.byte(1) &&
+        data[at + 2] == tag.byte(2) && data[at + 3] == tag.byte(3)
+}
+
+priv fn cf_read_off(data: [u8], at: u64, size: u64) -> u64 {
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < size {
+        v = v * 256 + data[at + i].to_u64()
+        i += 1
+    }
+    v
+}
+
+priv fn cf_read_index(data: [u8], pos: u64) -> (CfIndex, u64) fails { MediaError } {
+    if pos + 2 > data.len() { fail cf_bad("CFF index is truncated") }
+    let count = cf_u16(data, pos)
+    if count == 0 { return (CfIndex { count: 0, off_pos: pos, off_size: 0, base: pos }, pos + 2) }
+    if pos + 3 > data.len() { fail cf_bad("CFF index header is truncated") }
+    let osz = data[pos + 2].to_u64()
+    if osz < 1 || osz > 4 { fail cf_bad("CFF index offset size is invalid") }
+    let off_pos = pos + 3
+    let off_end = off_pos + (count + 1) * osz
+    if off_end > data.len() { fail cf_bad("CFF index offsets are truncated") }
+    let base = off_end - 1
+    let last = cf_read_off(data, off_pos + count * osz, osz)
+    if last == 0 || base + last > data.len() { fail cf_bad("CFF index data is truncated") }
+    (CfIndex { count, off_pos, off_size: osz, base }, base + last)
+}
+
+priv fn cf_index_span(data: [u8], ix: CfIndex, i: u64) -> CfSpan fails { MediaError } {
+    if i >= ix.count { fail cf_bad("CFF index entry is out of range") }
+    let a = cf_read_off(data, ix.off_pos + i * ix.off_size, ix.off_size)
+    let b = cf_read_off(data, ix.off_pos + (i + 1) * ix.off_size, ix.off_size)
+    if a == 0 || b < a || ix.base + b > data.len() { fail cf_bad("CFF index entry is invalid") }
+    CfSpan { start: ix.base + a, end: ix.base + b }
+}
+
+priv fn cf_real_end(data: [u8], mut pos: u64) -> u64 {
+    while pos < data.len() {
+        let b = data[pos].to_u64()
+        pos += 1
+        if b >> 4 == 15 || b & 15 == 15 { break }
+    }
+    pos
+}
+
+priv fn cf_real_digit(n: u64) -> f64 {
+    (n & 15).to_f64()
+}
+
+priv fn cf_parse_real(data: [u8], start: u64) -> (f64, u64) {
+    let mant: f64 = 0.0
+    let frac: u64 = 0
+    let seen_dot = false
+    let exp: i64 = 0
+    let exp_neg = false
+    let in_exp = false
+    let neg = false
+    let pos = start
+    let stop = false
+    while pos < data.len() && !stop {
+        let b = data[pos].to_u64()
+        pos += 1
+        let pair: [u64; 2] = [(b >> 4), (b & 15)]
+        let k: u64 = 0
+        while k < 2 && !stop {
+            let n = pair[k]
+            if n <= 9 {
+                if in_exp {
+                    exp = exp * 10 + n.to_i64()
+                } else {
+                    mant = mant * 10.0 + n.to_f64()
+                    if seen_dot { frac += 1 }
+                }
+            } else if n == 10 {
+                if !in_exp { seen_dot = true }
+            } else if n == 11 {
+                in_exp = true
+            } else if n == 12 {
+                in_exp = true
+                exp_neg = true
+            } else if n == 14 {
+                if in_exp { exp_neg = true } else { neg = true }
+            } else if n == 15 {
+                stop = true
+            }
+            k += 1
+        }
+    }
+    let signed_exp = if exp_neg { -exp } else { exp }
+    let power = signed_exp - frac.to_i64()
+    let scale = if power >= 0 {
+        std.f64.pow(10.0, power.to_f64())
+    } else {
+        1.0 / std.f64.pow(10.0, (-power).to_f64())
+    }
+    let value = mant * scale
+    (if neg { -value } else { value }, pos)
+}
+
+priv fn cf_dict_new() -> CfDict {
+    CfDict {
+        charstrings: 0, private_size: 0, private_off: 0, fdarray: 0, fdselect: 0, subrs: 0,
+        has_matrix: false, matrix: [0.001, 0.0, 0.0, 0.001, 0.0, 0.0],
+    }
+}
+
+priv fn cf_parse_dict(data: [u8], start: u64, end: u64) -> CfDict fails { MediaError } {
+    let d = cf_dict_new()
+    let stack: [f64; 12] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let n: u64 = 0
+    let pos = start
+    while pos < end && pos < data.len() {
+        let b0 = data[pos].to_u64()
+        if b0 <= 21 {
+            pos += 1
+            let op1 = b0
+            let op2: u64 = 0
+            if op1 == 12 {
+                if pos >= end || pos >= data.len() { fail cf_bad("CFF dict operator is truncated") }
+                op2 = data[pos].to_u64()
+                pos += 1
+            }
+            if op1 == 18 && n >= 2 {
+                d.private_size = stack[n - 2].to_u64()
+                d.private_off = stack[n - 1].to_u64()
+            } else if op1 == 19 && n >= 1 {
+                d.subrs = stack[n - 1].to_u64()
+            } else if op1 == 17 && n >= 1 {
+                d.charstrings = stack[n - 1].to_u64()
+            } else if op1 == 12 && op2 == 36 && n >= 1 {
+                d.fdarray = stack[n - 1].to_u64()
+            } else if op1 == 12 && op2 == 37 && n >= 1 {
+                d.fdselect = stack[n - 1].to_u64()
+            } else if op1 == 12 && op2 == 7 && n >= 6 {
+                d.has_matrix = true
+                let i: u64 = 0
+                while i < 6 {
+                    d.matrix[i] = stack[n - 6 + i]
+                    i += 1
+                }
+            }
+            n = 0
+            continue
+        }
+        if b0 == 28 {
+            if pos + 3 > end { fail cf_bad("CFF dict integer is truncated") }
+            stack[n] = cf_i16(data, pos + 1)
+            n += 1
+            pos += 3
+        } else if b0 == 29 {
+            if pos + 5 > end { fail cf_bad("CFF dict integer is truncated") }
+            stack[n] = cf_s32(std.bytes.load_u32_be(data, pos + 1)).to_f64()
+            n += 1
+            pos += 5
+        } else if b0 == 30 {
+            let (value, next) = cf_parse_real(data, pos + 1)
+            stack[n] = value
+            n += 1
+            pos = next
+        } else if b0 >= 32 && b0 <= 246 {
+            stack[n] = b0.to_i64().to_f64() - 139.0
+            n += 1
+            pos += 1
+        } else if b0 >= 247 && b0 <= 250 {
+            if pos + 1 >= end { fail cf_bad("CFF dict number is truncated") }
+            let b1 = data[pos + 1].to_u64()
+            stack[n] = ((b0 - 247) * 256 + b1 + 108).to_f64()
+            n += 1
+            pos += 2
+        } else if b0 >= 251 && b0 <= 254 {
+            if pos + 1 >= end { fail cf_bad("CFF dict number is truncated") }
+            let b1 = data[pos + 1].to_u64()
+            stack[n] = -(0.0 - ((b0 - 251) * 256 + b1 + 108).to_f64())
+            n += 1
+            pos += 2
+        } else {
+            fail cf_bad("CFF dict operand is invalid")
+        }
+    }
+    d
+}
+
+priv fn cf_parse_cmap(data: [u8], base: u64) -> CfCmap fails { MediaError } {
+    if base + 4 > data.len() { fail cf_bad("cmap table is truncated") }
+    let count = cf_u16(data, base + 2)
+    let f12: Option<u64> = .None
+    let f4: Option<u64> = .None
+    let any12: Option<u64> = .None
+    let any4: Option<u64> = .None
+    let i: u64 = 0
+    while i < count {
+        let rec = base + 4 + i * 8
+        if rec + 8 > data.len() { fail cf_bad("cmap encoding record is truncated") }
+        let pid = cf_u16(data, rec)
+        let eid = cf_u16(data, rec + 2)
+        let off = cf_u32(data, rec + 4)
+        let sub = base + off
+        if sub + 2 <= data.len() {
+            let fmt = cf_u16(data, sub)
+            if fmt == 12 {
+                if any12.is_none() { any12 = .Some(sub) }
+                if (pid == 3 && eid == 10) || (pid == 0 && (eid == 4 || eid == 6)) { f12 = .Some(sub) }
+            } else if fmt == 4 {
+                if any4.is_none() { any4 = .Some(sub) }
+                if (pid == 3 && eid == 1) || (pid == 0 && eid == 3) || (pid == 0 && eid == 0) { f4 = .Some(sub) }
+            }
+        }
+        i += 1
+    }
+    let chosen: Option<u64> = match f12 {
+        .Some(v) => .Some(v)
+        .None => match any12 {
+            .Some(v) => .Some(v)
+            .None => match f4 {
+                .Some(v) => .Some(v)
+                .None => any4,
+            },
+        },
+    }
+    let .Some(sub) = chosen else { fail cf_bad("Font has no Unicode cmap") }
+    let fmt = cf_u16(data, sub)
+    if fmt == 12 {
+        let groups: Vec<CfGroup> = []
+        let ng = cf_u32(data, sub + 12)
+        if sub + 16 + ng * 12 > data.len() { fail cf_bad("cmap format 12 is truncated") }
+        let g: u64 = 0
+        while g < ng {
+            let at = sub + 16 + g * 12
+            groups.push(CfGroup { start: cf_u32(data, at), end: cf_u32(data, at + 4), gid: cf_u32(data, at + 8) })
+            g += 1
+        }
+        return CfCmap { fmt: 12, groups, end: [], start: [], delta: [], range_off: [], range_base: 0 }
+    }
+    if fmt != 4 { fail cf_bad("Unsupported cmap format") }
+    let seg = cf_u16(data, sub + 6) / 2
+    let seg_pos = sub + 14
+    let end = Vec.with_capacity<u16>(seg)
+    let start = Vec.with_capacity<u16>(seg)
+    let delta = Vec.with_capacity<i16>(seg)
+    let ranges = Vec.with_capacity<u16>(seg)
+    if seg_pos + seg * 8 + 2 > data.len() { fail cf_bad("cmap format 4 is truncated") }
+    let k: u64 = 0
+    while k < seg {
+        end.push(std.bytes.load_u16_be(data, seg_pos + k * 2))
+        k += 1
+    }
+    let start_pos = seg_pos + seg * 2 + 2
+    k = 0
+    while k < seg {
+        start.push(std.bytes.load_u16_be(data, start_pos + k * 2))
+        k += 1
+    }
+    let delta_pos = start_pos + seg * 2
+    k = 0
+    while k < seg {
+        delta.push(std.bytes.load_u16_be(data, delta_pos + k * 2).to_i16())
+        k += 1
+    }
+    let range_pos = delta_pos + seg * 2
+    k = 0
+    while k < seg {
+        ranges.push(std.bytes.load_u16_be(data, range_pos + k * 2))
+        k += 1
+    }
+    CfCmap { fmt: 4, groups: [], end, start, delta, range_off: ranges, range_base: range_pos }
+}
+
+priv fn cf_cmap_gid(data: [u8], cmap: CfCmap, cp: u64) -> u64 {
+    if cmap.fmt == 12 {
+        let lo: u64 = 0
+        let hi = cmap.groups.len()
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if cmap.groups[mid].start <= cp { lo = mid + 1 } else { hi = mid }
+        }
+        if lo == 0 { return 0 }
+        let g = cmap.groups[lo - 1]
+        if cp <= g.end { return g.gid + (cp - g.start) }
+        return 0
+    }
+    let i: u64 = 0
+    while i < cmap.end.len() {
+        let e = cmap.end[i].to_u64()
+        if cp <= e {
+            let s = cmap.start[i].to_u64()
+            if cp < s { return 0 }
+            let ro = cmap.range_off[i].to_u64()
+            if ro == 0 {
+                let v = (cp.to_i64() + cmap.delta[i].to_i64()) & 65535
+                return v.to_u64()
+            }
+            let at = cmap.range_base + i * 2 + ro + (cp - s) * 2
+            if at + 2 > data.len() { return 0 }
+            let g = cf_u16(data, at)
+            if g == 0 { return 0 }
+            let v = (g.to_i64() + cmap.delta[i].to_i64()) & 65535
+            return v.to_u64()
+        }
+        i += 1
+    }
+    0
+}
+
+priv fn cf_find_table(data: [u8], tag: str) -> Option<CfSpan> {
+    if data.len() < 12 { return .None }
+    let count = cf_u16(data, 4)
+    let i: u64 = 0
+    while i < count {
+        let rec = 12 + i * 16
+        if rec + 16 > data.len() { return .None }
+        if cf_tag_is(data, rec, tag) {
+            let off = cf_u32(data, rec + 8)
+            let len = cf_u32(data, rec + 12)
+            if off + len > data.len() { return .None }
+            return .Some(CfSpan { start: off, end: off + len })
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn cf_feature_enabled(data: [u8], tag_pos: u64, gsub: bool) -> bool {
+    if gsub {
+        cf_tag_is(data, tag_pos, "ccmp") || cf_tag_is(data, tag_pos, "locl") ||
+            cf_tag_is(data, tag_pos, "calt") || cf_tag_is(data, tag_pos, "liga") ||
+            cf_tag_is(data, tag_pos, "clig")
+    } else {
+        cf_tag_is(data, tag_pos, "kern")
+    }
+}
+
+priv fn cf_collect_lookups(data: [u8], table: u64, gsub: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if table == 0 || table + 10 > data.len() { return out }
+    let script_list = table + cf_u16(data, table + 4)
+    let feature_list = table + cf_u16(data, table + 6)
+    if script_list + 2 > data.len() || feature_list + 2 > data.len() { return out }
+    let scount = cf_u16(data, script_list)
+    let script: Option<u64> = .None
+    let k: u64 = 0
+    while k < scount {
+        let rec = script_list + 2 + k * 6
+        if rec + 6 <= data.len() {
+            if cf_tag_is(data, rec, "DFLT") {
+                script = .Some(script_list + cf_u16(data, rec + 4))
+                break
+            }
+            if k == 0 { script = .Some(script_list + cf_u16(data, rec + 4)) }
+        }
+        k += 1
+    }
+    let .Some(script_pos) = script else { return out }
+    if script_pos + 4 > data.len() { return out }
+    let lang_off = cf_u16(data, script_pos)
+    if lang_off == 0 {
+        let lcount = cf_u16(data, script_pos + 2)
+        if lcount == 0 { return out }
+        if script_pos + 10 > data.len() { return out }
+        lang_off = cf_u16(data, script_pos + 8)
+    }
+    if lang_off == 0 { return out }
+    let lang = script_pos + lang_off
+    if lang + 6 > data.len() { return out }
+    let required = cf_u16(data, lang + 2)
+    let fcount = cf_u16(data, lang + 4)
+    let fcount_all = cf_u16(data, feature_list)
+    let i: u64 = 0
+    while i <= fcount {
+        let fi = if i < fcount {
+            let base = lang + 6 + i * 2
+            if base + 2 > data.len() { break }
+            cf_u16(data, base)
+        } else {
+            required
+        }
+        let is_required = i == fcount
+        i += 1
+        if !is_required && fi >= fcount_all { continue }
+        if is_required && fi == 0xFFFF { continue }
+        if is_required && fi >= fcount_all { continue }
+        let rec = feature_list + 2 + fi * 6
+        if rec + 6 > data.len() { continue }
+        if !is_required && !cf_feature_enabled(data, rec, gsub) { continue }
+        let feat = feature_list + cf_u16(data, rec + 4)
+        if feat + 4 > data.len() { continue }
+        let lcount = cf_u16(data, feat + 2)
+        let j: u64 = 0
+        while j < lcount {
+            let at = feat + 4 + j * 2
+            if at + 2 > data.len() { break }
+            let li = cf_u16(data, at)
+            let seen = false
+            let s: u64 = 0
+            while s < out.len() {
+                if out[s] == li { seen = true; break }
+                s += 1
+            }
+            if !seen { out.push(li) }
+            j += 1
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn cf_parse_font(move data: Vec<u8>) -> CfFont fails { MediaError } {
+    if data.len() < 12 { fail cf_bad("Font file is truncated") }
+    let head = match cf_find_table(data, "head") { .Some(v) => v.start, .None => fail cf_bad("Font has no head table") }
+    let hhea = match cf_find_table(data, "hhea") { .Some(v) => v.start, .None => fail cf_bad("Font has no hhea table") }
+    let maxp = match cf_find_table(data, "maxp") { .Some(v) => v.start, .None => fail cf_bad("Font has no maxp table") }
+    let hmtx = match cf_find_table(data, "hmtx") { .Some(v) => v.start, .None => fail cf_bad("Font has no hmtx table") }
+    let cmap_span = match cf_find_table(data, "cmap") { .Some(v) => v, .None => fail cf_bad("Font has no cmap table") }
+    let cff_span = match cf_find_table(data, "CFF ") { .Some(v) => v, .None => fail cf_bad("Font has no CFF table") }
+    if head + 20 > data.len() || hhea + 36 > data.len() || maxp + 6 > data.len() {
+        fail cf_bad("Font header table is truncated")
+    }
+    let upem = cf_u16(data, head + 18)
+    if upem == 0 { fail cf_bad("Font unitsPerEm is invalid") }
+    let nhm = cf_u16(data, hhea + 34)
+    let num_glyphs = cf_u16(data, maxp + 4)
+    let cmap = cf_parse_cmap(data, cmap_span.start)?
+    let base = cff_span.start
+    if base + 4 > data.len() { fail cf_bad("CFF table is truncated") }
+    let hdr = data[base + 2].to_u64()
+    let (_, p1) = cf_read_index(data, base + hdr)?
+    let (tops, p2) = cf_read_index(data, p1)?
+    let (_, p3) = cf_read_index(data, p2)?
+    let (global_subrs, _) = cf_read_index(data, p3)?
+    if tops.count == 0 { fail cf_bad("CFF has no top dict") }
+    let top_span = cf_index_span(data, tops, 0)?
+    let top = cf_parse_dict(data, top_span.start, top_span.end)?
+    let matrix: [f64; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let has_matrix = false
+    let priv_size: u64 = 0
+    let priv_off: u64 = 0
+    if top.fdarray != 0 {
+        let (fda, _) = cf_read_index(data, base + top.fdarray)?
+        if fda.count == 0 { fail cf_bad("CFF has no font dicts") }
+        let fd_span = cf_index_span(data, fda, 0)?
+        let fd = cf_parse_dict(data, fd_span.start, fd_span.end)?
+        if fd.has_matrix {
+            let i: u64 = 0
+            while i < 6 { matrix[i] = fd.matrix[i]; i += 1 }
+            has_matrix = true
+        }
+        priv_size = fd.private_size
+        priv_off = fd.private_off
+    } else {
+        if top.has_matrix {
+            let i: u64 = 0
+            while i < 6 { matrix[i] = top.matrix[i]; i += 1 }
+            has_matrix = true
+        }
+        priv_size = top.private_size
+        priv_off = top.private_off
+    }
+    if !has_matrix {
+        let s = 1.0 / upem.to_f64()
+        matrix[0] = s
+        matrix[3] = s
+    }
+    let subrs_rel: u64 = 0
+    if priv_size > 0 {
+        let priv_start = base + priv_off
+        if priv_start + priv_size > data.len() { fail cf_bad("CFF private dict is truncated") }
+        let pd = cf_parse_dict(data, priv_start, priv_start + priv_size)?
+        subrs_rel = pd.subrs
+    }
+    let local_subrs = if subrs_rel != 0 {
+        let (ix, _) = cf_read_index(data, base + priv_off + subrs_rel)?
+        ix
+    } else {
+        CfIndex { count: 0, off_pos: 0, off_size: 0, base: 0 }
+    }
+    let (charstrings, _) = cf_read_index(data, base + top.charstrings)?
+    if charstrings.count == 0 { fail cf_bad("CFF has no charstrings") }
+    let gsub_span = cf_find_table(data, "GSUB")
+    let gpos_span = cf_find_table(data, "GPOS")
+    let gsub_off = match gsub_span { .Some(v) => v.start, .None => 0 }
+    let gpos_off = match gpos_span { .Some(v) => v.start, .None => 0 }
+    let gsub_lookups = cf_collect_lookups(data, gsub_off, true)
+    let gpos_lookups = cf_collect_lookups(data, gpos_off, false)
+    CfFont {
+        data, upem: upem.to_f64(), matrix, num_glyphs, hmtx_off: hmtx, nhm,
+        cmap, charstrings, local_subrs, global_subrs, gsub_off, gpos_off,
+        gsub_lookups, gpos_lookups,
+    }
+}
+
+priv fn cf_advance(font: CfFont, gid: u64) -> f64 {
+    if gid >= font.num_glyphs || font.nhm == 0 { return 0.0 }
+    let i = if gid < font.nhm { gid } else { font.nhm - 1 }
+    cf_u16(font.data, font.hmtx_off + i * 4).to_f64()
+}
+
+priv fn cf_cov_index(data: [u8], pos: u64, gid: u64) -> Option<u64> {
+    if pos == 0 || pos + 4 > data.len() { return .None }
+    let fmt = cf_u16(data, pos)
+    if fmt == 1 {
+        let count = cf_u16(data, pos + 2)
+        if pos + 4 + count * 2 > data.len() { return .None }
+        let lo: u64 = 0
+        let hi = count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if cf_u16(data, pos + 4 + mid * 2) < gid { lo = mid + 1 } else { hi = mid }
+        }
+        if lo < count && cf_u16(data, pos + 4 + lo * 2) == gid { return .Some(lo) }
+        return .None
+    }
+    if fmt == 2 {
+        let count = cf_u16(data, pos + 2)
+        if pos + 4 + count * 6 > data.len() { return .None }
+        let lo: u64 = 0
+        let hi = count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let rec = pos + 4 + mid * 6
+            if cf_u16(data, rec + 2) < gid { lo = mid + 1 } else { hi = mid }
+        }
+        if lo < count {
+            let rec = pos + 4 + lo * 6
+            let s = cf_u16(data, rec)
+            let e = cf_u16(data, rec + 2)
+            if gid >= s && gid <= e { return .Some(cf_u16(data, rec + 4) + gid - s) }
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn cf_cov_has(data: [u8], pos: u64, gid: u64) -> bool {
+    cf_cov_index(data, pos, gid).is_some()
+}
+
+priv fn cf_class_get(data: [u8], pos: u64, gid: u64) -> u64 {
+    if pos == 0 || pos + 4 > data.len() { return 0 }
+    let fmt = cf_u16(data, pos)
+    if fmt == 1 {
+        let start = cf_u16(data, pos + 2)
+        let count = cf_u16(data, pos + 4)
+        if gid < start || gid >= start + count { return 0 }
+        let at = pos + 6 + (gid - start) * 2
+        if at + 2 > data.len() { return 0 }
+        return cf_u16(data, at)
+    }
+    if fmt == 2 {
+        let count = cf_u16(data, pos + 2)
+        if pos + 4 + count * 6 > data.len() { return 0 }
+        let lo: u64 = 0
+        let hi = count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let rec = pos + 4 + mid * 6
+            if cf_u16(data, rec + 2) < gid { lo = mid + 1 } else { hi = mid }
+        }
+        if lo < count {
+            let rec = pos + 4 + lo * 6
+            let s = cf_u16(data, rec)
+            let e = cf_u16(data, rec + 2)
+            if gid >= s && gid <= e { return cf_u16(data, rec + 4) }
+        }
+    }
+    0
+}
+
+priv fn cf_lookup(font: CfFont, gsub: bool, index: u64) -> CfLookup fails { MediaError } {
+    let data = font.data
+    let table = if gsub { font.gsub_off } else { font.gpos_off }
+    if table == 0 || table + 10 > data.len() { fail cf_bad("OpenType layout table is missing") }
+    let list = table + cf_u16(data, table + 8)
+    if list + 2 > data.len() { fail cf_bad("OpenType lookup list is truncated") }
+    let count = cf_u16(data, list)
+    if index >= count { fail cf_bad("OpenType lookup index is out of range") }
+    let lo = list + cf_u16(data, list + 2 + index * 2)
+    if lo + 6 > data.len() { fail cf_bad("OpenType lookup is truncated") }
+    let typ = cf_u16(data, lo)
+    let flag = cf_u16(data, lo + 2)
+    let n = cf_u16(data, lo + 4)
+    if lo + 6 + n * 2 > data.len() { fail cf_bad("OpenType lookup subtables are truncated") }
+    let subs = Vec.with_capacity<u64>(n)
+    let i: u64 = 0
+    while i < n {
+        subs.push(lo + cf_u16(data, lo + 6 + i * 2))
+        i += 1
+    }
+    CfLookup { typ, flag, subs }
+}
+
+priv fn cf_set_gid(mut glyphs: Vec<CfGlyph>, at: u64, gid: u64, font: CfFont) {
+    glyphs[at].gid = gid
+    glyphs[at].xadv = if gid == 0 { 0.0 } else { cf_advance(font, gid) }
+}
+
+priv fn cf_gsub_records(
+    font: CfFont, mut glyphs: Vec<CfGlyph>, base: u64, data: [u8], rec_pos: u64,
+    count: u64, depth: u64,
+) fails { MediaError } {
+    if depth > 24 || count == 0 { return }
+    let recs = Vec.with_capacity<CfRec>(count)
+    let i: u64 = 0
+    while i < count {
+        let at = rec_pos + i * 4
+        if at + 4 > data.len() { break }
+        recs.push(CfRec { seq: cf_u16(data, at), lookup: cf_u16(data, at + 2) })
+        i += 1
+    }
+    let a: u64 = 0
+    while a < recs.len() {
+        let b = a + 1
+        while b < recs.len() {
+            if recs[b].seq < recs[a].seq {
+                let tmp = recs[a]
+                recs[a] = recs[b]
+                recs[b] = tmp
+            }
+            b += 1
+        }
+        a += 1
+    }
+    let removed: u64 = 0
+    let r: u64 = 0
+    while r < recs.len() {
+        let seq = recs[r].seq
+        let target = if seq >= removed { base + seq - removed } else { base }
+        if target >= glyphs.len() { break }
+        let lk = cf_lookup(font, true, recs[r].lookup)?
+        let before = glyphs.len()
+        let si: u64 = 0
+        while si < lk.subs.len() {
+            if cf_gsub_sub(font, lk.typ, lk.subs[si], mut glyphs, target, depth + 1)? { break }
+            si += 1
+        }
+        let now = glyphs.len()
+        if now < before { removed += before - now }
+        r += 1
+    }
+}
+
+priv fn cf_gsub_sub(
+    font: CfFont, typ: u64, sub: u64, mut glyphs: Vec<CfGlyph>, idx: u64, depth: u64,
+) -> bool fails { MediaError } {
+    if depth > 24 || sub + 6 > font.data.len() || idx >= glyphs.len() { return false }
+    let data = font.data
+    let fmt = cf_u16(data, sub)
+    if typ == 7 {
+        if fmt != 1 { return false }
+        let ext_type = cf_u16(data, sub + 2)
+        let ext_off = cf_u32(data, sub + 4)
+        return cf_gsub_sub(font, ext_type, sub + ext_off, mut glyphs, idx, depth + 1)?
+    }
+    if typ == 1 {
+        let cov = sub + cf_u16(data, sub + 2)
+        let .Some(ci) = cf_cov_index(data, cov, glyphs[idx].gid) else { return false }
+        let new_gid = if fmt == 1 {
+            (glyphs[idx].gid + cf_u16(data, sub + 4)) & 65535
+        } else if fmt == 2 {
+            let count = cf_u16(data, sub + 4)
+            if ci >= count { return false }
+            cf_u16(data, sub + 6 + ci * 2)
+        } else {
+            return false
+        }
+        cf_set_gid(mut glyphs, idx, new_gid, font)
+        return true
+    }
+    if typ == 4 {
+        if fmt != 1 { return false }
+        let cov = sub + cf_u16(data, sub + 2)
+        let .Some(ci) = cf_cov_index(data, cov, glyphs[idx].gid) else { return false }
+        let cov_count = cf_u16(data, cov + 2)
+        if ci >= cov_count { return false }
+        let set = sub + cf_u16(data, sub + 6 + ci * 2)
+        if set + 2 > data.len() { return false }
+        let lig_count = cf_u16(data, set)
+        let l: u64 = 0
+        while l < lig_count {
+            let rec_at = set + 2 + l * 2
+            if rec_at + 2 > data.len() { return false }
+            let rec = set + cf_u16(data, rec_at)
+            if rec + 4 <= data.len() {
+                let lig_gid = cf_u16(data, rec)
+                let comps = cf_u16(data, rec + 2)
+                if comps >= 1 && idx + comps <= glyphs.len() {
+                    let ok = true
+                    let k: u64 = 0
+                    while k + 1 < comps {
+                        if rec + 4 + k * 2 + 2 > data.len() { ok = false; break }
+                        if glyphs[idx + 1 + k].gid != cf_u16(data, rec + 4 + k * 2) { ok = false; break }
+                        k += 1
+                    }
+                    if ok {
+                        cf_set_gid(mut glyphs, idx, lig_gid, font)
+                        let remove = comps - 1
+                        let n = glyphs.len()
+                        let j = idx + 1
+                        while j + remove < n {
+                            let moved = glyphs[j + remove]
+                            glyphs[j] = moved
+                            j += 1
+                        }
+                        let kept = glyphs.slice(0, n - remove)
+                        let _ = std.mem.replace(mut glyphs, move kept)
+                        return true
+                    }
+                }
+            }
+            l += 1
+        }
+        return false
+    }
+    if typ == 6 {
+        if fmt == 3 {
+            let p = sub + 2
+            if p + 2 > data.len() { return false }
+            let bt = cf_u16(data, p)
+            let bt_pos = p + 2
+            p = bt_pos + bt * 2
+            if p + 2 > data.len() { return false }
+            let ic = cf_u16(data, p)
+            if ic == 0 { return false }
+            let in_pos = p + 2
+            p = in_pos + ic * 2
+            if p + 2 > data.len() { return false }
+            let la = cf_u16(data, p)
+            let la_pos = p + 2
+            p = la_pos + la * 2
+            if p + 2 > data.len() { return false }
+            let sc = cf_u16(data, p)
+            let rec_pos = p + 2
+            if rec_pos + sc * 4 > data.len() { return false }
+            let k: u64 = 0
+            while k < bt {
+                let cov = sub + cf_u16(data, bt_pos + k * 2)
+                if idx <= k { return false }
+                if !cf_cov_has(data, cov, glyphs[idx - 1 - k].gid) { return false }
+                k += 1
+            }
+            if idx + ic > glyphs.len() { return false }
+            k = 0
+            while k < ic {
+                let cov = sub + cf_u16(data, in_pos + k * 2)
+                if !cf_cov_has(data, cov, glyphs[idx + k].gid) { return false }
+                k += 1
+            }
+            k = 0
+            while k < la {
+                let cov = sub + cf_u16(data, la_pos + k * 2)
+                if idx + ic + k >= glyphs.len() { return false }
+                if !cf_cov_has(data, cov, glyphs[idx + ic + k].gid) { return false }
+                k += 1
+            }
+            if sc == 0 { return false }
+            cf_gsub_records(font, mut glyphs, idx, data, rec_pos, sc, depth)?
+            return true
+        }
+        if fmt == 1 {
+            let cov = sub + cf_u16(data, sub + 2)
+            let .Some(ci) = cf_cov_index(data, cov, glyphs[idx].gid) else { return false }
+            let set_count = cf_u16(data, sub + 4)
+            if ci >= set_count { return false }
+            let set_off = cf_u16(data, sub + 6 + ci * 2)
+            if set_off == 0 { return false }
+            let set = sub + set_off
+            if set + 2 > data.len() { return false }
+            let rule_count = cf_u16(data, set)
+            let r: u64 = 0
+            while r < rule_count {
+                let at = set + 2 + r * 2
+                if at + 2 > data.len() { return false }
+                let rule = set + cf_u16(data, at)
+                if rule + 2 > data.len() { return false }
+                let p = rule
+                let bt = cf_u16(data, p)
+                let bt_pos = p + 2
+                p = bt_pos + bt * 2
+                if p + 2 > data.len() { return false }
+                let ic = cf_u16(data, p)
+                if ic == 0 { p += 2 } else {
+                    let in_pos = p + 2
+                    p = in_pos + (ic - 1) * 2
+                    if p + 2 > data.len() { return false }
+                    let la = cf_u16(data, p)
+                    let la_pos = p + 2
+                    p = la_pos + la * 2
+                    if p + 2 > data.len() { return false }
+                    let sc = cf_u16(data, p)
+                    let rec_pos = p + 2
+                    let ok = idx + ic <= glyphs.len() && rec_pos + sc * 4 <= data.len()
+                    if ok {
+                        let k: u64 = 0
+                        while k + 1 < ic {
+                            if glyphs[idx + 1 + k].gid != cf_u16(data, in_pos + k * 2) { ok = false; break }
+                            k += 1
+                        }
+                    }
+                    if ok {
+                        let k: u64 = 0
+                        while k < bt {
+                            if idx <= k || glyphs[idx - 1 - k].gid != cf_u16(data, bt_pos + k * 2) { ok = false; break }
+                            k += 1
+                        }
+                    }
+                    if ok {
+                        let k: u64 = 0
+                        while k < la {
+                            if idx + ic + k >= glyphs.len() || glyphs[idx + ic + k].gid != cf_u16(data, la_pos + k * 2) { ok = false; break }
+                            k += 1
+                        }
+                    }
+                    if ok && sc > 0 {
+                        cf_gsub_records(font, mut glyphs, idx, data, rec_pos, sc, depth)?
+                        return true
+                    }
+                }
+                r += 1
+            }
+            return false
+        }
+        if fmt == 2 {
+            let cov = sub + cf_u16(data, sub + 2)
+            let .Some(ci) = cf_cov_index(data, cov, glyphs[idx].gid) else { return false }
+            let _ = ci
+            let bcd_off = cf_u16(data, sub + 4)
+            let icd_off = cf_u16(data, sub + 6)
+            let lcd_off = cf_u16(data, sub + 8)
+            let set_count = cf_u16(data, sub + 10)
+            let bcd = if bcd_off != 0 { sub + bcd_off } else { 0 }
+            let icd = if icd_off != 0 { sub + icd_off } else { 0 }
+            let lcd = if lcd_off != 0 { sub + lcd_off } else { 0 }
+            let c1 = cf_class_get(data, icd, glyphs[idx].gid)
+            if c1 >= set_count { return false }
+            let set_off = cf_u16(data, sub + 12 + c1 * 2)
+            if set_off == 0 { return false }
+            let set = sub + set_off
+            if set + 2 > data.len() { return false }
+            let rule_count = cf_u16(data, set)
+            let r: u64 = 0
+            while r < rule_count {
+                let at = set + 2 + r * 2
+                if at + 2 > data.len() { return false }
+                let rule = set + cf_u16(data, at)
+                if rule + 2 > data.len() { return false }
+                let p = rule
+                let bt = cf_u16(data, p)
+                let bt_pos = p + 2
+                p = bt_pos + bt * 2
+                if p + 2 > data.len() { return false }
+                let ic = cf_u16(data, p)
+                if ic == 0 { p += 2 } else {
+                    let in_pos = p + 2
+                    p = in_pos + (ic - 1) * 2
+                    if p + 2 > data.len() { return false }
+                    let la = cf_u16(data, p)
+                    let la_pos = p + 2
+                    p = la_pos + la * 2
+                    if p + 2 > data.len() { return false }
+                    let sc = cf_u16(data, p)
+                    let rec_pos = p + 2
+                    let ok = idx + ic <= glyphs.len() && rec_pos + sc * 4 <= data.len()
+                    if ok {
+                        let k: u64 = 0
+                        while k + 1 < ic {
+                            if cf_class_get(data, icd, glyphs[idx + 1 + k].gid) != cf_u16(data, in_pos + k * 2) { ok = false; break }
+                            k += 1
+                        }
+                    }
+                    if ok {
+                        let k: u64 = 0
+                        while k < bt {
+                            if idx <= k || cf_class_get(data, bcd, glyphs[idx - 1 - k].gid) != cf_u16(data, bt_pos + k * 2) { ok = false; break }
+                            k += 1
+                        }
+                    }
+                    if ok {
+                        let k: u64 = 0
+                        while k < la {
+                            if idx + ic + k >= glyphs.len() || cf_class_get(data, lcd, glyphs[idx + ic + k].gid) != cf_u16(data, la_pos + k * 2) { ok = false; break }
+                            k += 1
+                        }
+                    }
+                    if ok && sc > 0 {
+                        cf_gsub_records(font, mut glyphs, idx, data, rec_pos, sc, depth)?
+                        return true
+                    }
+                }
+                r += 1
+            }
+            return false
+        }
+    }
+    false
+}
+
+priv fn cf_gsub_apply(font: CfFont, mut glyphs: Vec<CfGlyph>, li: u64) fails { MediaError } {
+    let lk = cf_lookup(font, true, li)?
+    let idx: u64 = 0
+    while idx < glyphs.len() {
+        let si: u64 = 0
+        while si < lk.subs.len() {
+            if cf_gsub_sub(font, lk.typ, lk.subs[si], mut glyphs, idx, 0)? { break }
+            si += 1
+        }
+        idx += 1
+    }
+}
+
+priv fn cf_vr_size(vf: u64) -> u64 {
+    let n: u64 = 0
+    let b: u64 = 0
+    while b < 8 {
+        if (vf >> b) & 1 != 0 { n += 1 }
+        b += 1
+    }
+    n * 2
+}
+
+priv fn cf_read_value(data: [u8], at: u64, vf: u64) -> CfValue {
+    let v = CfValue { xp: 0.0, yp: 0.0, xa: 0.0, ya: 0.0 }
+    let p = at
+    if vf & 1 != 0 { v.xp = cf_i16(data, p); p += 2 }
+    if vf & 2 != 0 { v.yp = cf_i16(data, p); p += 2 }
+    if vf & 4 != 0 { v.xa = cf_i16(data, p); p += 2 }
+    if vf & 8 != 0 { v.ya = cf_i16(data, p); p += 2 }
+    v
+}
+
+priv fn cf_apply_value(mut glyphs: Vec<CfGlyph>, at: u64, v: CfValue) {
+    glyphs[at].xoff += v.xp
+    glyphs[at].yoff += v.yp
+    glyphs[at].xadv += v.xa
+    glyphs[at].yadv += v.ya
+}
+
+priv fn cf_gpos_pair(
+    font: CfFont, typ: u64, sub: u64, mut glyphs: Vec<CfGlyph>, idx: u64,
+) -> bool fails { MediaError } {
+    let data = font.data
+    if idx + 1 >= glyphs.len() || sub + 6 > data.len() { return false }
+    if typ == 9 {
+        let fmt = cf_u16(data, sub)
+        if fmt != 1 { return false }
+        let ext_type = cf_u16(data, sub + 2)
+        let ext_off = cf_u32(data, sub + 4)
+        return cf_gpos_pair(font, ext_type, sub + ext_off, mut glyphs, idx)?
+    }
+    if typ != 2 { return false }
+    let fmt = cf_u16(data, sub)
+    let cov = sub + cf_u16(data, sub + 2)
+    let .Some(ci) = cf_cov_index(data, cov, glyphs[idx].gid) else { return false }
+    let vf1 = cf_u16(data, sub + 4)
+    let vf2 = cf_u16(data, sub + 6)
+    let next_gid = glyphs[idx + 1].gid
+    if fmt == 1 {
+        let cov_count = cf_u16(data, cov + 2)
+        if ci >= cov_count { return false }
+        let set = sub + cf_u16(data, sub + 10 + ci * 2)
+        if set + 2 > data.len() { return false }
+        let count = cf_u16(data, set)
+        let rec_size = 2 + cf_vr_size(vf1) + cf_vr_size(vf2)
+        let i: u64 = 0
+        while i < count {
+            let at = set + 2 + i * rec_size
+            if at + rec_size > data.len() { return false }
+            let second = cf_u16(data, at)
+            if second == next_gid {
+                let v1 = cf_read_value(data, at + 2, vf1)
+                let v2 = cf_read_value(data, at + 2 + cf_vr_size(vf1), vf2)
+                cf_apply_value(mut glyphs, idx, v1)
+                cf_apply_value(mut glyphs, idx + 1, v2)
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+    if fmt == 2 {
+        if sub + 16 > data.len() { return false }
+        let cd1 = cf_u16(data, sub + 8)
+        let cd2 = cf_u16(data, sub + 10)
+        let c1_count = cf_u16(data, sub + 12)
+        let c2_count = cf_u16(data, sub + 14)
+        let c1 = if cd1 != 0 { cf_class_get(data, sub + cd1, glyphs[idx].gid) } else { 0 }
+        let c2 = if cd2 != 0 { cf_class_get(data, sub + cd2, next_gid) } else { 0 }
+        if c1 >= c1_count || c2 >= c2_count { return false }
+        let rec_size = cf_vr_size(vf1) + cf_vr_size(vf2)
+        let at = sub + 16 + (c1 * c2_count + c2) * rec_size
+        if at + rec_size > data.len() { return false }
+        let v1 = cf_read_value(data, at, vf1)
+        let v2 = cf_read_value(data, at + cf_vr_size(vf1), vf2)
+        cf_apply_value(mut glyphs, idx, v1)
+        cf_apply_value(mut glyphs, idx + 1, v2)
+        return true
+    }
+    false
+}
+
+priv fn cf_gpos_apply(font: CfFont, mut glyphs: Vec<CfGlyph>, li: u64) fails { MediaError } {
+    let lk = cf_lookup(font, false, li)?
+    if lk.subs.len() == 0 { return }
+    let idx: u64 = 0
+    while idx + 1 < glyphs.len() {
+        let si: u64 = 0
+        while si < lk.subs.len() {
+            if cf_gpos_pair(font, lk.typ, lk.subs[si], mut glyphs, idx)? { break }
+            si += 1
+        }
+        idx += 1
+    }
+}
+
+priv fn cf_shape_line(font: CfFont, line: str) -> Vec<CfGlyph> fails { MediaError } {
+    let glyphs = Vec.with_capacity<CfGlyph>(line.len())
+    for c in line.chars() {
+        let gid = cf_cmap_gid(font.data, font.cmap, c.to_u64())
+        glyphs.push(CfGlyph {
+            gid,
+            xadv: if gid == 0 { 0.0 } else { cf_advance(font, gid) },
+            yadv: 0.0, xoff: 0.0, yoff: 0.0,
+        })
+    }
+    let gi: u64 = 0
+    while gi < font.gsub_lookups.len() {
+        cf_gsub_apply(font, mut glyphs, font.gsub_lookups[gi])?
+        gi += 1
+    }
+    cf_gpos_apply_all(font, mut glyphs)?
+    glyphs
+}
+
+priv fn cf_gpos_apply_all(font: CfFont, mut glyphs: Vec<CfGlyph>) fails { MediaError } {
+    let gi: u64 = 0
+    while gi < font.gpos_lookups.len() {
+        cf_gpos_apply(font, mut glyphs, font.gpos_lookups[gi])?
+        gi += 1
+    }
+}
+
+priv fn cf_num(x: f64) -> str {
+    let r = std.f64.round(x * 10000.0) / 10000.0
+    if r == 0.0 { return "0" }
+    let s = std.text.fmt_f64_fixed(r, 4)
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == 48 { end -= 1 }
+    if end > 0 && s.byte(end - 1) == 46 { end -= 1 }
+    s[0..end].clone()
+}
+
+priv fn cf_push_pt(mut path: std.bytes.Bytes, p: CfPaint, x: f64, y: f64) {
+    path.push_str(cf_num(p.base_x + p.ax * x + p.cx * y))
+    path.push_byte(32)
+    path.push_str(cf_num(p.base_y - p.ay * x - p.dy * y))
+}
+
+priv fn cf_close(mut st: CfDraw, mut path: std.bytes.Bytes) {
+    if st.active {
+        path.push_str("Z")
+        st.active = false
+    }
+}
+
+priv fn cf_move_abs(mut st: CfDraw, mut path: std.bytes.Bytes, x: f64, y: f64) {
+    cf_close(mut st, mut path)
+    st.x = x
+    st.y = y
+    st.active = true
+    path.push_str("M")
+    cf_push_pt(mut path, st.paint, x, y)
+}
+
+priv fn cf_line_rel(mut st: CfDraw, mut path: std.bytes.Bytes, dx: f64, dy: f64) {
+    if !st.active { cf_move_abs(mut st, mut path, st.x, st.y) }
+    st.x += dx
+    st.y += dy
+    path.push_str("L")
+    cf_push_pt(mut path, st.paint, st.x, st.y)
+}
+
+priv fn cf_curve_rel(
+    mut st: CfDraw, mut path: std.bytes.Bytes,
+    dx1: f64, dy1: f64, dx2: f64, dy2: f64, dx3: f64, dy3: f64,
+) {
+    if !st.active { cf_move_abs(mut st, mut path, st.x, st.y) }
+    let x1 = st.x + dx1
+    let y1 = st.y + dy1
+    let x2 = x1 + dx2
+    let y2 = y1 + dy2
+    let x3 = x2 + dx3
+    let y3 = y2 + dy3
+    path.push_str("C")
+    cf_push_pt(mut path, st.paint, x1, y1)
+    path.push_byte(32)
+    cf_push_pt(mut path, st.paint, x2, y2)
+    path.push_byte(32)
+    cf_push_pt(mut path, st.paint, x3, y3)
+    st.x = x3
+    st.y = y3
+}
+
+priv fn cf_take(mut st: CfDraw) -> Vec<f64> {
+    std.mem.take(mut st.stack)
+}
+
+priv fn cf_take_width(mut st: CfDraw, even_odd: bool) -> Vec<f64> {
+    let args = std.mem.take(mut st.stack)
+    if !st.have_width {
+        st.have_width = true
+        let odd = args.len() % 2 == 1
+        if even_odd != odd && args.len() > 0 {
+            return args.slice(1, args.len())
+        }
+    }
+    args
+}
+
+priv fn cf_pop(mut st: CfDraw) -> f64 {
+    st.stack.pop() ?? 0.0
+}
+
+priv fn cf_bias(count: u64) -> i64 {
+    if count < 1240 { 107 } else if count < 33900 { 1131 } else { 32768 }
+}
+
+priv fn cf_cs_num(data: [u8], pos: u64) -> (f64, u64) {
+    let b0 = data[pos].to_u64()
+    if b0 >= 32 && b0 <= 246 { return ((b0.to_i64() - 139).to_f64(), pos + 1) }
+    if b0 >= 247 && b0 <= 250 {
+        let b1 = data[pos + 1].to_u64()
+        return (((b0 - 247) * 256 + b1 + 108).to_f64(), pos + 2)
+    }
+    if b0 >= 251 && b0 <= 254 {
+        let b1 = data[pos + 1].to_u64()
+        return (-(((b0 - 251) * 256 + b1 + 108).to_i64()).to_f64(), pos + 2)
+    }
+    if b0 == 28 {
+        return (cf_s16(std.bytes.load_u16_be(data, pos + 1)).to_f64(), pos + 3)
+    }
+    if b0 == 255 {
+        let v = cf_s32(std.bytes.load_u32_be(data, pos + 1))
+        return (v.to_f64() / 65536.0, pos + 5)
+    }
+    (0.0, pos + 1)
+}
+
+priv fn cf_run_type2(
+    font: CfFont, mut st: CfDraw, mut path: std.bytes.Bytes,
+    start: u64, end: u64, depth: u64,
+) fails { MediaError } {
+    if depth > 32 { fail cf_bad("Type2 subroutine nesting is too deep") }
+    let data = font.data
+    let i = start
+    while i < end && !st.done && i < data.len() {
+        let b0 = data[i].to_u64()
+        if b0 >= 32 || b0 == 28 || b0 == 255 {
+            let (v, next) = cf_cs_num(data, i)
+            st.stack.push(v)
+            i = next
+            continue
+        }
+        if b0 == 12 {
+            if i + 1 >= data.len() { fail cf_bad("Type2 charstring is truncated") }
+            let op = data[i + 1].to_u64()
+            i += 2
+            if op == 34 {
+                let a = cf_take(mut st)
+                if a.len() >= 7 {
+                    cf_curve_rel(mut st, mut path, a[0], 0.0, a[1], a[2], a[3], 0.0)
+                    cf_curve_rel(mut st, mut path, a[4], 0.0, a[5], -a[2], a[6], 0.0)
+                }
+            } else if op == 35 {
+                let a = cf_take(mut st)
+                if a.len() >= 12 {
+                    cf_curve_rel(mut st, mut path, a[0], a[1], a[2], a[3], a[4], a[5])
+                    cf_curve_rel(mut st, mut path, a[6], a[7], a[8], a[9], a[10], a[11])
+                }
+            } else if op == 36 {
+                let a = cf_take(mut st)
+                if a.len() >= 9 {
+                    let dy6 = -(a[1] + a[3] + a[7])
+                    cf_curve_rel(mut st, mut path, a[0], a[1], a[2], a[3], a[4], 0.0)
+                    cf_curve_rel(mut st, mut path, a[5], 0.0, a[6], a[7], a[8], dy6)
+                }
+            } else if op == 37 {
+                let a = cf_take(mut st)
+                if a.len() >= 11 {
+                    let dx = a[0] + a[2] + a[4] + a[6] + a[8]
+                    let dy = a[1] + a[3] + a[5] + a[7] + a[9]
+                    let dx6 = if std.f64.abs(dx) > std.f64.abs(dy) { a[10] } else { -dx }
+                    let dy6 = if std.f64.abs(dx) > std.f64.abs(dy) { -dy } else { a[10] }
+                    cf_curve_rel(mut st, mut path, a[0], a[1], a[2], a[3], a[4], a[5])
+                    cf_curve_rel(mut st, mut path, a[6], a[7], a[8], a[9], dx6, dy6)
+                }
+            } else if op == 0 {
+                // dotsection: obsolete, no outline effect
+            } else if op == 3 {
+                let b = cf_pop(mut st)
+                let a = cf_pop(mut st)
+                if a != 0.0 && b != 0.0 { st.stack.push(1.0) } else { st.stack.push(0.0) }
+            } else if op == 4 {
+                let b = cf_pop(mut st)
+                let a = cf_pop(mut st)
+                if a != 0.0 || b != 0.0 { st.stack.push(1.0) } else { st.stack.push(0.0) }
+            } else if op == 5 {
+                let a = cf_pop(mut st)
+                if a == 0.0 { st.stack.push(1.0) } else { st.stack.push(0.0) }
+            } else if op == 9 {
+                st.stack.push(std.f64.abs(cf_pop(mut st)))
+            } else if op == 10 {
+                let b = cf_pop(mut st)
+                let a = cf_pop(mut st)
+                st.stack.push(a + b)
+            } else if op == 11 {
+                let b = cf_pop(mut st)
+                let a = cf_pop(mut st)
+                st.stack.push(a - b)
+            } else if op == 12 {
+                let b = cf_pop(mut st)
+                let a = cf_pop(mut st)
+                if b == 0.0 { fail cf_bad("Type2 division by zero") }
+                st.stack.push(a / b)
+            } else if op == 14 {
+                st.stack.push(-cf_pop(mut st))
+            } else if op == 15 {
+                let b = cf_pop(mut st)
+                let a = cf_pop(mut st)
+                if a == b { st.stack.push(1.0) } else { st.stack.push(0.0) }
+            } else if op == 18 {
+                let _ = cf_pop(mut st)
+            } else if op == 20 {
+                let _ = cf_pop(mut st)
+                let _ = cf_pop(mut st)
+            } else if op == 21 {
+                let _ = cf_pop(mut st)
+                st.stack.push(0.0)
+            } else if op == 22 {
+                let v2 = cf_pop(mut st)
+                let v1 = cf_pop(mut st)
+                let s2 = cf_pop(mut st)
+                let s1 = cf_pop(mut st)
+                let cond = cf_pop(mut st)
+                if cond <= v1 { st.stack.push(s1) } else { st.stack.push(s2) }
+                let _ = v2
+            } else if op == 23 {
+                st.stack.push(0.5)
+            } else if op == 24 {
+                let b = cf_pop(mut st)
+                let a = cf_pop(mut st)
+                st.stack.push(a * b)
+            } else if op == 26 {
+                st.stack.push(std.f64.sqrt(cf_pop(mut st)))
+            } else if op == 27 {
+                let a = cf_pop(mut st)
+                st.stack.push(a)
+                st.stack.push(a)
+            } else if op == 28 {
+                let b = cf_pop(mut st)
+                let a = cf_pop(mut st)
+                st.stack.push(b)
+                st.stack.push(a)
+            } else if op == 29 {
+                let idx = cf_pop(mut st).to_u64()
+                if idx < st.stack.len() {
+                    let v = st.stack[st.stack.len() - 1 - idx]
+                    st.stack.push(v)
+                } else {
+                    st.stack.push(0.0)
+                }
+            } else if op == 30 {
+                let j = cf_pop(mut st).to_i64()
+                let n = cf_pop(mut st).to_i64()
+                if n > 0 && n.to_u64() <= st.stack.len() && j != 0 {
+                    let nl = n.to_u64()
+                    let base = st.stack.len() - nl
+                    let tmp = Vec.with_capacity<f64>(nl)
+                    let k: u64 = 0
+                    while k < nl {
+                        let src = ((k.to_i64() - j) % n + n) % n
+                        tmp.push(st.stack[base + src.to_u64()])
+                        k += 1
+                    }
+                    k = 0
+                    while k < nl {
+                        st.stack[base + k] = tmp[k]
+                        k += 1
+                    }
+                }
+            } else {
+                fail cf_bad("Unsupported Type2 escape operator")
+            }
+            continue
+        }
+        i += 1
+        if b0 == 1 || b0 == 3 || b0 == 18 || b0 == 23 {
+            let a = cf_take_width(mut st, false)
+            st.nstems += a.len() / 2
+        } else if b0 == 19 || b0 == 20 {
+            let a = cf_take_width(mut st, false)
+            st.nstems += a.len() / 2
+            let mask = (st.nstems + 7) / 8
+            i += mask
+        } else if b0 == 21 {
+            let a = cf_take_width(mut st, false)
+            if a.len() >= 2 {
+                cf_move_abs(mut st, mut path, st.x + a[a.len() - 2], st.y + a[a.len() - 1])
+            }
+        } else if b0 == 22 {
+            let a = cf_take_width(mut st, true)
+            if a.len() >= 1 { cf_move_abs(mut st, mut path, st.x + a[a.len() - 1], st.y) }
+        } else if b0 == 4 {
+            let a = cf_take_width(mut st, true)
+            if a.len() >= 1 { cf_move_abs(mut st, mut path, st.x, st.y + a[a.len() - 1]) }
+        } else if b0 == 5 {
+            let a = cf_take(mut st)
+            let k: u64 = 0
+            while k + 2 <= a.len() {
+                cf_line_rel(mut st, mut path, a[k], a[k + 1])
+                k += 2
+            }
+        } else if b0 == 6 || b0 == 7 {
+            let a = cf_take(mut st)
+            let horiz = b0 == 6
+            let h = horiz
+            let k: u64 = 0
+            while k < a.len() {
+                if h { cf_line_rel(mut st, mut path, a[k], 0.0) } else { cf_line_rel(mut st, mut path, 0.0, a[k]) }
+                h = !h
+                k += 1
+            }
+        } else if b0 == 8 {
+            let a = cf_take(mut st)
+            let k: u64 = 0
+            while k + 6 <= a.len() {
+                cf_curve_rel(mut st, mut path, a[k], a[k + 1], a[k + 2], a[k + 3], a[k + 4], a[k + 5])
+                k += 6
+            }
+        } else if b0 == 24 {
+            let a = cf_take(mut st)
+            let k: u64 = 0
+            while k + 2 <= a.len() {
+                if a.len() - k == 2 {
+                    cf_line_rel(mut st, mut path, a[k], a[k + 1])
+                    k += 2
+                    break
+                }
+                if k + 6 > a.len() { break }
+                cf_curve_rel(mut st, mut path, a[k], a[k + 1], a[k + 2], a[k + 3], a[k + 4], a[k + 5])
+                k += 6
+            }
+        } else if b0 == 25 {
+            let a = cf_take(mut st)
+            let k: u64 = 0
+            while k + 6 < a.len() {
+                cf_line_rel(mut st, mut path, a[k], a[k + 1])
+                k += 2
+            }
+            if a.len() >= 6 {
+                let b = a.len() - 6
+                cf_curve_rel(mut st, mut path, a[b], a[b + 1], a[b + 2], a[b + 3], a[b + 4], a[b + 5])
+            }
+        } else if b0 == 26 {
+            let a = cf_take(mut st)
+            let p: u64 = 0
+            let dx1 = if a.len() % 2 == 1 { let v = a[0]; p = 1; v } else { 0.0 }
+            let mut_dx = dx1
+            while p + 4 <= a.len() {
+                cf_curve_rel(mut st, mut path, mut_dx, a[p], a[p + 1], a[p + 2], 0.0, a[p + 3])
+                mut_dx = 0.0
+                p += 4
+            }
+        } else if b0 == 27 {
+            let a = cf_take(mut st)
+            let p: u64 = 0
+            let dy1 = if a.len() % 2 == 1 { let v = a[0]; p = 1; v } else { 0.0 }
+            let mut_dy = dy1
+            while p + 4 <= a.len() {
+                cf_curve_rel(mut st, mut path, a[p], mut_dy, a[p + 1], a[p + 2], a[p + 3], 0.0)
+                mut_dy = 0.0
+                p += 4
+            }
+        } else if b0 == 30 || b0 == 31 {
+            let a = cf_take(mut st)
+            let p: u64 = 0
+            let vertical = b0 == 30
+            let vstart = vertical
+            while p + 4 <= a.len() {
+                let is_v = if vstart { ((p / 4) % 2) == 0 } else { ((p / 4) % 2) == 1 }
+                if is_v {
+                    let dya = a[p]
+                    let dxb = a[p + 1]
+                    let dyb = a[p + 2]
+                    let dxc = a[p + 3]
+                    p += 4
+                    let dyc = if a.len() - p == 1 { let v = a[p]; p += 1; v } else { 0.0 }
+                    cf_curve_rel(mut st, mut path, 0.0, dya, dxb, dyb, dxc, dyc)
+                } else {
+                    let dxa = a[p]
+                    let dxb = a[p + 1]
+                    let dyb = a[p + 2]
+                    let dyc = a[p + 3]
+                    p += 4
+                    let dxc = if a.len() - p == 1 { let v = a[p]; p += 1; v } else { 0.0 }
+                    cf_curve_rel(mut st, mut path, dxa, 0.0, dxb, dyb, dxc, dyc)
+                }
+            }
+        } else if b0 == 10 {
+            let idx = cf_pop(mut st).to_i64() + cf_bias(font.local_subrs.count)
+            if idx >= 0 && idx.to_u64() < font.local_subrs.count {
+                let sp = cf_index_span(data, font.local_subrs, idx.to_u64())?
+                cf_run_type2(font, mut st, mut path, sp.start, sp.end, depth + 1)?
+            }
+        } else if b0 == 29 {
+            let idx = cf_pop(mut st).to_i64() + cf_bias(font.global_subrs.count)
+            if idx >= 0 && idx.to_u64() < font.global_subrs.count {
+                let sp = cf_index_span(data, font.global_subrs, idx.to_u64())?
+                cf_run_type2(font, mut st, mut path, sp.start, sp.end, depth + 1)?
+            }
+        } else if b0 == 11 {
+            return
+        } else if b0 == 14 {
+            cf_close(mut st, mut path)
+            cf_take_width(mut st, false)
+            st.done = true
+            return
+        } else {
+            fail cf_bad("Unsupported Type2 operator")
+        }
+    }
+}
+
+priv fn cf_glyph_path(
+    font: CfFont, gid: u64, paint: CfPaint, mut path: std.bytes.Bytes,
+) fails { MediaError } {
+    if gid == 0 || gid >= font.num_glyphs { return }
+    let span = cf_index_span(font.data, font.charstrings, gid)?
+    if span.end <= span.start { return }
+    let st = CfDraw {
+        stack: Vec.with_capacity<f64>(48), x: 0.0, y: 0.0, have_width: false,
+        nstems: 0, active: false, done: false, paint,
+    }
+    cf_run_type2(font, mut st, mut path, span.start, span.end, 0)?
+    cf_close(mut st, mut path)
+}
+
+// Lay out every line of `text` into one SVG path in canvas pixels.
+priv fn cf_caption_path(font: CfFont, text: str, size: f64, width: f64, height: f64) -> str fails { MediaError } {
+    let path = std.bytes.Bytes.with_capacity(text.len() * 640)
+    let lines = text.split("\n")
+    let n = lines.len().to_f64()
+    let m = font.matrix
+    let i: u64 = 0
+    while i < lines.len() {
+        let glyphs = cf_shape_line(font, lines[i].clone())?
+        let total: f64 = 0.0
+        let gi: u64 = 0
+        while gi < glyphs.len() {
+            total += glyphs[gi].xadv
+            gi += 1
+        }
+        let ybase = height / 2.0 + size * (0.36 + 1.25 * (i.to_f64() - (n - 1.0) / 2.0))
+        let pen: f64 = -total / 2.0
+        gi = 0
+        while gi < glyphs.len() {
+            let g = glyphs[gi]
+            if g.gid != 0 {
+                let tx = pen + g.xoff
+                let ty = g.yoff
+                let paint = CfPaint {
+                    ax: m[0] * size,
+                    cx: m[2] * size,
+                    ay: m[1] * size,
+                    dy: m[3] * size,
+                    base_x: width / 2.0 + (m[0] * tx + m[2] * ty + m[4]) * size,
+                    base_y: ybase - (m[1] * tx + m[3] * ty + m[5]) * size,
+                }
+                cf_glyph_path(font, g.gid, paint, mut path)?
+            }
+            pen += g.xadv
+            gi += 1
+        }
+        i += 1
+    }
+    path.to_str() ?? ""
+}
+
+/// Locate and verify the bundled Pretendard Bold without installed fonts or
+/// network access. A `.app` bundle uses its own Resources/samples; a dev binary
+/// or checkout walks up to `samples/`. Missing or altered bytes are unavailable.
+pub fn caption_font_bytes() -> Vec<u8> needs { std.sys.Fs, std.sys.Process } fails { MediaError } {
+    let exe = std.sys.Process.self_path() ?? ""
+    let root = match try sample_root_or_fail(exe) {
+        .Ok(v) => v,
+        .Err(_) => fail MediaError.ToolUnavailable { tool: CF_FONT_TOOL },
+    }
+    match try read_pinned_asset(root, CF_FONT_REL) {
+        .Ok(bytes) => bytes,
+        .Err(_) => fail MediaError.ToolUnavailable { tool: CF_FONT_TOOL },
+    }
+}
+
+priv fn cf_load() -> CfFont needs { std.sys.Fs, std.sys.Process } fails { MediaError } {
+    cf_parse_font(move caption_font_bytes()?)?
+}
+
+/// The latest raster layout revision, mixed into cache keys.
+pub const CAPTION_RASTER_REVISION: str = "1"

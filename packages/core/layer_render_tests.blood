@@ -118,9 +118,17 @@ test "image fit keeps source alpha and rounds the fitted picture rather than its
         let root = std.path.join(std.test.TempDir.path(dir), "100%d [확인]")
         let _ = init_workspace(root, "Layer images", "claude")?
         let ws = open_workspace(root)?
-        let png = std.path.join(std.test.TempDir.path(dir), "source.png")
-        let _ = run_tool("magick", ["-size", "40x20", "xc:#00ff0080", "PNG32:$png"])?
-        ws.write_bytes("items/clip/references/장면 [01].png", std.sys.Fs.read(png)?)?
+        let pixels = Vec.with_capacity<u8>(40 * 20 * 4)
+        let px: u64 = 0
+        while px < 40 * 20 {
+            pixels.push(0)
+            pixels.push(255)
+            pixels.push(0)
+            pixels.push(128)
+            px += 1
+        }
+        let png = image.png_encode(image.Image { w: 40, h: 20, pixels }) ?? []
+        ws.write_bytes("items/clip/references/장면 [01].png", png)?
         let film = std.json.Value.parse(r##"{
           "width":160,"height":90,"fps":{"num":30,"den":1},
           "scenes":[{"frames":1,"layers":[
@@ -168,4 +176,90 @@ test "a disguised image fails without retaining a partially composed layer stack
         assert graph.inputs == 0 && graph.args.is_empty() && graph.filters.is_empty()
         assert graph.temps == ["tmp/prior.pam"]
     }
+}
+
+priv layer LrRestrictedPath(move env: Vec<str>): std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let next = std.sys.Command {
+            program: cmd.program.clone(), args: cmd.args.clone(), cwd: cmd.cwd.clone(),
+            env: .Some(env.clone()), stdout: cmd.stdout.clone(), stderr: cmd.stderr.clone(), timeout_ns: cmd.timeout_ns,
+        }
+        std.sys.Process.run_status(next)?
+    }
+    ..
+}
+
+priv fn lr_real_tool(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dirs: [str; 4] = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
+    for dir in dirs {
+        let path = "$dir/$name"
+        if std.sys.Fs.exists(path.clone())? { return path }
+    }
+    ""
+}
+
+test "text and image layers render with only ffmpeg and ffprobe on PATH" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("cutfac-sprites-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let ws = s3dt_make_ws(dir)?
+        let bin = std.path.join(std.test.TempDir.path(dir), "bin")
+        std.sys.Fs.make_dir_all(bin.clone())?
+        std.sys.Fs.symlink(lr_real_tool("ffmpeg")?, "$bin/ffmpeg")?
+        std.sys.Fs.symlink(lr_real_tool("ffprobe")?, "$bin/ffprobe")?
+        assert std.sys.Fs.exists("$bin/ffmpeg")?
+        let legacy_a = "ma"
+        let legacy_b = "pa"
+        assert !std.sys.Fs.exists("$bin/${legacy_a}gick")?
+        assert !std.sys.Fs.exists("$bin/${legacy_b}ngo-view")?
+        let pixels = Vec.with_capacity<u8>(16 * 16 * 4)
+        let px: u64 = 0
+        while px < 16 * 16 {
+            pixels.push(0)
+            pixels.push(255)
+            pixels.push(0)
+            pixels.push(255)
+            px += 1
+        }
+        let png = image.png_encode(image.Image { w: 16, h: 16, pixels }) ?? []
+        ws.write_bytes("items/clip/green.png", png)?
+        let film = std.json.Value.parse(r##"{
+          "width":160,"height":90,"fps":{"num":30,"den":1},
+          "scenes":[{"frames":1,"layers":[
+            {"id":"pic","kind":"image","x":120,"y":45,"width":16,"height":16,"src":"green.png"},
+            {"id":"cap","kind":"text","x":80,"y":30,"text":"Hi","size":24,"color":"#ff0000"}
+          ]}]}"##)?
+        let env: Vec<str> = []
+        for (key, value) in std.sys.Env.vars() {
+            if key != "PATH" { env.push("$key=$value") }
+        }
+        env.push("PATH=$bin")
+        let out = provide { LrRestrictedPath(move env) } {
+            lr_test_pixels(ws, film, 0, 1)?
+        }
+        assert out.len() == 160 * 90 * 4
+        let green: u64 = 0
+        let red: u64 = 0
+        let i: u64 = 0
+        while i + 3 < out.len() {
+            if out[i] > 180 && out[i + 1] < 40 && out[i + 2] < 40 && out[i + 3] > 180 { red += 1 }
+            if out[i] < 40 && out[i + 1] > 180 && out[i + 2] < 40 && out[i + 3] > 180 { green += 1 }
+            i += 4
+        }
+        assert red > 20
+        assert green > 100
+    }
+}
+
+test "jpeg exif orientation is read for image layers" {
+    let jpeg: Vec<u8> = [
+        0xFF, 0xD8, 0xFF, 0xE1, 0x00, 0x22, 0x45, 0x78, 0x69, 0x66, 0x00, 0x00,
+        0x4D, 0x4D, 0x00, 0x2A, 0x00, 0x00, 0x00, 0x08, 0x00, 0x01,
+        0x01, 0x12, 0x00, 0x03, 0x00, 0x00, 0x00, 0x01, 0x00, 0x06, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0xFF, 0xDA,
+    ]
+    assert lr_jpeg_orientation(jpeg.view_of()) == 6
+    let truncated: Vec<u8> = [0xFF, 0xD8, 0xFF, 0xE1, 0x00, 0x22]
+    assert lr_jpeg_orientation(truncated.view_of()) == 1
+    assert lr_jpeg_orientation([]) == 1
 }

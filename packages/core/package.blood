@@ -3,5 +3,7 @@ Package {
     version: "2.0.0"
     deps: [
         Dep { name: "yaml", source: .Blood }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "svg", source: .Blood }
     ]
 }

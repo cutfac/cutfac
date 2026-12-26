@@ -1,0 +1,150 @@
+namespace cutfac.core
+
+priv fn crt_max_alpha(bitmap: CaptionBitmap) -> u64 {
+    let best: u64 = 0
+    let i: u64 = 3
+    while i < bitmap.rgba.len() {
+        let a = bitmap.rgba[i].to_u64()
+        if a > best { best = a }
+        i += 4
+    }
+    best
+}
+
+priv fn crt_png_dims(bytes: [u8]) -> Option<(u64, u64)> {
+    if bytes.len() < 33 || bytes[0] != 137 || bytes[1] != 80 || bytes[2] != 78 || bytes[3] != 71 ||
+        bytes[4] != 13 || bytes[5] != 10 || bytes[6] != 26 || bytes[7] != 10 {
+        return .None
+    }
+    let w = bytes[16].to_u64() * 16_777_216 + bytes[17].to_u64() * 65_536 +
+        bytes[18].to_u64() * 256 + bytes[19].to_u64()
+    let h = bytes[20].to_u64() * 16_777_216 + bytes[21].to_u64() * 65_536 +
+        bytes[22].to_u64() * 256 + bytes[23].to_u64()
+    .Some((w, h))
+}
+
+test "caption height matches main's textHeight for single and multiple lines" {
+    assert caption_bitmap_height("hello", 24) == 42
+    assert caption_bitmap_height("Hello\nworld", 24) == 72
+    assert caption_bitmap_height("아침 커피 20초", 77) == 136
+    assert caption_bitmap_height("first\nsecond\nthird", 48) == 204
+    assert caption_bitmap_height("a\nb\nc\nd\ne", 512) == 3456
+    assert caption_bitmap_height("x", 160) == 280
+}
+
+test "caption bitmap rasterizes bundled Pretendard glyphs in the requested color" {
+    provide { std.sys.Host } {
+        let text = "아침 커피 20초"
+        let bitmap = caption_bitmap(text, 77, "#ff3366", 1080)?
+        assert bitmap.width == 1080
+        assert bitmap.height == caption_bitmap_height(text, 77)
+        assert bitmap.rgba.len() == 1080 * 136 * 4
+        let opaque: u64 = 0
+        let colored: u64 = 0
+        let i: u64 = 0
+        while i + 3 < bitmap.rgba.len() {
+            if bitmap.rgba[i + 3] == 255 {
+                opaque += 1
+                if bitmap.rgba[i] == 255 && bitmap.rgba[i + 1] == 51 && bitmap.rgba[i + 2] == 102 {
+                    colored += 1
+                }
+            }
+            i += 4
+        }
+        assert opaque > 2000
+        assert opaque == colored
+        // The corners stay transparent.
+        assert bitmap.rgba[3] == 0 && bitmap.rgba[bitmap.rgba.len() - 1] == 0
+    }
+}
+
+test "caption shaping matches resvg's resized Latin punctuation and ligatures" {
+    provide { std.sys.Host } {
+        let bitmap = caption_bitmap("Hello, World! AVATAR To. 0:05 -> 10x20", 24, "#ffffff", 1080)?
+        assert bitmap.width == 1080 && bitmap.height == 42
+        let ink = crt_max_alpha(bitmap)
+        assert ink == 255
+        let lit: u64 = 0
+        let i: u64 = 3
+        while i < bitmap.rgba.len() {
+            if bitmap.rgba[i] > 127 { lit += 1 }
+            i += 4
+        }
+        // The arrow ligature and contextual colon/digit alternates keep the line compact.
+        assert lit > 1500 && lit < 6000
+    }
+}
+
+test "missing glyphs draw nothing and do not fail caption export" {
+    provide { std.sys.Host } {
+        let bitmap = caption_bitmap("中", 24, "#ffffff", 320)?
+        assert bitmap.width == 320 && bitmap.height == 42
+        assert crt_max_alpha(bitmap) == 0
+    }
+}
+
+test "caption png encodes the straight RGBA bitmap with its dimensions and color" {
+    provide { std.sys.Host } {
+        let bitmap = caption_bitmap("A", 160, "#00ffaa", 320)?
+        let before = crt_max_alpha(bitmap)
+        let png = caption_png(bitmap)?
+        assert png.len() > 33
+        assert crt_png_dims(png.view_of()) == .Some((320, 280))
+        let decoded = match try image.decode(png.view_of(), image.Caps.default()) {
+            .Ok(img) => img,
+            .Err(_) => fail MediaError.ParseFailed { message: "Caption PNG did not decode" },
+        }
+        assert decoded.w.to_u64() == 320 && decoded.h.to_u64() == 280
+        let alpha: u64 = 0
+        let green: u64 = 0
+        let i: u64 = 0
+        while i + 3 < decoded.pixels.len() {
+            if decoded.pixels[i + 3] == 255 {
+                alpha += 1
+                if decoded.pixels[i] == 0 && decoded.pixels[i + 1] == 255 && decoded.pixels[i + 2] == 170 {
+                    green += 1
+                }
+            }
+            i += 4
+        }
+        assert alpha > 500
+        assert alpha == green
+        assert before == 255
+    }
+}
+
+test "caption rejects invalid colors and oversized surfaces" {
+    provide { std.sys.Host } {
+        let bad_color = try {
+            let _ = caption_bitmap("hi", 24, "red", 320)?
+            false
+        } catch {
+            MediaError.ParseFailed { .. } => true
+            MediaError.ToolUnavailable { .. } => false
+            MediaError.CommandFailed { .. } => false
+        }
+        assert bad_color
+        let huge = try {
+            let _ = caption_bitmap("a\nb\nc\nd\ne\nf\ng", 512, "#ffffff", 4096)?
+            false
+        } catch {
+            MediaError.ParseFailed { .. } => true
+            MediaError.ToolUnavailable { .. } => false
+            MediaError.CommandFailed { .. } => false
+        }
+        assert huge
+    }
+}
+
+test "caption fingerprint hashes the pinned font and raster revision" {
+    provide { std.sys.Host } {
+        let fingerprint = layer_text_fingerprint()?
+        let again = layer_text_fingerprint()?
+        assert fingerprint == again
+        let font = caption_font_bytes()?
+        assert font.len() == 1576660
+        let digest = std.enc.hex_32(std.crypto.sha256(font.view_of()))
+        assert fingerprint == "$digest:${CAPTION_RASTER_REVISION}"
+        assert CAPTION_RASTER_REVISION == "1"
+    }
+}

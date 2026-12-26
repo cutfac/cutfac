@@ -37,36 +37,11 @@ priv fn lr_reserve(ws: Workspace, graph: RenderGraph, additional: u64)
     if additional > remaining { fail lr_bad("Render exceeds the layer scratch budget") }
 }
 
-priv fn lr_magick(out: LrFile, args: Vec<str>) needs { std.sys.Process } fails { MediaError } {
-    let cmd = std.sys.command("magick")
-    std.sys.in_dir(mut cmd, out.dir)
-    let limits: [str] = [
-        "-limit", "thread", "2", "-limit", "memory", "512MiB", "-limit", "map", "0",
-        "-limit", "disk", "0", "-limit", "width", "32768", "-limit", "height", "32768",
-    ]
-    for arg in limits { std.sys.arg(mut cmd, arg) }
-    for arg in args { std.sys.arg(mut cmd, arg) }
-    std.sys.arg(mut cmd, "-strip")
-    std.sys.arg(mut cmd, "PNG32:${out.leaf}")
-    std.sys.timeout(mut cmd, 60_000_000_000)
-    try {
-        let _ = std.sys.Process.run(cmd)?
-    } catch {
-        std.sys.IoError { kind, .. } => {
-            if kind == .NotFound { fail MediaError.ToolUnavailable { tool: "magick" } }
-            fail MediaError.CommandFailed { tool: "magick", message: kind.message() }
-        }
-        std.sys.Nonzero { output } => {
-            fail MediaError.CommandFailed { tool: "magick", message: output.stderr.clone() }
-        }
-    }
-}
-
-priv const LR_TEXT_FONT: str = "Pretendard,Noto Sans CJK KR,Apple SD Gothic Neo Bold"
-
-fn layer_text_fingerprint() -> str needs { std.sys.Process } fails { MediaError } {
-    let version = run_tool("pango-view", ["--version"])?
-    film_rev_sha256_text("$LR_TEXT_FONT\n${version.stdout}")
+priv fn lr_pam(out: LrFile, ws: Workspace, width: u64, height: u64, rgba: Vec<u8>) needs { std.sys.Fs } fails { WorkspaceError } {
+    let bytes = std.bytes.Bytes.with_capacity(rgba.len() + 128)
+    bytes.push_str("P7\nWIDTH $width\nHEIGHT $height\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n")
+    bytes.push_bytes(rgba.view_of())
+    ws.write_bytes(out.rel, std.bytes.Bytes.into_vec(move bytes))?
 }
 
 priv fn lr_text(
@@ -75,8 +50,9 @@ priv fn lr_text(
     let text = fm_get_str(layer, "text") ?? ""
     let size = fm_get_u64(layer, "size") ?? 0
     let color = fm_get_str(layer, "color") ?? ""
+    if !fv_color_ok(color) { fail lr_bad("Invalid layer color") }
     // Do not introduce wrapping or ellipses: long lines are centre-clipped on
-    // the canvas-wide text surface. Bound the *unclipped* Cairo allocation.
+    // the canvas-wide text surface. Bound the unclipped raster allocation.
     let longest: u64 = 0
     let count: u64 = 0
     for c in text.chars() {
@@ -88,27 +64,12 @@ priv fn lr_text(
         fail lr_bad("Caption exceeds the text raster budget")
     }
     lr_reserve(ws, graph, (estimated + s.w) * s.h * 5 + 1_048_576)?
-    let tight = lr_temp(ws, mut graph, ".png")?
-    let layout = lr_temp(ws, mut graph, ".json")?
-    let args: Vec<str> = [
-        "--no-display", "--pixels", "--margin=0", "--background=transparent",
-        "--foreground=$color", "--language=ko", "--align=center", "--line-spacing=0.9",
-        "--font=$LR_TEXT_FONT $size",
-        "--text=$text", "--output=${tight.full}", "--serialize-to=${layout.full}",
-    ]
-    let _ = run_tool("pango-view", args)?
-    let json = ws.read_text(layout.rel)?
-    let unknown = try {
-        std.json.Cursor.new(json).field("output")?.field("unknown-glyphs")?.as_u64()?
-    } catch {
-        _ => fail lr_bad("Could not verify caption glyph coverage")
+    let bitmap = caption_bitmap(text, size, color, s.w)?
+    if bitmap.width != s.w || bitmap.height != s.h {
+        fail lr_bad("Caption raster dimensions are wrong")
     }
-    if unknown != 0 { fail lr_bad("Installed fonts lack $unknown caption glyphs") }
-    let out = lr_temp(ws, mut graph, ".png")?
-    lr_magick(out, [
-        "PNG:${tight.leaf}", "-background", "none", "-gravity", "center",
-        "-extent", "${s.w}x${s.h}", "+repage",
-    ])?
+    let out = lr_temp(ws, mut graph, ".pam")?
+    lr_pam(out, ws, s.w, s.h, bitmap.rgba)?
     out.full
 }
 
@@ -124,6 +85,194 @@ priv fn lr_png_animated(bytes: [u8]) -> bool {
             bytes[i + 2].to_u64() * 256 + bytes[i + 3].to_u64()
     }
     false
+}
+
+priv fn lr_u16_at(data: [u8], at: u64, little: bool) -> u64 {
+    if little {
+        data[at].to_u64() + data[at + 1].to_u64() * 256
+    } else {
+        data[at].to_u64() * 256 + data[at + 1].to_u64()
+    }
+}
+
+priv fn lr_u32_at(data: [u8], at: u64, little: bool) -> u64 {
+    if little {
+        data[at].to_u64() + data[at + 1].to_u64() * 256 + data[at + 2].to_u64() * 65_536 +
+            data[at + 3].to_u64() * 16_777_216
+    } else {
+        data[at].to_u64() * 16_777_216 + data[at + 1].to_u64() * 65_536 +
+            data[at + 2].to_u64() * 256 + data[at + 3].to_u64()
+    }
+}
+
+// ImageMagick's -auto-orient reads the JPEG EXIF orientation tag (0x0112).
+priv fn lr_jpeg_orientation(bytes: [u8]) -> u64 {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 { return 1 }
+    let pos: u64 = 2
+    while pos + 2 <= bytes.len() {
+        if bytes[pos] != 0xFF {
+            pos += 1
+            continue
+        }
+        while pos < bytes.len() && bytes[pos] == 0xFF { pos += 1 }
+        if pos >= bytes.len() { break }
+        let marker = bytes[pos].to_u64()
+        pos += 1
+        if marker == 0xD9 || marker == 0xDA { break }
+        if marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7) { continue }
+        if pos + 2 > bytes.len() { break }
+        let len = lr_u16_at(bytes, pos, false)
+        if len < 2 || pos + len > bytes.len() { break }
+        if marker == 0xE1 && len >= 16 {
+            let d = pos + 2
+            let sig = bytes[d] == 69 && bytes[d + 1] == 120 && bytes[d + 2] == 105 &&
+                bytes[d + 3] == 102 && bytes[d + 4] == 0 && bytes[d + 5] == 0
+            if sig {
+                let tiff = d + 6
+                if tiff + 8 <= bytes.len() {
+                    let little = bytes[tiff] == 73 && bytes[tiff + 1] == 73
+                    let big = bytes[tiff] == 77 && bytes[tiff + 1] == 77
+                    if (little || big) && lr_u16_at(bytes, tiff + 2, little) == 42 {
+                        let ifd = tiff + lr_u32_at(bytes, tiff + 4, little)
+                        if ifd + 2 <= bytes.len() {
+                            let count = lr_u16_at(bytes, ifd, little)
+                            let e: u64 = 0
+                            while e < count {
+                                let ep = ifd + 2 + e * 12
+                                if ep + 12 > bytes.len() { break }
+                                if lr_u16_at(bytes, ep, little) == 0x0112 {
+                                    if lr_u16_at(bytes, ep + 2, little) == 3 &&
+                                        lr_u32_at(bytes, ep + 4, little) >= 1 {
+                                        let v = lr_u16_at(bytes, ep + 8, little)
+                                        if v >= 1 && v <= 8 { return v }
+                                    }
+                                    return 1
+                                }
+                                e += 1
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        pos += len
+    }
+    1
+}
+
+priv fn lr_orient(img: image.Image, orientation: u64) -> image.Image {
+    if orientation <= 1 || orientation > 8 { return image.Image { w: img.w, h: img.h, pixels: img.pixels.clone() } }
+    let w = img.w.to_u64()
+    let h = img.h.to_u64()
+    let swap = orientation >= 5
+    let dw = if swap { h } else { w }
+    let dh = if swap { w } else { h }
+    let buf = std.bytes.Bytes.zeroed(dw * dh * 4)
+    let dst = buf.slice_mut(0, dw * dh * 4)
+    let src = img.pixels.view_of()
+    let y: u64 = 0
+    while y < dh {
+        let x: u64 = 0
+        while x < dw {
+            let sx = match orientation {
+                2 => w - 1 - x
+                3 => w - 1 - x
+                5 => y
+                6 => y
+                7 => w - 1 - y
+                8 => w - 1 - y
+                _ => x
+            }
+            let sy = match orientation {
+                3 => h - 1 - y
+                4 => h - 1 - y
+                5 => x
+                6 => h - 1 - x
+                7 => h - 1 - x
+                8 => x
+                _ => y
+            }
+            let si = (sy * w + sx) * 4
+            let di = (y * dw + x) * 4
+            dst[di] = src[si]
+            dst[di + 1] = src[si + 1]
+            dst[di + 2] = src[si + 2]
+            dst[di + 3] = src[si + 3]
+            x += 1
+        }
+        y += 1
+    }
+    image.Image { w: dw.to_u32(), h: dh.to_u32(), pixels: std.bytes.Bytes.into_vec(move buf) }
+}
+
+priv fn lr_resample(src: image.Image, w: u64, h: u64) -> image.Image fails { MediaError } {
+    if w == 0 || h == 0 { fail lr_bad("Layer image has an empty target size") }
+    match try image.resample(src, w.to_u32(), h.to_u32(), .Lanczos) {
+        .Ok(v) => v,
+        .Err(_) => fail lr_bad("Could not resize the layer image"),
+    }
+}
+
+priv fn lr_fit_dims(iw: u64, ih: u64, tw: u64, th: u64, cover: bool) -> (u64, u64) {
+    let a = tw.to_f64() / iw.to_f64()
+    let b = th.to_f64() / ih.to_f64()
+    let scale = if cover { std.f64.max(a, b) } else { std.f64.min(a, b) }
+    let fw = std.f64.round(iw.to_f64() * scale).to_u64()
+    let fh = std.f64.round(ih.to_f64() * scale).to_u64()
+    if cover {
+        (s3d_max_u64(fw, tw), s3d_max_u64(fh, th))
+    } else {
+        (std.f64.max(1.0, std.f64.min(fw.to_f64(), tw.to_f64())).to_u64(),
+         std.f64.max(1.0, std.f64.min(fh.to_f64(), th.to_f64())).to_u64())
+    }
+}
+
+priv fn lr_round_mask(mut pixels: Vec<u8>, w: u64, h: u64, radius: f64) {
+    if radius <= 0.0 || w == 0 || h == 0 { return }
+    let hw = w.to_f64() * 0.5
+    let hh = h.to_f64() * 0.5
+    let r = std.f64.min(radius, std.f64.min(hw, hh))
+    let y: u64 = 0
+    while y < h {
+        let py = y.to_f64() + 0.5 - hh
+        let x: u64 = 0
+        while x < w {
+            let px = x.to_f64() + 0.5 - hw
+            let cov = lr_cover(lr_distance(px, py, hw, hh, r))
+            if cov < 1.0 {
+                let at = (y * w + x) * 4 + 3
+                pixels[at] = lr_byte(pixels[at].to_f64() * cov)
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+priv fn lr_blit_into(mut dst: Vec<u8>, dw: u64, dh: u64, src: image.Image, left: i64, top: i64) {
+    let sw = src.w.to_u64()
+    let sh = src.h.to_u64()
+    let sp = src.pixels.view_of()
+    let y: u64 = 0
+    while y < sh {
+        let dy = top + y.to_i64()
+        if dy >= 0 && dy < dh.to_i64() {
+            let x: u64 = 0
+            while x < sw {
+                let dx = left + x.to_i64()
+                if dx >= 0 && dx < dw.to_i64() {
+                    let si = (y * sw + x) * 4
+                    let di = (dy.to_u64() * dw + dx.to_u64()) * 4
+                    dst[di] = sp[si]
+                    dst[di + 1] = sp[si + 1]
+                    dst[di + 2] = sp[si + 2]
+                    dst[di + 3] = sp[si + 3]
+                }
+                x += 1
+            }
+        }
+        y += 1
+    }
 }
 
 priv fn lr_image(
@@ -152,47 +301,40 @@ priv fn lr_image(
         fail lr_bad("Unsupported animated or oversized layer image: $src")
     }
     lr_reserve(ws, graph, bytes.len() + 5 * s.w * s.h + 65_536)?
-    // Pin exactly the verified bytes for this invocation, then force the
-    // corresponding decoder. Never pass a user string to Magick's coders.
-    let input = lr_temp(ws, mut graph, ".image")?
-    ws.write_bytes(input.rel, std.bytes.Bytes.into_vec(move bytes))?
-    let coder = if ext == "png" { "PNG" } else if ext == "webp" { "WEBP" } else { "JPEG" }
-    let args: Vec<str> = [
-        "$coder:${input.leaf}", "-auto-orient", "+repage", "-background", "none",
-        "-alpha", "on", "-filter", "Lanczos",
-    ]
+    let decoded = match try image.decode(bytes.view_of(), image.Caps.default()) {
+        .Ok(v) => v,
+        .Err(_) => fail lr_bad("Could not decode layer image: $src"),
+    }
+    let orientation = if ext == "jpg" || ext == "jpeg" { lr_jpeg_orientation(bytes.view_of()) } else { 1 }
+    let img = if orientation > 1 { lr_orient(decoded, orientation) } else { decoded }
+    let ow = img.w.to_u64()
+    let oh = img.h.to_u64()
+    if ow == 0 || oh == 0 { fail lr_bad("Could not decode layer image: $src") }
     let fit = fm_get_str(layer, "fit") ?? "stretch"
-    let dims = "${s.w}x${s.h}"
-    args.push("-resize")
-    args.push(if fit == "contain" { dims.clone() } else if fit == "cover" { "$dims^" } else { "$dims!" })
-    if fit == "cover" {
-        args.push("-gravity")
-        args.push("center")
-        args.push("-extent")
-        args.push(dims.clone())
-        args.push("+repage")
-    }
     let radius = fm_get_f64(layer, "radius") ?? 0.0
-    if radius > 0.0 {
-        // Use the actual fitted dimensions, not the letterbox, for the mask.
-        // DstIn multiplies any existing source alpha instead of replacing it.
-        let r = lr_num(radius)
-        let mask: [str] = [
-            "(", "+clone", "-alpha", "transparent", "-fill", "white",
-            "-draw", "roundrectangle 0,0 %[fx:w-1],%[fx:h-1] %[fx:min($r,min(w,h)/2)],%[fx:min($r,min(w,h)/2)]",
-            ")", "-compose", "DstIn", "-composite", "-compose", "Over",
-        ]
-        for opt in mask { args.push(opt.clone()) }
-    }
+    let out = lr_temp(ws, mut graph, ".pam")?
     if fit == "contain" {
-        args.push("-gravity")
-        args.push("center")
-        args.push("-extent")
-        args.push(dims.clone())
-        args.push("+repage")
+        let (fw, fh) = lr_fit_dims(ow, oh, s.w, s.h, false)
+        let fitted = lr_resample(img, fw, fh)?
+        lr_round_mask(mut fitted.pixels, fw, fh, radius)
+        let canvas = std.bytes.Bytes.zeroed(s.w * s.h * 4)
+        let pixels = std.bytes.Bytes.into_vec(move canvas)
+        lr_blit_into(mut pixels, s.w, s.h, fitted, ((s.w - fw) / 2).to_i64(), ((s.h - fh) / 2).to_i64())
+        lr_pam(out, ws, s.w, s.h, pixels)?
+    } else if fit == "cover" {
+        let (fw, fh) = lr_fit_dims(ow, oh, s.w, s.h, true)
+        let fitted = lr_resample(img, fw, fh)?
+        let canvas = std.bytes.Bytes.zeroed(s.w * s.h * 4)
+        let pixels = std.bytes.Bytes.into_vec(move canvas)
+        lr_blit_into(mut pixels, s.w, s.h, fitted, ((fw - s.w) / 2).to_i64(), ((fh - s.h) / 2).to_i64())
+        lr_round_mask(mut pixels, s.w, s.h, radius)
+        lr_pam(out, ws, s.w, s.h, pixels)?
+    } else {
+        let resized = lr_resample(img, s.w, s.h)?
+        let pixels = resized.pixels.clone()
+        lr_round_mask(mut pixels, s.w, s.h, radius)
+        lr_pam(out, ws, s.w, s.h, pixels)?
     }
-    let out = lr_temp(ws, mut graph, ".png")?
-    lr_magick(out, args)?
     out.full
 }
 
@@ -326,7 +468,7 @@ priv fn lr_sprite(
     s: LrLayer, pad: LrPad, mut graph: RenderGraph,
 ) -> (str, str) needs { std.sys.Fs, std.sys.Process } fails { WorkspaceError, MediaError } {
     if kind == "box" { return (lr_box(ws, layer, s, pad, mut graph)?, "pam") }
-    if kind == "text" { return (lr_text(ws, layer, s, mut graph)?, "png") }
-    if kind == "image" { return (lr_image(ws, item_dir, layer, s, mut graph)?, "png") }
+    if kind == "text" { return (lr_text(ws, layer, s, mut graph)?, "pam") }
+    if kind == "image" { return (lr_image(ws, item_dir, layer, s, mut graph)?, "pam") }
     fail lr_bad("Unsupported layer kind '$kind'")
 }

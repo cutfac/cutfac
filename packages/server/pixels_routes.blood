@@ -18,25 +18,8 @@ priv const PX_SCRUB_OVERVIEW_SECONDS: u64 = 12
 priv const PX_SCRUB_OVERVIEW_EDGE: u64 = 224
 priv const PX_TOOL_TIMEOUT_NS: u64 = 8_000_000_000
 priv const PX_PROBE_LIMIT: u64 = 4 * 1024 * 1024
-priv const PX_MAX_CAPTION_PNG_BYTES: u64 = 48 * 1024 * 1024
 priv const PX_CHUNK_BYTES: u64 = 65_536
 priv const PX_MAX_DIGEST_BYTES: u64 = 8 * 1024 * 1024 * 1024
-
-priv const PX_GLYPHS: [u64; 95] = [
-    0x0, 0x18c63180, 0x3180, 0x29e27900, 0x1926628c, 0x6d35340, 0x1d263180, 0x2100,
-    0x108841080, 0x8421000, 0x1080, 0xf0000, 0x318000000, 0xc00000, 0x18000000, 0x10841080,
-    0x19294980, 0x8423080, 0x38820980, 0x18220180, 0x9c23080, 0x18217180, 0x19297180,
-    0x108013c0, 0x19217180, 0x18274980, 0x18003000, 0x318003000, 0x6c3000, 0xf7800, 0x1833000,
-    0x20980, 0x3fe2579e0, 0x22e53080, 0x3d2f4bc0, 0x1d1841c0, 0x3d18c7c0, 0x3d0f43c0,
-    0x210f43c0, 0x1f19c1c0, 0x231fc620, 0x18c63180, 0x39421080, 0x252e5240, 0x3d084200,
-    0x10cb4a40, 0x273ae720, 0x38210b80, 0x210f4bc0, 0x3c210b80, 0x232f47c0, 0x1d2741c0,
-    0x84213c0, 0x1d18c620, 0x8c50a20, 0x25b5b480, 0x24a23040, 0x8422a40, 0x3c8011c0,
-    0x310842180, 0x44222110, 0x308421180, 0x5188, 0x7c0000000, 0xc, 0x3d633000, 0x39297200, 0x19083000,
-    0x1d293840, 0x190f3000, 0x10843080, 0x71d293800, 0x25297200, 0x10842008, 0x210842008,
-    0x294c5200, 0x10842100, 0x1294f800, 0x25297000, 0x19293000, 0x439297000, 0x9d293800,
-    0x10843000, 0x384c7000, 0x8843100, 0x1d294800, 0x10ca5000, 0x14aad400, 0x28c45000,
-    0x610c25000, 0x38803000, 0x108441080, 0x210842100, 0x208421100, 0xf0000,
-]
 
 priv struct PxFile {
     pub rel: str
@@ -684,366 +667,35 @@ priv fn px_caption_valid(caption: PxCaption, width: u64) -> Result<u64, HttpRepl
     .Ok(height)
 }
 
-priv fn px_hex_digit(b: u8) -> u8 {
-    if b >= 48 && b <= 57 {
-        b - 48
-    } else if b >= 65 && b <= 70 {
-        b - 55
-    } else {
-        b - 87
-    }
-}
-
-priv fn px_color_rgb(color: str) -> (u8, u8, u8) {
-    let r = px_hex_digit(color.byte(1)) * 16 + px_hex_digit(color.byte(2))
-    let g = px_hex_digit(color.byte(3)) * 16 + px_hex_digit(color.byte(4))
-    let b = px_hex_digit(color.byte(5)) * 16 + px_hex_digit(color.byte(6))
-    (r, g, b)
-}
-
-priv fn px_be32(bytes: [u8], at: u64) -> u64 {
-    bytes[at].to_u64() * 16_777_216 + bytes[at + 1].to_u64() * 65536 +
-    bytes[at + 2].to_u64() * 256 + bytes[at + 3].to_u64()
-}
-
-priv fn px_png_dims_ok(bytes: [u8], width: u64, height: u64) -> bool {
-    if bytes.len() < 33 {
-        return false
-    }
-    if bytes[0] != 137 || bytes[1] != 80 || bytes[2] != 78 || bytes[3] != 71 ||
-        bytes[4] != 13 || bytes[5] != 10 || bytes[6] != 26 || bytes[7] != 10 {
-        return false
-    }
-    if px_be32(bytes, 8) != 13 || bytes[12] != 73 || bytes[13] != 72 ||
-        bytes[14] != 68 || bytes[15] != 82 {
-        return false
-    }
-    px_be32(bytes, 16) == width && px_be32(bytes, 20) == height
-}
-
-priv fn px_push_be32(mut b: std.bytes.Bytes, value: u64) {
-    b.push_byte(((value >> 24) & 255).to_u8())
-    b.push_byte(((value >> 16) & 255).to_u8())
-    b.push_byte(((value >> 8) & 255).to_u8())
-    b.push_byte((value & 255).to_u8())
-}
-
-priv fn px_png_chunk(mut out: std.bytes.Bytes, typ: str, data: [u8]) {
-    px_push_be32(mut out, data.len())
-    let crc_buf = std.bytes.Bytes.with_capacity(4 + data.len())
-    crc_buf.push_str(typ)
-    crc_buf.push_bytes(data)
-    let crc = std.hash.crc32(crc_buf.view_of())
-    out.push_str(typ)
-    out.push_bytes(data)
-    px_push_be32(mut out, crc.to_u64())
-}
-
-priv fn px_adler32(bytes: [u8]) -> u64 {
-    let a: u64 = 1
-    let b: u64 = 0
-    let i: u64 = 0
-    while i < bytes.len() {
-        a = (a + bytes[i].to_u64()) % 65521
-        b = (b + a) % 65521
-        i += 1
-    }
-    b * 65536 + a
-}
-
-priv fn px_zlib_stored(raw: [u8]) -> Vec<u8> {
-    let z = std.bytes.Bytes.with_capacity(raw.len() + raw.len() / 65535 * 6 + 16)
-    z.push_byte(120)
-    z.push_byte(1)
-    let total = raw.len()
-    if total == 0 {
-        z.push_byte(1)
-        z.push_byte(0)
-        z.push_byte(0)
-        z.push_byte(255)
-        z.push_byte(255)
-    } else {
-        let pos: u64 = 0
-        while pos < total {
-            let remain = total - pos
-            let chunk = if remain > 65535 { 65535 } else { remain }
-            let last = pos + chunk >= total
-            z.push_byte(if last { 1 } else { 0 })
-            z.push_byte((chunk & 255).to_u8())
-            z.push_byte(((chunk >> 8) & 255).to_u8())
-            let nlen = 65535 - chunk
-            z.push_byte((nlen & 255).to_u8())
-            z.push_byte(((nlen >> 8) & 255).to_u8())
-            z.push_bytes(raw[pos..(pos + chunk)])
-            pos += chunk
-        }
-    }
-    let adler = px_adler32(raw)
-    z.push_byte(((adler >> 24) & 255).to_u8())
-    z.push_byte(((adler >> 16) & 255).to_u8())
-    z.push_byte(((adler >> 8) & 255).to_u8())
-    z.push_byte((adler & 255).to_u8())
-    std.bytes.Bytes.into_vec(move z)
-}
-
-priv fn px_png_encode(width: u64, height: u64, pixels: Vec<u8>) -> Vec<u8> {
-    let stride = width * 4
-    let raw = std.bytes.Bytes.with_capacity(height * (stride + 1))
-    let px = pixels.view_of()
-    let row: u64 = 0
-    while row < height {
-        raw.push_byte(0)
-        let start = row * stride
-        raw.push_bytes(px[start..(start + stride)])
-        row += 1
-    }
-    let out = std.bytes.Bytes.with_capacity(128 + raw.len() + raw.len() / 65535 * 6)
-    out.push_byte(137)
-    out.push_byte(80)
-    out.push_byte(78)
-    out.push_byte(71)
-    out.push_byte(13)
-    out.push_byte(10)
-    out.push_byte(26)
-    out.push_byte(10)
-    let ihdr = std.bytes.Bytes.with_capacity(13)
-    px_push_be32(mut ihdr, width)
-    px_push_be32(mut ihdr, height)
-    ihdr.push_byte(8)
-    ihdr.push_byte(6)
-    ihdr.push_byte(0)
-    ihdr.push_byte(0)
-    ihdr.push_byte(0)
-    px_png_chunk(mut out, "IHDR", ihdr.view_of())
-    let zlib = px_zlib_stored(raw.view_of())
-    px_png_chunk(mut out, "IDAT", zlib.view_of())
-    let empty = std.bytes.Bytes.with_capacity(0)
-    px_png_chunk(mut out, "IEND", empty.view_of())
-    std.bytes.Bytes.into_vec(move out)
-}
-
-priv fn px_put_pixel(mut pixels: std.bytes.Bytes, width: u64, height: u64, x: i64, y: i64, r: u8, g: u8, b: u8) {
-    if x < 0 || y < 0 || x >= width.to_i64() || y >= height.to_i64() {
-        return
-    }
-    let at = (y.to_u64() * width + x.to_u64()) * 4
-    let cell = pixels.slice_mut(at, at + 4)
-    cell[0] = r
-    cell[1] = g
-    cell[2] = b
-    cell[3] = 255
-}
-
-/// Pure offline fallback: rasterize real 5x7 ASCII glyphs into an RGBA PNG.
-/// The normal path below uses pango-view and ffmpeg for full Korean/Latin type.
-priv fn px_caption_bitmap_png(
-    text: str,
-    size: u64,
-    color: str,
-    width: u64,
-    height: u64,
-) -> Vec<u8> {
-    let (r, g, b) = px_color_rgb(color)
-    let pixels = std.bytes.Bytes.zeroed(width * height * 4)
-    let scale = {
-        let s = size / 10
-        if s < 1 { 1 } else { s }
-    }
-    let lines = text.split("\n")
-    let glyph_h = 7 * scale
-    let cell_w = 6 * scale
-    let total_lines = lines.len()
-    let li: u64 = 0
-    while li < total_lines {
-        let line = lines[li].clone()
-        let line_w = if line.is_empty() { 0 } else { line.len() * cell_w - scale }
-        let line_center = height.to_f64() / 2.0 +
-            size.to_f64() * 1.25 * (li.to_f64() - (total_lines.to_f64() - 1.0) / 2.0)
-        let top = (line_center - glyph_h.to_f64() / 2.0).round().to_i64()
-        let left = (width.to_f64() / 2.0 - line_w.to_f64() / 2.0).round().to_i64()
-        let ci: u64 = 0
-        while ci < line.len() {
-            let cp = line.byte(ci)
-            let glyph = if cp >= 32 && cp <= 126 {
-                PX_GLYPHS[(cp - 32).to_u64()]
-            } else {
-                0
-            }
-            let gx = left + ci.to_i64() * cell_w.to_i64()
-            let row: u64 = 0
-            while row < 7 {
-                let bits = (glyph >> (row * 5)) & 31
-                let col: u64 = 0
-                while col < 5 {
-                    if (bits & (1u64 << (4 - col))) != 0 {
-                        let sy: u64 = 0
-                        while sy < scale {
-                            let sx: u64 = 0
-                            while sx < scale {
-                                px_put_pixel(
-                                    mut pixels,
-                                    width,
-                                    height,
-                                    gx + (col * scale).to_i64() + sx.to_i64(),
-                                    top + (row * scale).to_i64() + sy.to_i64(),
-                                    r,
-                                    g,
-                                    b,
-                                )
-                                sx += 1
-                            }
-                            sy += 1
-                        }
-                    }
-                    col += 1
-                }
-                row += 1
-            }
-            ci += 1
-        }
-        li += 1
-    }
-    px_png_encode(width, height, std.bytes.Bytes.into_vec(move pixels))
-}
-
-priv fn px_caption_ascii_only(text: str) -> bool {
-    for c in text.chars() {
-        if c == 10 {
-            continue
-        }
-        if c < 32 || c > 126 {
-            return false
-        }
-    }
-    true
-}
-
-priv fn px_caption_tools(
-    ws: cutfac.core.Workspace,
-    caption: PxCaption,
-    width: u64,
-    height: u64,
-) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
-    let text = caption.text.clone()
-    let size = caption.size
-    let color = caption.color.clone()
-    let dir_ok = try {
-        ws.mkdir(PX_PREVIEWS_DIR)?
-        true
-    } catch {
-        cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => false
-    }
-    if !dir_ok {
-        return .None
-    }
-    let digest = cutfac.core.film_rev_sha256_text("$width|$height|$size|$color|$text")
-    let tag = digest[0..16].clone()
-    let pid = std.sys.Process.pid()
-    let now = std.sys.Clock.now()
-    let attempt: u64 = 0
-    let tight_rel = ""
-    let tight_abs = ""
-    while attempt < 16 && tight_rel.is_empty() {
-        let rel = "$PX_PREVIEWS_DIR/px_c_${tag}_${pid}_${now}_${attempt}.png"
-        let exists = try {
-            ws.exists(rel.clone())?
-        } catch {
-            cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => true
-        }
-        if !exists {
-            let abs = (ws.checked_path(rel.clone()) ?? "")
-            if !abs.is_empty() {
-                tight_rel = rel
-                tight_abs = abs
-            }
-        }
-        attempt += 1
-    }
-    if tight_rel.is_empty() {
-        return .None
-    }
-    let font = "Pretendard,Noto Sans CJK KR,Apple SD Gothic Neo Bold $size"
-    let pango_args: Vec<str> = [
-        "--no-display",
-        "--pixels",
-        "--margin=0",
-        "--width=$width",
-        "--align=center",
-        "--background=transparent",
-        "--foreground=$color",
-        "--language=ko",
-        "--font=$font",
-        "--line-spacing=0.9",
-        "--text=$text",
-        "--output=$tight_abs",
-    ]
-    let prun = px_run_bytes("pango-view", pango_args, PX_CHUNK_BYTES, PX_TOOL_TIMEOUT_NS)
-    if !prun.ok {
-        let _ = try { ws.remove_file(tight_rel.clone())?; true } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => false }
-        return .None
-    }
-    let canvas = "color=c=black@0.0:s=${width}x${height},format=rgba"
-    let graph = "[0:v][1:v]overlay=(W-w)/2:(H-h)/2:format=auto,format=rgba"
-    let ff_args: Vec<str> = [
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-f",
-        "lavfi",
-        "-i",
-        canvas,
-        "-i",
-        tight_abs,
-        "-filter_complex",
-        graph,
-        "-frames:v",
-        "1",
-        "-f",
-        "image2pipe",
-        "-c:v",
-        "png",
-        "pipe:1",
-    ]
-    let frun = px_run_bytes("ffmpeg", ff_args, PX_MAX_CAPTION_PNG_BYTES, PX_TOOL_TIMEOUT_NS)
-    let _ = try { ws.remove_file(tight_rel.clone())?; true } catch { cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } | cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => false }
-    if !frun.spawned || !frun.ok || frun.timed_out || frun.truncated {
-        return .None
-    }
-    if px_png_dims_ok(frun.stdout.view_of(), width, height) {
-        .Some(frun.stdout)
-    } else {
-        .None
-    }
-}
-
 priv fn px_caption_png(
-    ws: cutfac.core.Workspace,
-    caption: PxCaption,
-    width: u64,
-) -> Result<Vec<u8>, HttpReply> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
-    let height = match px_caption_valid(caption.clone(), width) {
+    caption: PxCaption, width: u64,
+) -> Result<Vec<u8>, HttpReply> needs { std.sys.Fs, std.sys.Process } {
+    let height = match px_caption_valid(caption, width) {
         .Ok(value) => value
         .Err(reply) => return .Err(reply)
     }
-    match px_caption_tools(ws, caption.clone(), width, height) {
-        .Some(bytes) => .Ok(bytes)
-        .None => {
-            if !px_caption_ascii_only(caption.text.clone()) {
-                return .Err(px_error_reply(503, "Caption renderer unavailable for this text"))
-            }
-            .Ok(px_caption_bitmap_png(
-                caption.text,
-                caption.size,
-                caption.color,
-                width,
-                height,
-            ))
-        }
+    let bitmap = match try cutfac.core.caption_bitmap(
+        caption.text, caption.size, caption.color, width,
+    ) {
+        .Ok(value) => value,
+        .Err(cutfac.core.MediaError.ToolUnavailable { .. }) =>
+            return .Err(px_error_reply(503, "Caption renderer unavailable")),
+        .Err(cutfac.core.MediaError.ParseFailed { .. }) =>
+            return .Err(px_error_reply(500, "Caption renderer failed")),
+        .Err(cutfac.core.MediaError.CommandFailed { .. }) =>
+            return .Err(px_error_reply(500, "Caption renderer failed")),
+    }
+    if bitmap.width != width || bitmap.height != height {
+        return .Err(px_error_reply(500, "Caption surface mismatch"))
+    }
+    match try cutfac.core.caption_png(bitmap) {
+        .Ok(bytes) => .Ok(bytes),
+        .Err(_) => .Err(px_error_reply(500, "Could not encode caption PNG")),
     }
 }
 
 // Parse { caption: Caption, width: number } and render a preview caption PNG.
-priv fn px_caption_post(ws: cutfac.core.Workspace, body: str) -> HttpReply needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+priv fn px_caption_post(ws: cutfac.core.Workspace, body: str) -> HttpReply needs { std.sys.Fs, std.sys.Process } {
     let parsed_opt: Option<std.json.Value> = try {
         .Some(std.json.Value.parse(body)?)
     } catch {
@@ -1068,14 +720,14 @@ priv fn px_caption_post(ws: cutfac.core.Workspace, body: str) -> HttpReply needs
         .Ok(v) => v
         .Err(r) => return r,
     }
-    match px_caption_png(ws, caption, width) {
+    match px_caption_png(caption, width) {
         .Ok(bytes) => px_png_reply(move bytes)
         .Err(reply) => reply,
     }
 }
 
 // GET /api/item/caption?id=&scene=&layer=&revision= renders one text layer of the live film.
-priv fn px_caption_get(ws: cutfac.core.Workspace, query: str) -> HttpReply needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+priv fn px_caption_get(ws: cutfac.core.Workspace, query: str) -> HttpReply needs { std.sys.Fs, std.sys.Process } {
     let id = match px_required_query(query, "id", "Missing id query parameter") {
         .Ok(v) => v
         .Err(r) => return r,
@@ -1172,7 +824,7 @@ priv fn px_caption_get(ws: cutfac.core.Workspace, query: str) -> HttpReply needs
         .Ok(v) => v
         .Err(r) => return r,
     }
-    match px_caption_png(ws, caption, width) {
+    match px_caption_png(caption, width) {
         .Ok(bytes) => px_png_reply(move bytes)
         .Err(reply) => reply,
     }

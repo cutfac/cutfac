@@ -1,0 +1,149 @@
+namespace cutfac.core
+
+// Self-contained caption rasterization: pretendard outlines become one SVG
+// path, rasterized by the pure-Blood svg renderer and encoded as PNG here.
+
+const CF_MAX_PIXELS: u64 = 16_777_216
+const CF_MAX_SIDE: u64 = 32_768
+const CF_SUPER_SS: u64 = 4
+const CF_SUPER_SIZE: u64 = 48
+const CF_SUPER_MAX_PIXELS: u64 = 4_194_304
+
+/// Straight (non-premultiplied) RGBA8, row-major, w*h*4 bytes.
+pub struct CaptionBitmap {
+    pub width: u64
+    pub height: u64
+    pub rgba: Vec<u8>
+}
+
+/// Height of the caption bitmap: main's textHeight.
+pub fn caption_bitmap_height(text: str, size: u64) -> u64 {
+    let lines: u64 = 1
+    for c in text.chars() {
+        if c == 10 { lines += 1 }
+    }
+    (((5 * lines + 2) * size + 7) / 8) * 2
+}
+
+priv fn cr_render(
+    font: CfFont, text: str, size: f64, width: u64, height: u64, color: str,
+) -> svg.Surface fails { MediaError } {
+    let path = cf_caption_path(font, text, size, width.to_f64(), height.to_f64())?
+    let doc = std.bytes.Bytes.with_capacity(path.len() + 256)
+    doc.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"")
+    doc.push_u64(width)
+    doc.push_str("\" height=\"")
+    doc.push_u64(height)
+    doc.push_str("\"><g fill=\"")
+    doc.push_str(color)
+    doc.push_str("\"><path d=\"")
+    doc.push_str(path)
+    doc.push_str("\"/></g></svg>")
+    match try svg.render(doc.view_of(), width, height) {
+        .Ok(s) => s,
+        .Err(_) => fail cf_bad("Could not rasterize the caption"),
+    }
+}
+
+priv fn cr_hex(value: u8) -> u8 {
+    if value <= 57 { value - 48 } else { (value | 32) - 87 }
+}
+
+priv fn cr_rgba(color: str) -> (u8, u8, u8) {
+    let r = cr_hex(color.byte(1)) * 16 + cr_hex(color.byte(2))
+    let g = cr_hex(color.byte(3)) * 16 + cr_hex(color.byte(4))
+    let b = cr_hex(color.byte(5)) * 16 + cr_hex(color.byte(6))
+    (r, g, b)
+}
+
+// Pretendard text is drawn at 4x and point-sampled on tiny-skia's 4x4 grid,
+// so small glyphs quantize the same way resvg does.
+priv fn cr_super_bitmap(
+    font: CfFont, text: str, size: u64, width: u64, height: u64, color: str,
+) -> CaptionBitmap fails { MediaError } {
+    let s = CF_SUPER_SS
+    let sw = width * s
+    let sh = height * s
+    let surface = cr_render(font, text, (size * s).to_f64(), sw, sh, color)?
+    if surface.width != sw || surface.height != sh { fail cf_bad("Caption raster dimensions are wrong") }
+    let src = surface.pixels
+    let (r, g, b) = cr_rgba(color)
+    let out = std.bytes.Bytes.with_capacity(width * height * 4)
+    let y: u64 = 0
+    while y < height {
+        let x: u64 = 0
+        while x < width {
+            let count: u64 = 0
+            let top: u64 = 0
+            let bottom: u64 = 0
+            let sy: u64 = 0
+            while sy < s {
+                let row: u64 = 0
+                let sx: u64 = 0
+                while sx < s {
+                    let at = (((y * s + sy) * sw + (x * s + sx)) * 4) + 3
+                    if src[at] >= 128 { count += 1; row += 1 }
+                    sx += 1
+                }
+                if sy == 0 { top = row }
+                if sy + 1 == s { bottom = row }
+                sy += 1
+            }
+            let alpha = if top < bottom {
+                (count * 255) / 16
+            } else {
+                (count * 255 + 15) / 16
+            }
+            out.push_byte(r)
+            out.push_byte(g)
+            out.push_byte(b)
+            out.push_byte(alpha.to_u8())
+            x += 1
+        }
+        y += 1
+    }
+    CaptionBitmap { width, height, rgba: std.bytes.Bytes.into_vec(move out) }
+}
+
+/// Rasterize with the bundled Pretendard Bold exactly like main's src/core/caption.ts.
+pub fn caption_bitmap(
+    text: str, size: u64, color: str, width: u64,
+) -> CaptionBitmap needs { std.sys.Fs, std.sys.Process } fails { MediaError } {
+    if !fv_color_ok(color) { fail cf_bad("Invalid caption color") }
+    let height = caption_bitmap_height(text, size)
+    if width == 0 || width > CF_MAX_SIDE || height == 0 || height > CF_MAX_SIDE ||
+        width * height > CF_MAX_PIXELS {
+        fail cf_bad("Caption surface exceeds the raster budget")
+    }
+    let font = cf_load()?
+    let use_super = size <= CF_SUPER_SIZE && width * height <= CF_SUPER_MAX_PIXELS / 16 &&
+        width * 4 <= CF_MAX_SIDE && height * 4 <= CF_MAX_SIDE
+    if use_super {
+        return cr_super_bitmap(font, text, size, width, height, color)?
+    }
+    let surface = cr_render(font, text, size.to_f64(), width, height, color)?
+    if surface.width != width || surface.height != height {
+        fail cf_bad("Caption raster dimensions are wrong")
+    }
+    CaptionBitmap { width: surface.width, height: surface.height, rgba: surface.pixels }
+}
+
+pub fn caption_png(bitmap: CaptionBitmap) -> Vec<u8> fails { MediaError } {
+    if bitmap.width == 0 || bitmap.height == 0 || bitmap.width > 32_768 || bitmap.height > 32_768 {
+        fail cf_bad("Caption bitmap dimensions are invalid")
+    }
+    let pixels = bitmap.rgba.clone()
+    match try image.png_encode(image.Image {
+        w: bitmap.width.to_u32(), h: bitmap.height.to_u32(), pixels,
+    }) {
+        .Ok(bytes) => bytes,
+        .Err(_) => fail cf_bad("Could not encode the caption PNG"),
+    }
+}
+
+/// sha256 of the font bytes + raster revision, for cache keys.
+fn layer_text_fingerprint() -> str needs { std.sys.Fs, std.sys.Process } fails { MediaError } {
+    let bytes = caption_font_bytes()?
+    let digest = std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+    "$digest:${CAPTION_RASTER_REVISION}"
+}
