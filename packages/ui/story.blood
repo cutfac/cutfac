@@ -24,7 +24,7 @@ pub struct StoryState {
     pub item_id: str = ""
     pub item_created: str = ""
     pub loaded: bool = false
-    pub mode: u64 = 0
+    pub mode: u64 = 1
     pub cuts: Vec<cutfac.core.StoryCut> = []
     pub canvas: Vec<cutfac.core.CanvasItem> = []
     pub rev: u64 = 1
@@ -89,6 +89,11 @@ pub struct StoryState {
     pub adopt_ids: Vec<str> = []
     pub adopt_revision: str = ""
     pub adopt_base: str = ""
+    pub zoom_menu: bool = false
+    pub refs_menu: bool = false
+    pub locked: bool = false
+    /// True while one of the storyboard's text fields holds keyboard focus.
+    pub field_focus: bool = false
 }
 
 pub enum StoryMsg {
@@ -127,6 +132,11 @@ pub enum StoryMsg {
     ApplyAdopt
     CancelPreview
     ClearError
+    LockToggle
+    ZoomMenu(bool)
+    RefsMenu(bool)
+    AddReference(str)
+    FieldFocus(bool)
 }
 
 pub const STORY_WORLD_W: f32 = 640.0
@@ -157,7 +167,9 @@ priv fn story_cut_ids(cuts: Vec<cutfac.core.StoryCut>) -> Vec<str> {
 priv fn story_note_id(st: StoryState) -> str {
     for id in st.selection {
         for item in st.canvas {
-            if item.id == id && item.kind == "note" { return id.clone() }
+            if item.id == id && (item.kind == "note" || (item.kind == "text" && !item.text.starts_with("sketch:"))) {
+                return id.clone()
+            }
         }
     }
     ""
@@ -753,11 +765,16 @@ pub fn story_add_canvas_item(
     raw.push("w", cutfac.core.pj_f64(item.w))
     raw.push("h", cutfac.core.pj_f64(item.h))
     raw.push("text", cutfac.core.pj_str(item.text))
-    if item.kind == "arrow" {
+    if item.kind == "arrow" || item.kind == "line" {
         let .Some((a, b, c, d, tag)) = story_arrow_rel_parts(item.text) else { return false }
         raw.push("start", cutfac.core.pj_obj2("x", cutfac.core.pj_f64(a), "y", cutfac.core.pj_f64(b)))
         raw.push("end", cutfac.core.pj_obj2("x", cutfac.core.pj_f64(c), "y", cutfac.core.pj_f64(d)))
-        raw.push("motion", cutfac.core.pj_str(tag))
+        if item.kind == "arrow" {
+            raw.push("motion", cutfac.core.pj_str(tag))
+        }
+    }
+    if item.kind == "reference" {
+        raw.push("path", cutfac.core.pj_str(item.text))
     }
     let op = cutfac.core.pj_obj2("op", cutfac.core.pj_str("add"), "item", raw.finish())
     let change = cutfac.core.pj_obj2("kind", cutfac.core.pj_str("canvas"), "ops", cutfac.core.pj_list([op]))
@@ -788,6 +805,37 @@ priv fn story_add_note(ws: cutfac.core.Workspace, mut s: StudioState)
     let note = cutfac.core.CanvasItem { id: "", kind: "note", x, y, w: 160.0, h: 80.0 }
     if story_add_canvas_item(ws, id, note, token, mut s) {
         s.story.tool = 0
+        story_fit_view(mut s.story)
+    }
+}
+
+priv fn story_add_reference(ws: cutfac.core.Workspace, mut s: StudioState, rel: str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopHost } {
+    s.story.refs_menu = false
+    if !rel.starts_with("references/") || rel.contains("..") || !s.media_files.contains(rel) {
+        story_error(mut s, "That reference is unavailable.", "이 참조 파일을 사용할 수 없어요.")
+        return
+    }
+    let id = s.selected_id()
+    let token = s.story.plan_revision.clone()
+    let n: u64 = 0
+    let x = 16.0
+    let y = 16.0
+    while n <= cutfac.core.MAX_CANVAS_ITEMS {
+        x = 16.0 + (n % 6).to_f64() * 236.0
+        y = 16.0 + (n / 6).to_f64() * 192.0
+        let occupied = for item in s.story.canvas {
+            if item.x < x + 220.0 && item.y < y + 176.0 && item.x + item.w > x && item.y + item.h > y {
+                break true
+            }
+        } else { false }
+        if !occupied { break }
+        n += 1
+    }
+    let item = cutfac.core.CanvasItem { id: "", kind: "reference", x, y, w: 220.0, h: 176.0, text: rel.clone() }
+    if story_add_canvas_item(ws, id, item, token, mut s) {
+        s.story.tool = 0
+        s.story.refs_menu = false
         story_fit_view(mut s.story)
     }
 }
@@ -858,10 +906,12 @@ pub fn on_story(ws: cutfac.core.Workspace, mut s: StudioState, move msg: StoryMs
         }
         .Mode(m) => { if m <= 2 { s.story.mode = m } }
         .Tool(t) => {
-            s.story.tool = if t <= 2 { t } else { 0 }
+            s.story.tool = if t <= 7 { t } else { 0 }
             s.story.drawing_active = false
             s.story.drag_mode = ""
             s.story.sketch_pts = []
+            s.story.zoom_menu = false
+            s.story.refs_menu = false
         }
         .ArrowTag(t) => { s.story.arrow_tag = t % 3 }
         .ZoomIn => story_zoom_by(mut s.story, 1.25)
@@ -916,7 +966,32 @@ pub fn on_story(ws: cutfac.core.Workspace, mut s: StudioState, move msg: StoryMs
             s.story.adopt_ids = []
         }
         .ClearError => { s.story.error = "" }
+        .LockToggle => {
+            s.story.locked = !s.story.locked
+            s.story.zoom_menu = false
+            s.story.refs_menu = false
+        }
+        .ZoomMenu(open) => {
+            s.story.zoom_menu = open
+            s.story.refs_menu = false
+        }
+        .RefsMenu(open) => {
+            s.story.refs_menu = open
+            s.story.zoom_menu = false
+        }
+        .AddReference(rel) => story_add_reference(ws, mut s, rel),
+        .FieldFocus(on) => { s.story.field_focus = on }
     }
+}
+
+priv fn story_field_focus(mut v: ui.View<StudioMsg>) {
+    v.on_input(|move ev: ui.InputEvent| -> ui.Reply<StudioMsg> {
+        match ev.kind {
+            .Focus => .Send(StudioMsg.Story(.FieldFocus(true)))
+            .Blur => .Send(StudioMsg.Story(.FieldFocus(false)))
+            _ => .Pass
+        }
+    })
 }
 
 pub fn fmt1(v: f64) -> str {
@@ -947,32 +1022,49 @@ pub fn story_tag_key(tag: u64) -> str {
     }
 }
 
-priv fn story_card(mut v: ui.View<StudioMsg>, selected: bool) -> ui.StyleId {
+// ---------------------------------------------------------------------------
+// Storyboard page (header, canvas board, cuts/versions panel)
+// ---------------------------------------------------------------------------
+
+priv fn story_card_style(mut v: ui.View<StudioMsg>, selected: bool) -> ui.StyleId {
     v.style(ui.Style {
-        bg: .Some(studio_surface())
-        border: .Some(if selected { studio_gold() } else { studio_border() })
-        border_w: 1.0, radius: 8.0, pad: ui.Insets.all(10.0)
+        bg: .Some(th_card())
+        border_w: 1.0
+        border: .Some(if selected { th_brand() } else { th_over(th_card(), 0xFFFFFF, 0.08) })
+        radius: 8.0
+        pad: ui.Insets.all(8.0)
     })
 }
 
-priv fn story_actions(mut v: ui.View<StudioMsg>, key: str, width: f32, body: |mut ui.View<StudioMsg>| -> ()) {
-    let spec = ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }
-    if width < 300.0 {
-        v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, body)
-    } else {
-        v.row(key, spec, body)
-    }
+priv fn story_small_text(
+    mut v: ui.View<StudioMsg>,
+    key: str,
+    text: str,
+    weight: u16,
+    color: ui.Color,
+) {
+    let st = v.style(ui.Style {
+        font: th_font(12.0, weight)
+        color: .Some(color)
+    })
+    v.text_box(key, text, .Fill, .Hug, st)
 }
 
 priv fn draw_story_cuts(s: StudioState, mut v: ui.View<StudioMsg>, width: f32) {
     let ko = s.ko
-    let field = studio_field_style(mut v)
-    let time = ui.FieldSpec { w: .Fixed { pt: 74.0 }, h: .Fixed { pt: 32.0 }, style: field.style }
-    v.field("new-line", tr(ko, "Line", "대사"), s.story.line, field, |move val| StudioMsg.Story(.LineInput(move val)))
-    story_actions(mut v, "story-add", width) { mut v =>
-        v.field("new-visual", tr(ko, "Visual", "화면"), s.story.visual, field, |move val| StudioMsg.Story(.VisualInput(move val)))
-        v.field("new-sec", tr(ko, "Sec", "초"), s.story.seconds, time, |move val| StudioMsg.Story(.SecondsInput(move val)))
-        studio_button(mut v, "story-add-cut", tr(ko, "+ Add cut", "+ 컷 추가"), .Story(.AddCut), true)
+    let w = if width > 40.0 { width } else { 40.0 }
+    let f1 = th_field_on(mut v, th_popover())
+    v.field("new-line", tr(ko, "Line", "대사"), s.story.line, f1, |move val| StudioMsg.Story(.LineInput(move val)))
+    story_field_focus(mut v)
+    let f2 = th_field_on(mut v, th_popover())
+    v.field("new-visual", tr(ko, "Visual", "화면"), s.story.visual, f2, |move val| StudioMsg.Story(.VisualInput(move val)))
+    story_field_focus(mut v)
+    v.row("story-add-row", ui.Box { w: .Fixed { pt: w }, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+        let f3 = th_field_on(mut v, th_popover())
+        let sec_spec = ui.FieldSpec { w: .Fixed { pt: 74.0 }, h: .Fixed { pt: 32.0 }, font: f3.font, style: f3.style }
+        v.field("new-sec", tr(ko, "Sec", "초"), s.story.seconds, sec_spec, |move val| StudioMsg.Story(.SecondsInput(move val)))
+        story_field_focus(mut v)
+        th_button_on(mut v, "story-add-cut", tr(ko, "+ Add cut", "+ 컷 추가"), "plus", .Primary, .Xs, false, true, StudioMsg.Story(.AddCut), th_popover())
     }
     let total = 0.0
     let warnings: u64 = 0
@@ -981,44 +1073,52 @@ priv fn draw_story_cuts(s: StudioState, mut v: ui.View<StudioMsg>, width: f32) {
         if cutfac.core.line_overrun(cut.line, cut.seconds).is_some() { warnings += 1 }
     }
     let count = s.story.cuts.len()
-    studio_text(mut v, "story-cuts-summary",
-        tr(ko, "$count cuts · ${fmt1(total)}s · $warnings timing warnings", "컷 ${count}개 · 총 ${fmt1(total)}초 · 타이밍 경고 ${warnings}개"), true)
+    story_small_text(mut v, "story-cuts-summary", tr(ko, "$count cuts · ${fmt1(total)}s · $warnings timing warnings", "컷 ${count}개 · 총 ${fmt1(total)}초 · 타이밍 경고 ${warnings}개"), 400u16, th_muted_fg())
     if count == 0 {
-        studio_text(mut v, "story-cuts-empty", tr(ko, "Write a line to add the first cut.", "대사를 적고 첫 컷을 추가하세요."), true)
+        story_small_text(mut v, "story-cuts-empty", tr(ko, "Write a line to add the first cut.", "대사를 적고 첫 컷을 추가하세요."), 400u16, th_muted_fg())
     }
     let cursor = 0.0
     for i in 0..count {
         let cut = s.story.cuts[i].clone()
         let cid = cut.id.clone()
-        let card = story_card(mut v, story_selected(s, cid))
+        let card = story_card_style(mut v, story_selected(s, cid))
         let start = fmt1(cursor)
         cursor += cut.seconds
         let end = fmt1(cursor)
         let rate = fmt2(cutfac.core.voice_rate(cut.line, cut.seconds))
         v.col("cut-$cid", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: card }) { mut v =>
             v.on_click(.Story(.SelectCut(cid.clone())))
-            story_actions(mut v, "cut-head", width) { mut v =>
-                studio_text(mut v, "cut-num", "#${i + 1}  $start–${end}s · ${rate}×", true)
+            v.row("cut-head", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                story_small_text(mut v, "cut-num", "#${i + 1}  $start–${end}s · ${rate}×", 500u16, th_fg())
                 if cutfac.core.line_overrun(cut.line, cut.seconds) is .Some(needed) {
-                    ui.kit.badge(mut v, "cut-timing", tr(ko, "Needs ${fmt1(needed)}s", "${fmt1(needed)}초 필요"), .Danger, .Dark)
+                    story_small_text(mut v, "cut-timing", tr(ko, "Needs ${fmt1(needed)}s", "${fmt1(needed)}초 필요"), 500u16, th_destructive())
                 }
                 if s.story.editing_cut != cid {
-                    studio_button(mut v, "cut-edit", tr(ko, "Edit", "편집"), .Story(.EditCut(cid.clone())), false)
+                    th_button_on(mut v, "cut-edit", tr(ko, "Edit", "편집"), "", .Ghost, .Xs, false, true, StudioMsg.Story(.EditCut(cid.clone())), th_popover())
                 }
             }
             if s.story.editing_cut == cid {
-                v.field("edit-line", tr(ko, "Line", "대사"), s.story.edit_line, field, |move val| StudioMsg.Story(.EditLine(move val)))
-                v.field("edit-visual", tr(ko, "Visual", "화면"), s.story.edit_visual, field, |move val| StudioMsg.Story(.EditVisual(move val)))
-                story_actions(mut v, "edit-actions", width) { mut v =>
-                    v.field("edit-sec", tr(ko, "Sec", "초"), s.story.edit_seconds, time, |move val| StudioMsg.Story(.EditSeconds(move val)))
-                    studio_button(mut v, "cut-save", tr(ko, "Save", "저장"), .Story(.SaveCut), true)
-                    studio_button(mut v, "cut-cancel", tr(ko, "Cancel", "취소"), .Story(.CancelEdit), false)
-                    studio_button(mut v, "cut-delete", tr(ko, "Delete", "삭제"), .Story(.DeleteCut), false)
+                let f1 = th_field_on(mut v, th_popover())
+                v.field("edit-line", tr(ko, "Line", "대사"), s.story.edit_line, f1, |move val| StudioMsg.Story(.EditLine(move val)))
+                story_field_focus(mut v)
+                let f2 = th_field_on(mut v, th_popover())
+                v.field("edit-visual", tr(ko, "Visual", "화면"), s.story.edit_visual, f2, |move val| StudioMsg.Story(.EditVisual(move val)))
+                story_field_focus(mut v)
+                v.row("edit-actions", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                    let f3 = th_field_on(mut v, th_popover())
+                    let sec_spec = ui.FieldSpec { w: .Fixed { pt: 74.0 }, h: .Fixed { pt: 32.0 }, font: f3.font, style: f3.style }
+                    v.field("edit-sec", tr(ko, "Sec", "초"), s.story.edit_seconds, sec_spec, |move val| StudioMsg.Story(.EditSeconds(move val)))
+                    story_field_focus(mut v)
+                    th_button_on(mut v, "cut-save", tr(ko, "Save", "저장"), "", .Primary, .Xs, false, true, StudioMsg.Story(.SaveCut), th_popover())
+                    th_button_on(mut v, "cut-cancel", tr(ko, "Cancel", "취소"), "", .Ghost, .Xs, false, true, StudioMsg.Story(.CancelEdit), th_popover())
+                    th_button_on(mut v, "cut-delete", tr(ko, "Delete", "삭제"), "", .Ghost, .Xs, false, true, StudioMsg.Story(.DeleteCut), th_popover())
                 }
             } else {
                 let label = if cut.line.is_empty() { tr(ko, "Silent cut", "무음 컷") } else { cut.line.clone() }
-                studio_text(mut v, "cut-line", label, false)
-                if !cut.visual.is_empty() { studio_text(mut v, "cut-visual", cut.visual, true) }
+                story_small_text(mut v, "cut-line", label, 400u16, th_fg())
+                if !cut.visual.is_empty() {
+                    story_small_text(mut v, "cut-visual", cut.visual, 400u16, th_muted_fg())
+                }
             }
         }
     }
@@ -1026,78 +1126,82 @@ priv fn draw_story_cuts(s: StudioState, mut v: ui.View<StudioMsg>, width: f32) {
 
 priv fn draw_story_preview(s: StudioState, mut v: ui.View<StudioMsg>, width: f32) {
     let ko = s.ko
+    let w = if width > 40.0 { width } else { 40.0 }
     let ready = s.story.preview_replaceable.len()
     let shift = fmt2(s.story.preview_shift)
     let moved = s.story.preview_moved.len()
-    studio_heading(mut v, "adopt-preview-card", tr(ko, "Apply cuts to video", "영상에 컷 적용"))
-    studio_text(mut v, "adopt-shift", tr(ko, "$ready ready · ${shift}s shift · $moved scenes moved", "적용 가능 ${ready}개 · ${shift}초 이동 · 장면 ${moved}개 이동"), true)
+    let head_st = v.style(ui.Style { font: th_font(13.0, 500u16), color: .Some(th_fg()) })
+    v.text_box("adopt-preview-card", tr(ko, "Apply cuts to video", "영상에 컷 적용"), .Fixed { pt: w }, .Fixed { pt: 18.0 }, head_st)
+    story_small_text(mut v, "adopt-shift", tr(ko, "$ready ready · ${shift}s shift · $moved scenes moved", "적용 가능 ${ready}개 · ${shift}초 이동 · 장면 ${moved}개 이동"), 400u16, th_muted_fg())
     if !s.story.preview_touched.is_empty() {
         let names = std.text.join(s.story.preview_touched, ", ")
-        studio_text(mut v, "adopt-touched", tr(ko, "Changed scenes: $names", "수정된 장면: $names"), false)
+        story_small_text(mut v, "adopt-touched", tr(ko, "Changed scenes: $names", "수정된 장면: $names"), 400u16, th_fg())
     }
     if s.story.preview_sound {
-        studio_text(mut v, "adopt-sound", tr(ko, "Existing sound remains.", "기존 소리를 유지해요."), true)
+        story_small_text(mut v, "adopt-sound", tr(ko, "Existing sound remains.", "기존 소리를 유지해요."), 400u16, th_muted_fg())
     }
     if !s.story.preview_blocked.is_empty() {
         let names = std.text.join(s.story.preview_blocked, ", ")
-        studio_text(mut v, "adopt-blocked-list", tr(ko, "Exclude first: $names", "먼저 제외할 컷: $names"), false)
+        story_small_text(mut v, "adopt-blocked-list", tr(ko, "Exclude first: $names", "먼저 제외할 컷: $names"), 400u16, th_destructive())
     }
     for cut in s.story.cuts {
         let id = cut.id.clone()
         let picked = s.story.adopt_ids.contains(id)
         let label = if picked { tr(ko, "Included", "포함됨") } else { tr(ko, "Excluded", "제외됨") }
-        story_actions(mut v, "adopt-$id", width) { mut v =>
-            studio_button(mut v, "adopt-toggle", label, .Story(.ToggleAdoptCut(id.clone())), picked)
-            studio_text(mut v, "adopt-cut-label", "$id · ${fmt1(cut.seconds)}s", true)
+        v.row("adopt-$id", ui.Box { w: .Fixed { pt: w }, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            th_button_on(mut v, "adopt-toggle", label, if picked { "check" } else { "" }, .Ghost, .Xs, false, true, StudioMsg.Story(.ToggleAdoptCut(id.clone())), th_popover())
+            story_small_text(mut v, "adopt-cut-label", "$id · ${fmt1(cut.seconds)}s", 400u16, th_muted_fg())
         }
     }
-    story_actions(mut v, "adopt-actions", width) { mut v =>
+    v.row("adopt-actions", ui.Box { w: .Fixed { pt: w }, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
         if s.story.preview_blocked.is_empty() && ready > 0 {
-            studio_button(mut v, "adopt-apply", tr(ko, "Apply cuts", "컷 적용"), .Story(.ApplyAdopt), true)
+            th_button_on(mut v, "adopt-apply", tr(ko, "Apply cuts", "컷 적용"), "check", .Primary, .Xs, false, true, StudioMsg.Story(.ApplyAdopt), th_popover())
         }
-        studio_button(mut v, "adopt-cancel", tr(ko, "Cancel", "취소"), .Story(.CancelPreview), false)
+        th_button_on(mut v, "adopt-cancel", tr(ko, "Cancel", "취소"), "", .Ghost, .Xs, false, true, StudioMsg.Story(.CancelPreview), th_popover())
     }
 }
 
 priv fn draw_story_versions(s: StudioState, mut v: ui.View<StudioMsg>, width: f32) {
     let ko = s.ko
+    let w = if width > 40.0 { width } else { 40.0 }
     if s.story.preview_open {
-        draw_story_preview(s, mut v, width)
+        draw_story_preview(s, mut v, w)
         return
     }
     if !s.story.draft_token.is_empty() {
-        story_actions(mut v, "story-draft-row", width) { mut v =>
-            ui.kit.badge(mut v, "story-draft-badge", tr(ko, "Working draft", "작업 초안"), .Warn, .Dark)
-            studio_button(mut v, "story-discard-draft", tr(ko, "Discard draft", "초안 버리기"), .Story(.DiscardDraft), false)
+        v.row("story-draft-row", ui.Box { w: .Fixed { pt: w }, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            story_small_text(mut v, "story-draft-badge", tr(ko, "Working draft", "작업 초안"), 500u16, th_brand())
+            th_button_on(mut v, "story-discard-draft", tr(ko, "Discard draft", "초안 버리기"), "", .Ghost, .Xs, false, true, StudioMsg.Story(.DiscardDraft), th_popover())
         }
     }
     if s.story.cuts.is_empty() {
-        studio_text(mut v, "story-versions-empty", tr(ko, "Add a cut to start a storyboard.", "컷을 추가해 스토리보드를 시작하세요."), true)
+        story_small_text(mut v, "story-versions-empty", tr(ko, "Add a cut to start a storyboard.", "컷을 추가해 스토리보드를 시작하세요."), 400u16, th_muted_fg())
     } else {
-        story_actions(mut v, "adopt-open-row", width) { mut v =>
-            studio_button(mut v, "save-version", tr(ko, "Save version", "버전 저장"), .Story(.SaveVersion), true)
-            studio_button(mut v, "adopt-open", tr(ko, "Preview changes", "적용 미리보기"), .Story(.PreviewAdopt), false)
+        v.row("adopt-open-row", ui.Box { w: .Fixed { pt: w }, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            th_button_on(mut v, "save-version", tr(ko, "Save version", "버전 저장"), "plus", .Primary, .Xs, false, true, StudioMsg.Story(.SaveVersion), th_popover())
+            th_button_on(mut v, "adopt-open", tr(ko, "Preview changes", "적용 미리보기"), "eye", .Ghost, .Xs, false, true, StudioMsg.Story(.PreviewAdopt), th_popover())
         }
     }
     if !s.story.combine_ids.is_empty() {
-        studio_button(mut v, "combine-versions", tr(ko, "Combine selected", "선택 버전 합치기"), .Story(.CombineVersions), true)
+        th_button_on(mut v, "combine-versions", tr(ko, "Combine selected", "선택 버전 합치기"), "", .Primary, .Xs, false, true, StudioMsg.Story(.CombineVersions), th_popover())
     }
     for version in s.story.versions {
         let vid = version.id.clone()
         let highlighted = s.story.combine_ids.contains(vid)
-        let card = story_card(mut v, version.active || highlighted)
+        let card = story_card_style(mut v, version.active || highlighted)
         let title = if version.title.is_empty() { vid.clone() } else { version.title.clone() }
         v.col("version-$vid", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: card }) { mut v =>
-            studio_heading(mut v, "ver-title", title)
+            let title_st = v.style(ui.Style { font: th_font(13.0, 500u16), color: .Some(th_fg()) })
+            v.text_box("ver-title", title, .Fill, .Fixed { pt: 18.0 }, title_st)
             let count = version.cuts.len()
             let label = if version.active { tr(ko, "Working", "작업 중") } else { version.origin.clone() }
-            studio_text(mut v, "ver-meta", tr(ko, "$vid · $label · $count cuts", "$vid · $label · 컷 ${count}개"), true)
+            story_small_text(mut v, "ver-meta", tr(ko, "$vid · $label · $count cuts", "$vid · $label · 컷 ${count}개"), 400u16, th_muted_fg())
             if !version.active {
-                story_actions(mut v, "ver-actions", width) { mut v =>
-                    studio_button(mut v, "ver-select", tr(ko, "Use version", "이 버전 사용"), .Story(.SelectVersion(vid.clone())), false)
+                v.row("ver-actions", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                    th_button_on(mut v, "ver-select", tr(ko, "Use version", "이 버전 사용"), "", .Ghost, .Xs, false, true, StudioMsg.Story(.SelectVersion(vid.clone())), th_popover())
                     if version.kind == "board" && vid != s.story.draft_base {
                         let toggle = if highlighted { tr(ko, "Unpick", "선택 해제") } else { tr(ko, "Combine", "합치기") }
-                        studio_button(mut v, "ver-combine", toggle, .Story(.ToggleCombine(vid.clone())), false)
+                        th_button_on(mut v, "ver-combine", toggle, "", .Ghost, .Xs, false, true, StudioMsg.Story(.ToggleCombine(vid.clone())), th_popover())
                     }
                 }
             }
@@ -1107,26 +1211,150 @@ priv fn draw_story_versions(s: StudioState, mut v: ui.View<StudioMsg>, width: f3
 
 pub fn draw_story(s: StudioState, mut v: ui.View<StudioMsg>, width: f32, height: f32) {
     let ko = s.ko
-    let inner = ui.nonneg_f32(width - 24.0)
-    let root = v.style(ui.Style { bg: .Some(studio_bg()), pad: ui.Insets.all(12.0) })
-    v.col("story-root", ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: height }, gap: 8.0, style: root }) { mut v =>
-        if height > 260.0 { studio_heading(mut v, "story-title", tr(ko, "Storyboard", "스토리보드")) }
-        ui.kit.segments(mut v, "story-modes", [
-            tr(ko, "Cuts", "컷"), tr(ko, "Canvas", "캔버스"), tr(ko, "Versions", "버전")
-        ], s.story.mode, if inner < 320.0 { inner } else { 320.0 }, .Dark, |ix| StudioMsg.Story(.Mode(ix)))
-        v.scroll("story-body-scroll", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
-            if s.selected_doc.is_none() {
-                studio_text(mut v, "story-no-item", tr(ko, "Select an item to plan.", "기획할 항목을 고르세요."), true)
-                return
+    v.col("story-root", ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: height }, gap: 0.0 }) { mut v =>
+        v.row("story-header", ui.Box {
+            w: .Fixed { pt: width }
+            h: .Fixed { pt: 36.0 }
+            gap: 8.0
+            align: .Center
+            justify: .SpaceBetween
+            pad: ui.Insets { left: 16.0, top: 0.0, right: 16.0, bottom: 0.0 }
+        }) { mut v =>
+            let label_st = v.style(ui.Style { font: th_font(12.0, 400u16), color: .Some(th_fg()) })
+            v.text_box("story-title", tr(ko, "Storyboard", "스토리보드"), .Hug, .Fixed { pt: 16.0 }, label_st)
+            th_icon_button(mut v, "story-close", "x", .Ghost, 28.0, 16.0, false, true, StudioMsg.SetTab(StudioTab.Editor.index().to_u8()))
+        }
+        v.rect("story-gap", ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: 4.0 } })
+        let cw = ui.nonneg_f32(width - 32.0)
+        let ch = ui.nonneg_f32(height - 40.0)
+        v.row("story-board-row", ui.Box {
+            w: .Fixed { pt: width }
+            h: .Fixed { pt: ch }
+            gap: 0.0
+            pad: ui.Insets { left: 16.0, top: 0.0, right: 16.0, bottom: 0.0 }
+        }) { mut v =>
+            draw_story_board(s, mut v, cw, ch)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Canvas overlays owned by the page (error banner, selection bar, panel)
+// ---------------------------------------------------------------------------
+
+priv fn draw_story_error(s: StudioState, mut v: ui.View<StudioMsg>, cw: f32, ch: f32) {
+    let ko = s.ko
+    let panel_st = v.style(ui.Style {
+        bg: .Some(th_popover())
+        border_w: 1.0
+        border: .Some(th_over(th_popover(), 0xFAFAFA, 0.10))
+        radius: 8.0
+        pad: ui.Insets { left: 8.0, top: 4.0, right: 4.0, bottom: 4.0 }
+    })
+    v.col("story-error-anchor", ui.Box { w: .Fixed { pt: cw }, h: .Fixed { pt: ch }, gap: 0.0 }) { mut v =>
+        v.rect("story-error-top", ui.Box { w: .Fill, h: .Fixed { pt: 12.0 } })
+        v.row("story-error-row", ui.Box { w: .Fixed { pt: cw }, h: .Fixed { pt: 32.0 }, gap: 0.0, align: .Center, justify: .Center }) { mut v =>
+            v.row("story-error", ui.Box { w: .Hug, h: .Fixed { pt: 32.0 }, gap: 6.0, align: .Center, style: panel_st }) { mut v =>
+                let msg = story_fit_text(s.story.error.clone(), 320.0, 12.0)
+                story_small_text(mut v, "story-error-text", msg, 400u16, th_destructive())
+                th_button_on(mut v, "story-error-clear", tr(ko, "Dismiss", "닫기"), "", .Ghost, .Xs, false, true, StudioMsg.Story(.ClearError), th_popover())
             }
-            if !s.story.error.is_empty() {
-                studio_text(mut v, "story-error", s.story.error, false)
-                studio_button(mut v, "story-error-clear", tr(ko, "Dismiss", "닫기"), .Story(.ClearError), false)
+        }
+    }
+}
+
+priv fn draw_story_selection_bar(s: StudioState, mut v: ui.View<StudioMsg>, cw: f32, ch: f32) {
+    let ko = s.ko
+    let note_id = s.story.note_id.clone()
+    let has_note = !note_id.is_empty()
+    let arrow_tag = ""
+    let has_arrow = false
+    for item in s.story.canvas {
+        if s.story.selection.contains(item.id) && item.kind == "arrow" {
+            let (_x1, _y1, _x2, _y2, tag) = story_arrow_abs(item)
+            arrow_tag = tag
+            has_arrow = true
+        }
+    }
+    let panel_st = v.style(ui.Style {
+        bg: .Some(th_popover())
+        border_w: 1.0
+        border: .Some(th_over(th_popover(), 0xFAFAFA, 0.10))
+        radius: 8.0
+        pad: ui.Insets { left: 8.0, top: 6.0, right: 8.0, bottom: 6.0 }
+    })
+    v.col("story-select-anchor", ui.Box { w: .Fixed { pt: cw }, h: .Fixed { pt: ch }, gap: 0.0 }) { mut v =>
+        v.rect("story-select-top", ui.Box { w: .Fill, h: .Fixed { pt: 12.0 } })
+        v.row("story-select-row", ui.Box { w: .Fixed { pt: cw }, h: .Fixed { pt: 44.0 }, gap: 0.0, align: .Center, justify: .Center }) { mut v =>
+            v.row("story-select", ui.Box { w: .Hug, h: .Fixed { pt: 44.0 }, gap: 6.0, align: .Center, style: panel_st }) { mut v =>
+                if has_note {
+                    let field_key = "note-text-${s.story.item_id.len()}-${s.story.item_id}-$note_id"
+                    let spec = th_field_on(mut v, th_popover())
+                    let fspec = ui.FieldSpec { w: .Fixed { pt: 220.0 }, h: .Fixed { pt: 32.0 }, font: spec.font, style: spec.style }
+                    v.field(field_key, tr(ko, "Note text", "메모 내용"), s.story.note_text, fspec, |move val| StudioMsg.Story(.NoteInput(move val)))
+                    story_field_focus(mut v)
+                    th_button_on(mut v, "note-save", tr(ko, "Save note", "메모 저장"), "check", .Primary, .Xs, false, s.story.note_dirty, StudioMsg.Story(.SaveNote), th_popover())
+                    if s.story.note_dirty {
+                        th_button_on(mut v, "note-revert", tr(ko, "Revert", "취소"), "", .Ghost, .Xs, false, true, StudioMsg.Story(.RevertNote), th_popover())
+                    }
+                } else {
+                    story_small_text(mut v, "story-selected-label", tr(ko, "Selected", "선택됨"), 400u16, th_muted_fg())
+                }
+                if has_arrow {
+                    let tag_label = if arrow_tag == "subject" { tr(ko, "Subject", "피사체") } else if arrow_tag == "entrance" { tr(ko, "Entrance", "등장") } else { tr(ko, "Camera", "카메라") }
+                    th_button_on(mut v, "story-arrow-tag", tr(ko, "Motion: $tag_label", "모션: $tag_label"), "", .Ghost, .Xs, false, true, StudioMsg.Story(.ArrowTag((s.story.arrow_tag + 1u64) % 3u64)), th_popover())
+                }
+                th_icon_button_on(mut v, "story-delete", "trash-2", .Ghost, 24.0, 12.0, false, true, StudioMsg.Story(.DeleteSelected), th_popover())
             }
-            match s.story.mode {
-                1 => draw_story_canvas(s, mut v, inner, ui.nonneg_f32(height - 140.0))
-                2 => draw_story_versions(s, mut v, inner)
-                _ => draw_story_cuts(s, mut v, inner)
+        }
+    }
+}
+
+priv fn draw_story_panel(s: StudioState, mut v: ui.View<StudioMsg>, cw: f32, ch: f32) {
+    let ko = s.ko
+    let panel_w = cw - 24.0
+    if panel_w > 380.0 { panel_w = 380.0 }
+    if panel_w < 140.0 { panel_w = cw }
+    let top = 12.0
+    if top > ch { top = 0.0 }
+    let body_h = ch - 12.0 - 60.0
+    if body_h < 60.0 { body_h = ch - top }
+    if body_h < 20.0 { body_h = 20.0 }
+    let panel_st = v.style(ui.Style {
+        bg: .Some(th_popover())
+        border_w: 1.0
+        border: .Some(th_over(th_popover(), 0xFAFAFA, 0.10))
+        radius: 8.0
+        pad: ui.Insets.all(10.0)
+    })
+    v.col("story-panel-anchor", ui.Box { w: .Fixed { pt: cw }, h: .Fixed { pt: ch }, gap: 0.0 }) { mut v =>
+        v.rect("story-panel-top", ui.Box { w: .Fill, h: .Fixed { pt: top } })
+        v.row("story-panel-row", ui.Box { w: .Fixed { pt: cw }, h: .Fixed { pt: body_h }, gap: 0.0, align: .Start }) { mut v =>
+            v.rect("story-panel-left", ui.Box { w: .Fixed { pt: 12.0 }, h: .Fixed { pt: body_h } })
+            v.col("story-panel", ui.Box { w: .Fixed { pt: panel_w }, h: .Fixed { pt: body_h }, gap: 8.0, style: panel_st }) { mut v =>
+                v.row("story-panel-head", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, gap: 4.0, align: .Center }) { mut v =>
+                    th_button_on(mut v, "story-panel-cuts", tr(ko, "Cuts", "컷"), "list", if s.story.mode == 0 { .Secondary } else { .Ghost }, .Xs, false, true, StudioMsg.Story(.Mode(0)), th_popover())
+                    th_button_on(mut v, "story-panel-versions", tr(ko, "Versions", "버전"), "layers", if s.story.mode == 2 { .Secondary } else { .Ghost }, .Xs, false, true, StudioMsg.Story(.Mode(2)), th_popover())
+                    v.rect("story-panel-spacer", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 } })
+                    th_icon_button_on(mut v, "story-panel-close", "x", .Ghost, 24.0, 12.0, false, true, StudioMsg.Story(.Mode(1)), th_popover())
+                }
+                if !s.story.error.is_empty() {
+                    v.row("story-panel-error-row", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                        story_small_text(mut v, "story-error", story_fit_text(s.story.error.clone(), panel_w - 80.0, 12.0), 400u16, th_destructive())
+                        th_button_on(mut v, "story-error-dismiss", tr(ko, "Dismiss", "닫기"), "", .Ghost, .Xs, false, true, StudioMsg.Story(.ClearError), th_popover())
+                    }
+                }
+                if s.selected_doc.is_none() {
+                    story_small_text(mut v, "story-no-item", tr(ko, "Select an item to plan.", "기획할 항목을 고르세요."), 400u16, th_muted_fg())
+                } else {
+                    v.scroll("story-panel-scroll", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+                        if s.story.mode == 2 {
+                            draw_story_versions(s, mut v, panel_w - 20.0)
+                        } else {
+                            draw_story_cuts(s, mut v, panel_w - 20.0)
+                        }
+                    }
+                }
             }
         }
     }

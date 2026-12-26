@@ -49,6 +49,7 @@ pub extern service PlayerNative {
     @objc("play") fn player_play(player: PObj)
     @objc("pause") fn player_pause(player: PObj)
     @objc("rate") fn player_rate(player: PObj) -> f32
+    @objc("setMuted:") fn player_mute(player: PObj, muted: bool)
     @objc("currentTime") fn player_time(player: PObj) -> CMTime
     @objc("seekToTime:toleranceBefore:toleranceAfter:")
     fn player_seek(player: PObj, move t: CMTime, move before: CMTime, move after: CMTime)

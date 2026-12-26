@@ -276,7 +276,8 @@ test "caption drafts stay local until applied and clip selection steps" {
             on_edit(ws, mut s, EditMsg.CancelCaption)
             on_edit(ws, mut s, EditMsg.AddCaption)
             assert s.edit.caption_new
-            assert s.edit.caption_draft == ""
+            assert s.edit.caption_draft == "New caption"
+            assert s.edit.caption_size == "77"
             assert s.edit.caption_scene == 0
             let rev_before = s.edit.revision.clone()
             on_edit(ws, mut s, EditMsg.CaptionText("Draft only"))
@@ -344,19 +345,19 @@ test "editor fits the decoded variant and exposes transport, thumbnails and stat
         let strip = root.child("edit-strip")
         let controls = root.child("edit-transport")
         let keys = [
-            root.child("edit-header").child("edit-status"),
+            root.child("edit-caption-bar").child("edit-caption-apply"),
             root.child("edit-ruler").child("edit-ruler-hit"),
             strip.child("edit-strip-hit"),
             controls.child("edit-play"),
-            controls.child("edit-out"),
+            controls.child("edit-time"),
         ]
         for key in keys {
             let rect = scene.rect_of(key) ?? ui.Rect.zero()
-            assert rect.w >= 36.0 && rect.h >= 20.0
+            assert rect.w >= 24.0 && rect.h >= 20.0
             assert rect.x >= 0.0 && rect.y >= 0.0 && rect.right() <= width && rect.bottom() <= height
         }
         let thumb = scene.rect_of(strip.child("edit-strip-thumbs").child("edit-thumb-cell-0").child("edit-thumb-0")) ?? ui.Rect.zero()
-        assert thumb.w > 24.0 && thumb.h >= 47.0
+        assert thumb.w > 12.0 && thumb.h >= 47.0
         assert (thumb.w / thumb.h - 16.0 / 9.0).abs() < 0.05
     }
     let tiny = ui.Scene.open<StudioMsg>(64, 160.0, 140.0)
@@ -365,6 +366,208 @@ test "editor fits the decoded variant and exposes transport, thumbnails and stat
     let _ = tiny.step_with(s, mut shell, ui.OutlineText {}, edit_test_draw)
     let notice = tiny.rect_of(ui.key("edit-tiny").child("edit-tiny-text")) ?? ui.Rect.zero()
     assert notice.w > 100.0 && notice.right() <= 160.0 && notice.bottom() <= 140.0
+}
+
+priv fn edit_test_pane_state() -> (StudioState, ui.ImageId) {
+    let .Some(slot) = ui.ExternalSlot.new(1u32) else { assert false; return (StudioState { workspace_name: "S", workspace_root: "/s" }, ui.ImageId.none()) }
+    let img = ui.ImageId.external(slot)
+    let s = StudioState {
+        workspace_name: "Studio"
+        workspace_root: "/studio"
+        items: [
+            cutfac.core.ItemSummary { id: "item-1", title: "Morning pour-over", status: "review", format: "", media_count: 1, open_feedback: 0, awaiting_decision: 0 },
+        ]
+        selected_index: 0
+        selected_doc: .Some(cutfac.core.ItemDoc { title: "Morning pour-over", status: "review" })
+        media: "[9x16] Morning pour-over.mp4"
+        media_files: ["[9x16] Morning pour-over.mp4"]
+        duration: 14.0
+        playhead: 0.0
+        player: PlayerState {
+            frame: img
+            thumbs: [img, img, img, img, img, img, img, img, img, img, img, img]
+            width: 1080
+            height: 1920
+        }
+    }
+    (s, img)
+}
+
+test "editor pane reproduces the reference layout for normal, playing, range and caption states" {
+    let (s, _img) = edit_test_pane_state()
+    let sh = ui.Window.headless(.Dark)
+    // Normal state (reference 20): 629x746 pane.
+    let scene = ui.Scene.open<StudioMsg>(512, 629.0, 746.0)
+    defer scene.close()
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, edit_test_draw)
+    let root = ui.key("edit-root")
+    let rr = scene.rect_of(root) ?? ui.Rect.zero()
+    assert (rr.x - 0.0).abs() < 0.01 && (rr.y - 0.0).abs() < 0.01 && (rr.w - 629.0).abs() < 0.01 && (rr.h - 746.0).abs() < 0.01
+    let split = scene.rect_of(root.child("edit-toolbar").child("edit-toolbar-right").child("edit-split")) ?? ui.Rect.zero()
+    assert (split.x - 437.4).abs() < 1.0 && (split.y - 4.0).abs() < 0.5 && (split.h - 24.0).abs() < 0.1
+    assert (split.right() - 499.6).abs() < 1.5
+    let add = scene.rect_of(root.child("edit-toolbar").child("edit-toolbar-right").child("edit-caption-add")) ?? ui.Rect.zero()
+    assert (add.right() - 613.0).abs() < 0.5 && (add.y - 4.0).abs() < 0.5 && (add.h - 24.0).abs() < 0.1
+    let stage = scene.rect_of(root.child("edit-stage-row")) ?? ui.Rect.zero()
+    assert (stage.x - 16.0).abs() < 0.1 && (stage.y - 40.0).abs() < 0.1 && (stage.w - 597.0).abs() < 0.1 && (stage.h - 550.0).abs() < 0.1
+    let frame = scene.rect_of(root.child("edit-stage-row").child("edit-stage").child("edit-stage-frame")) ?? ui.Rect.zero()
+    assert (frame.w - 309.375).abs() < 0.2 && (frame.h - 550.0).abs() < 0.1 && (frame.x - 159.8125).abs() < 0.2
+    let ruler = scene.rect_of(root.child("edit-ruler")) ?? ui.Rect.zero()
+    assert (ruler.y - 602.0).abs() < 0.1 && (ruler.h - 24.0).abs() < 0.1
+    let strip = scene.rect_of(root.child("edit-strip")) ?? ui.Rect.zero()
+    assert (strip.y - 630.0).abs() < 0.1 && (strip.h - 56.0).abs() < 0.1 && (strip.w - 597.0).abs() < 0.1
+    let transport = scene.rect_of(root.child("edit-transport")) ?? ui.Rect.zero()
+    assert (transport.y - 698.0).abs() < 0.1 && (transport.h - 32.0).abs() < 0.1
+    let play = scene.rect_of(root.child("edit-transport").child("edit-play")) ?? ui.Rect.zero()
+    assert (play.x - 16.0).abs() < 0.1 && (play.w - 32.0).abs() < 0.1 && (play.h - 32.0).abs() < 0.1
+    let time = scene.rect_of(root.child("edit-transport").child("edit-time")) ?? ui.Rect.zero()
+    assert (time.x - 56.0).abs() < 0.1 && (time.w - 238.3).abs() < 0.5 && (time.h - 28.0).abs() < 0.1
+    let mute = scene.rect_of(root.child("edit-transport").child("edit-mute")) ?? ui.Rect.zero()
+    assert (mute.x - 319.3).abs() < 0.5 && (mute.w - 36.0).abs() < 0.1 && (mute.h - 28.0).abs() < 0.1
+    let loop_btn = scene.rect_of(root.child("edit-transport").child("edit-loop")) ?? ui.Rect.zero()
+    assert (loop_btn.x - 363.3).abs() < 0.5 && (loop_btn.w - 36.0).abs() < 0.1
+    let zoom = scene.rect_of(root.child("edit-transport").child("edit-zoom")) ?? ui.Rect.zero()
+    assert (zoom.x - 407.3).abs() < 0.5 && (zoom.w - 28.0).abs() < 0.1
+    // Ruler labels: every 2s at this zoom, edge labels aligned to the ends.
+    let l0 = scene.rect_of(root.child("edit-ruler").child("edit-ruler-labels-col").child("edit-ruler-labels").child("edit-ruler-label-0")) ?? ui.Rect.zero()
+    assert (l0.x - 16.0).abs() < 0.1 && (l0.y - 604.0).abs() < 0.1 && (l0.h - 12.0).abs() < 0.1
+    let l1 = scene.rect_of(root.child("edit-ruler").child("edit-ruler-labels-col").child("edit-ruler-labels").child("edit-ruler-label-1")) ?? ui.Rect.zero()
+    assert (l1.x - 82.6).abs() < 0.5
+    let l7 = scene.rect_of(root.child("edit-ruler").child("edit-ruler-labels-col").child("edit-ruler-labels").child("edit-ruler-label-7")) ?? ui.Rect.zero()
+    assert (l7.x - 575.6).abs() < 0.5
+
+    // Playing state (reference 22): pause icon and enabled Split.
+    let sp = s.clone()
+    sp.playing = true
+    sp.playhead = 3.6
+    scene.invalidate()
+    let _ = scene.step_with(sp, mut sh, ui.OutlineText {}, edit_test_draw)
+    assert scene.rect_of(root.child("edit-transport").child("edit-play").child("icon")) is .Some(_)
+
+    // Range selected (reference 23): range bar pushes the stage down by 44 and controls up by 11.
+    let sr = s.clone()
+    sr.playhead = 6.567
+    sr.range_start = 6.567
+    sr.range_end = 10.767
+    scene.invalidate()
+    let _ = scene.step_with(sr, mut sh, ui.OutlineText {}, edit_test_draw)
+    let bar = scene.rect_of(root.child("edit-range-bar")) ?? ui.Rect.zero()
+    assert (bar.x - 16.0).abs() < 0.1 && (bar.y - 40.0).abs() < 0.1 && (bar.w - 597.0).abs() < 0.1 && (bar.h - 32.0).abs() < 0.1
+    let stage_r = scene.rect_of(root.child("edit-stage-row")) ?? ui.Rect.zero()
+    assert (stage_r.y - 84.0).abs() < 0.1 && (stage_r.h - 495.0).abs() < 0.1
+    let strip_r = scene.rect_of(root.child("edit-strip")) ?? ui.Rect.zero()
+    assert (strip_r.y - 619.0).abs() < 0.1
+    let transport_r = scene.rect_of(root.child("edit-transport")) ?? ui.Rect.zero()
+    assert (transport_r.y - 687.0).abs() < 0.1
+    assert scene.rect_of(root.child("edit-range-bar").child("edit-range-length")) is .Some(_)
+    assert scene.rect_of(root.child("edit-range-bar").child("edit-range-keep")) is .Some(_)
+    assert scene.rect_of(root.child("edit-range-bar").child("edit-range-delete")) is .Some(_)
+
+    // Caption editing (reference 24): caption bar, hint, gold border, range on the strip and media strip.
+    let sc = s.clone()
+    sc.edit.revision = "rev-1"
+    sc.edit.caption_new = true
+    sc.edit.caption_scene = 0
+    sc.edit.caption_ix = -1
+    sc.edit.caption_new_id = "cap-1"
+    sc.edit.caption_draft = "New caption"
+    sc.edit.caption_size = "77"
+    sc.edit.caption_color = "#ffffff"
+    sc.edit.caption_base_revision = "rev-1"
+    sc.playhead = 6.567
+    scene.invalidate()
+    let _ = scene.step_with(sc, mut sh, ui.OutlineText {}, edit_test_draw)
+    let bar_c = scene.rect_of(root.child("edit-caption-bar")) ?? ui.Rect.zero()
+    assert (bar_c.y - 4.0).abs() < 0.1 && (bar_c.h - 36.0).abs() < 0.1 && (bar_c.w - 597.0).abs() < 0.1
+    let field = scene.rect_of(root.child("edit-caption-bar").child("edit-caption-text")) ?? ui.Rect.zero()
+    assert (field.x - 16.0).abs() < 0.1 && (field.y - 4.0).abs() < 0.1 && (field.w - 392.7).abs() < 1.0 && (field.h - 36.0).abs() < 0.1
+    let swatch = scene.rect_of(root.child("edit-caption-bar").child("edit-caption-color")) ?? ui.Rect.zero()
+    assert (swatch.w - 24.0).abs() < 0.1 && (swatch.h - 24.0).abs() < 0.1
+    let apply = scene.rect_of(root.child("edit-caption-bar").child("edit-caption-apply")) ?? ui.Rect.zero()
+    assert (apply.right() - 613.0).abs() < 0.5 && (apply.h - 24.0).abs() < 0.1
+    let hint = scene.rect_of(root.child("edit-caption-hint-row")) ?? ui.Rect.zero()
+    assert (hint.y - 44.0).abs() < 0.1 && (hint.h - 16.0).abs() < 0.1
+    let stage_c = scene.rect_of(root.child("edit-stage-row")) ?? ui.Rect.zero()
+    assert (stage_c.y - 72.0).abs() < 0.1 && (stage_c.h - 366.0).abs() < 0.1
+    let strip_c = scene.rect_of(root.child("edit-strip")) ?? ui.Rect.zero()
+    assert (strip_c.y - 478.0).abs() < 0.1
+    let transport_c = scene.rect_of(root.child("edit-transport")) ?? ui.Rect.zero()
+    assert (transport_c.y - 546.0).abs() < 0.1
+    let media = scene.rect_of(root.child("edit-media-panel")) ?? ui.Rect.zero()
+    assert (media.y - 590.0).abs() < 0.1 && (media.h - 140.0).abs() < 0.1
+    assert scene.rect_of(root.child("edit-media-panel").child("edit-media-tiles").child("edit-media-draft")) is .Some(_)
+    assert scene.rect_of(root.child("edit-media-panel").child("edit-media-tiles").child("edit-media-tile-0")) is .Some(_)
+    assert scene.rect_of(root.child("edit-strip").child("edit-range-overlay")) is .Some(_)
+}
+
+test "editor exact-time entry, range speed/volume and split from raw footage work" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let ws = edit_test_ws()?
+            let id = edit_test_item(ws, "Range tools")?
+            ws.mkdir("items/$id/references")?
+            ws.write_bytes("items/$id/references/one.mp4", [1u8, 2u8])?
+            ws.write_bytes("items/$id/references/two.mp4", [3u8, 4u8])?
+            let film = "{\"version\":1,\"output\":\"film.mp4\",\"width\":320,\"height\":240,\"fps\":{\"num\":30,\"den\":1},\"scenes\":[{\"id\":\"a\",\"frames\":60,\"background\":\"#101010\",\"video\":{\"src\":\"references/one.mp4\"},\"layers\":[]}]}"
+            let _ = cutfac.core.compose_json(ws, id, "{\"film\":$film}")?
+            let s = edit_test_state(ws, id)
+            assert (s.duration - 2.0).abs() < 0.001
+            // Exact-time entry opens with the playhead, validates and sets the range.
+            on_edit(ws, mut s, .ToggleTime)
+            assert s.edit.time_open && s.edit.time_start == "0:00.0"
+            on_edit(ws, mut s, .TimeStart("0:00.5"))
+            on_edit(ws, mut s, .TimeEnd("0:01.5"))
+            on_edit(ws, mut s, .TimeApply)
+            assert !s.edit.time_open
+            assert (s.range_start - 0.5).abs() < 0.001 && (s.range_end - 1.5).abs() < 0.001
+            assert (s.playhead - 0.5).abs() < 0.001
+            // Invalid times leave the range unchanged.
+            on_edit(ws, mut s, .ToggleTime)
+            on_edit(ws, mut s, .TimeStart("0:01.8"))
+            on_edit(ws, mut s, .TimeEnd("0:00.2"))
+            on_edit(ws, mut s, .TimeApply)
+            assert s.edit.time_open
+            assert (s.range_start - 0.5).abs() < 0.001 && (s.range_end - 1.5).abs() < 0.001
+            on_edit(ws, mut s, .ToggleTime)
+            // Volume command changes the clip track level.
+            let rev0 = s.edit.revision.clone()
+            on_edit(ws, mut s, .RangeVolume(0.5))
+            assert s.edit.revision != rev0
+            let raw = cutfac.core.compose_json(ws, id, "{}")?
+            assert raw.contains("\"volume\":0.5") || raw.contains("\"volume\":0.50")
+            // Speed changes the timeline duration (a saved edit clears the old range).
+            assert s.range_start == -1.0
+            s.range_start = 0.5
+            s.range_end = 1.5
+            let rev1 = s.edit.revision.clone()
+            let dur0 = s.duration
+            on_edit(ws, mut s, .RangeSpeed(2.0))
+            assert s.edit.revision != rev1
+            assert s.duration < dur0
+            // Zoom toggles a window around the selection and back.
+            on_edit(ws, mut s, .ZoomToggle)
+            assert s.edit.zoom_end > s.edit.zoom_start
+            on_edit(ws, mut s, .ZoomToggle)
+            assert s.edit.zoom_end == 0.0 && s.edit.zoom_start == 0.0
+            // Loop starts on; the shortcut toggles it (the button stays disabled without a range).
+            assert s.edit.looping
+            on_edit(ws, mut s, .ToggleLoop)
+            assert !s.edit.looping
+            on_edit(ws, mut s, .ToggleLoop)
+            assert s.edit.looping
+            // Seek / clear-selection messages used by the keyboard shortcuts.
+            on_edit(ws, mut s, EditMsg.Seek(0.75))
+            assert (s.playhead - 0.75).abs() < 0.0001
+            assert !s.playing
+            on_edit(ws, mut s, EditMsg.Seek(-2.0))
+            assert s.playhead == 0.0
+            s.range_start = 0.2
+            s.range_end = 0.8
+            s.r#region = .Some(cutfac.core.Region { x: 0.1, y: 0.1, w: 0.2, h: 0.2, at: 0.5 })
+            on_edit(ws, mut s, EditMsg.ClearSelection)
+            assert s.range_start == -1.0 && s.range_end == -1.0 && s.r#region.is_none()
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -424,7 +627,8 @@ test "editor split, trim, reorder and caption persist through compose_json" {
             s.playhead = 0.5
             on_edit(ws, mut s, EditMsg.AddCaption)
             assert s.edit.caption_new
-            assert s.edit.caption_draft == ""
+            assert s.edit.caption_draft == "New caption"
+            assert s.edit.caption_size == "23"
             assert s.edit.revision == rev3
             on_edit(ws, mut s, EditMsg.CaptionText("Discarded title"))
             on_edit(ws, mut s, EditMsg.CancelCaption)
@@ -434,7 +638,7 @@ test "editor split, trim, reorder and caption persist through compose_json" {
             assert after_cancel.scenes[1].captions.is_empty()
 
             on_edit(ws, mut s, EditMsg.AddCaption)
-            assert s.edit.caption_new && s.edit.caption_draft == ""
+            assert s.edit.caption_new && s.edit.caption_draft == "New caption"
             on_edit(ws, mut s, EditMsg.CaptionText("Edited title"))
             on_edit(ws, mut s, EditMsg.ApplyCaption)
             assert !s.edit.caption_new
@@ -526,7 +730,8 @@ test "caption drafts escape, apply a new caption and preserve untouched pixel co
             // Add caption opens a blank, reachable draft without writing anything.
             on_edit(ws, mut s, EditMsg.AddCaption)
             assert s.edit.caption_new
-            assert s.edit.caption_draft == ""
+            assert s.edit.caption_draft == "New caption"
+            assert s.edit.caption_size == "51"
             assert s.edit.revision == rev0
             on_edit(ws, mut s, EditMsg.CaptionText("Second line"))
             on_edit(ws, mut s, EditMsg.CaptionSizeText("64"))
@@ -582,7 +787,8 @@ test "captioning render.mp4 preserves the raw file, occupied outputs and fractio
             // Add only starts a local blank draft; nothing is written on disk.
             on_edit(ws, mut s, EditMsg.AddCaption)
             assert s.edit.caption_new
-            assert s.edit.caption_draft == ""
+            assert s.edit.caption_draft == "New caption"
+            assert s.edit.caption_size == "51"
             assert s.selected_composition.is_none()
             assert !(ws.exists("items/$id/composition.json")?)
             on_edit(ws, mut s, EditMsg.CaptionText("Discard me"))
@@ -601,7 +807,8 @@ test "captioning render.mp4 preserves the raw file, occupied outputs and fractio
             ws.write_bytes("items/$id/render.mp4", [1u8, 2u8, 3u8, 4u8])?
 
             on_edit(ws, mut s, EditMsg.AddCaption)
-            assert s.edit.caption_new && s.edit.caption_draft == ""
+            assert s.edit.caption_new && s.edit.caption_draft == "New caption"
+            assert s.edit.caption_size == "51"
             on_edit(ws, mut s, EditMsg.CaptionText("Hello caption"))
             on_edit(ws, mut s, .CaptionPlace(true))
             let stage = ui.Rect.new(0.0, 0.0, 100.0, 200.0)
@@ -738,5 +945,377 @@ test "editor previews the actual revision, publishes a GPU film and detaches sta
         on_edit(ws, mut s, .TogglePlay)
         assert !s.playing && s.edit.preview_status == "failed"
         assert ws.read_text(path)? == "not the rendered preview"
+    }
+}
+
+priv fn edit_test_input(
+    ws: cutfac.core.Workspace,
+    mut scene: ui.Scene<StudioMsg>,
+    mut s: StudioState,
+    ev: ui.Input,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopHost } {
+    let sent: Option<StudioMsg> = .None
+    scene.input_with(mut sent, ev, |_, mut v| edit_test_draw(s, mut v), |mut out, move msg, move cmds| {
+        out = .Some(move msg)
+        move cmds
+    })
+    if sent is .Some(msg) {
+        match msg {
+            .Edit(m) => on_edit(ws, mut s, m.clone())
+            _ => {}
+        }
+    }
+}
+
+priv fn edit_test_key(
+    ws: cutfac.core.Workspace,
+    mut scene: ui.Scene<StudioMsg>,
+    mut s: StudioState,
+    key: ui.KeyIn,
+    mods: ui.Mods,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopHost } {
+    edit_test_input(ws, mut scene, mut s, ui.Input.Key { key, mods })
+}
+
+test "editor keyboard shortcuts drive playback, selection and mute; text fields win" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let ws = edit_test_ws()?
+            let id = edit_test_item(ws, "Keys")?
+            ws.write_bytes("items/$id/clip.mp4", [1u8, 2u8])?
+            let s = edit_test_state(ws, id)
+            s.duration = 14.0
+            s.playhead = 2.0
+            s.player.width = 1080
+            s.player.height = 1920
+            s.player.meta = PlayerMedia { fps: 24.0, duration: 14.0 }
+            let scene = ui.Scene.open<StudioMsg>(512, 629.0, 746.0)
+            defer scene.close()
+            let sh = ui.Window.headless(.Dark)
+            let _ = scene.step_with(s, mut sh, ui.OutlineText {}, edit_test_draw)
+            // Space toggles play; Left/Right step one frame; Shift steps ten.
+            s.playhead = 2.0
+            s.playing = false
+            edit_test_key(ws, mut scene, mut s, ui.KeyIn.Space, ui.Mods {})
+            assert s.playing
+            edit_test_key(ws, mut scene, mut s, ui.KeyIn.Space, ui.Mods {})
+            assert !s.playing
+            s.playhead = 2.0
+            edit_test_key(ws, mut scene, mut s, ui.KeyIn.Right, ui.Mods {})
+            assert (s.playhead - (2.0 + 1.0 / 24.0)).abs() < 0.0001
+            edit_test_key(ws, mut scene, mut s, ui.KeyIn.Left, ui.Mods {})
+            assert (s.playhead - 2.0).abs() < 0.0001
+            edit_test_key(ws, mut scene, mut s, ui.KeyIn.Right, ui.Mods { shift: true })
+            assert (s.playhead - (2.0 + 10.0 / 24.0)).abs() < 0.0001
+            edit_test_key(ws, mut scene, mut s, ui.KeyIn.Left, ui.Mods { shift: true })
+            assert (s.playhead - 2.0).abs() < 0.0001
+            // M mutes.
+            assert !s.edit.muted
+            edit_test_key(ws, mut scene, mut s, ui.KeyIn.Char { ch: 109u32 }, ui.Mods {})
+            assert s.edit.muted
+            // Home/End seek; I/O mark the selection; Shift+I/O jump to its edges; L toggles loop.
+            edit_test_key(ws, mut scene, mut s, ui.KeyIn.Home, ui.Mods {})
+            assert s.playhead == 0.0
+            edit_test_key(ws, mut scene, mut s, ui.KeyIn.End, ui.Mods {})
+            assert (s.playhead - 14.0).abs() < 0.0001
+            s.playhead = 3.0
+            edit_test_key(ws, mut scene, mut s, ui.KeyIn.Char { ch: 105u32 }, ui.Mods {})
+            assert (s.range_start - 3.0).abs() < 0.0001
+            s.playhead = 6.0
+            edit_test_key(ws, mut scene, mut s, ui.KeyIn.Char { ch: 111u32 }, ui.Mods {})
+            assert (s.range_end - 6.0).abs() < 0.0001
+            // Redraw so the range edge bindings (Shift+I / Shift+O) are declared.
+            scene.invalidate()
+            let _ = scene.step_with(s, mut sh, ui.OutlineText {}, edit_test_draw)
+            edit_test_key(ws, mut scene, mut s, ui.KeyIn.Char { ch: 73u32 }, ui.Mods { shift: true })
+            assert (s.playhead - 3.0).abs() < 0.0001
+            edit_test_key(ws, mut scene, mut s, ui.KeyIn.Char { ch: 79u32 }, ui.Mods { shift: true })
+            assert (s.playhead - 6.0).abs() < 0.0001
+            assert s.edit.looping
+            edit_test_key(ws, mut scene, mut s, ui.KeyIn.Char { ch: 108u32 }, ui.Mods {})
+            assert !s.edit.looping
+            // Esc clears the selection (range and area).
+            s.r#region = .Some(cutfac.core.Region { x: 0.1, y: 0.1, w: 0.2, h: 0.2, at: 0.5 })
+            edit_test_key(ws, mut scene, mut s, ui.KeyIn.Escape, ui.Mods {})
+            assert s.range_start == -1.0 && s.range_end == -1.0 && s.r#region.is_none()
+            // Typing guard: a focused editor field (or chat details field) disables every shortcut.
+            s.edit.muted = false
+            s.edit.field_focus = true
+            scene.invalidate()
+            let _ = scene.step_with(s, mut sh, ui.OutlineText {}, edit_test_draw)
+            edit_test_key(ws, mut scene, mut s, ui.KeyIn.Space, ui.Mods {})
+            edit_test_key(ws, mut scene, mut s, ui.KeyIn.Char { ch: 109u32 }, ui.Mods {})
+            assert !s.playing && !s.edit.muted
+            s.edit.field_focus = false
+            s.chat.details_focus = 2u8
+            scene.invalidate()
+            let _ = scene.step_with(s, mut sh, ui.OutlineText {}, edit_test_draw)
+            edit_test_key(ws, mut scene, mut s, ui.KeyIn.Space, ui.Mods {})
+            edit_test_key(ws, mut scene, mut s, ui.KeyIn.Char { ch: 109u32 }, ui.Mods {})
+            assert !s.playing && !s.edit.muted
+            s.chat.details_focus = 0u8
+            // Typing in the chat composer disables every single-key shortcut too (Space/M/I).
+            s.edit.muted = false
+            s.range_start = -1.0
+            s.range_end = -1.0
+            s.playhead = 3.0
+            s.chat.composer_focus = true
+            scene.invalidate()
+            let _ = scene.step_with(s, mut sh, ui.OutlineText {}, edit_test_draw)
+            edit_test_key(ws, mut scene, mut s, ui.KeyIn.Space, ui.Mods {})
+            edit_test_key(ws, mut scene, mut s, ui.KeyIn.Char { ch: 109u32 }, ui.Mods {})
+            edit_test_key(ws, mut scene, mut s, ui.KeyIn.Char { ch: 105u32 }, ui.Mods {})
+            assert !s.playing && !s.edit.muted && s.range_start == -1.0
+            // Clearing composer focus (blur) restores the shortcuts.
+            s.chat.composer_focus = false
+            scene.invalidate()
+            let _ = scene.step_with(s, mut sh, ui.OutlineText {}, edit_test_draw)
+            edit_test_key(ws, mut scene, mut s, ui.KeyIn.Space, ui.Mods {})
+            assert s.playing
+            edit_test_key(ws, mut scene, mut s, ui.KeyIn.Space, ui.Mods {})
+            assert !s.playing
+            // Real focus path: clicking the caption text field marks field_focus and types normally.
+            s.edit.revision = "rev-1"
+            s.edit.caption_new = true
+            s.edit.caption_scene = 0
+            s.edit.caption_ix = -1
+            s.edit.caption_new_id = "cap-1"
+            s.edit.caption_draft = "New caption"
+            s.edit.caption_size = "77"
+            s.edit.caption_base_revision = "rev-1"
+            s.duration = 14.0
+            scene.invalidate()
+            let _ = scene.step_with(s, mut sh, ui.OutlineText {}, edit_test_draw)
+            let fid = ui.key("edit-root").child("edit-caption-bar").child("edit-caption-text")
+            let fr = scene.rect_of(fid) ?? ui.Rect.zero()
+            assert fr.w > 100.0
+            for ev in [ui.Input.Move { x: fr.x + 20.0, y: fr.y + 16.0 }, ui.Input.Down { x: fr.x + 20.0, y: fr.y + 16.0 }, ui.Input.Up { x: fr.x + 20.0, y: fr.y + 16.0 }] {
+                edit_test_input(ws, mut scene, mut s, ev)
+            }
+            scene.invalidate()
+            let _ = scene.step_with(s, mut sh, ui.OutlineText {}, edit_test_draw)
+            assert s.edit.field_focus
+            // With the field focused, the shortcut letter is typed into the caption instead of muting.
+            edit_test_key(ws, mut scene, mut s, ui.KeyIn.Char { ch: 109u32 }, ui.Mods {})
+            assert !s.edit.muted
+            assert s.edit.caption_draft != "New caption"
+            assert s.edit.caption_draft.len() == 12u64
+            assert s.edit.caption_draft.contains("m")
+        }
+    }
+}
+
+test "caption defaults, filmstrip center sampling and range tint match the reference" {
+    // Thumbnails show the frame at each tile's center time: floor((i + 0.5) / cells * 12).
+    let expected = [0u64, 1, 1, 2, 3, 4, 4, 5, 6, 7, 7, 8, 9, 10, 10, 11]
+    for i in 0..16u64 {
+        assert edit_strip_thumb_index((i.to_f64() + 0.5) / 16.0, 12u64) == expected[i]
+    }
+    assert edit_strip_thumb_index(0.0, 0u64) == 0u64
+    assert edit_strip_thumb_index(1.0, 12u64) == 11u64
+    // Range tint: compensated gold at 30% over thumbnails.
+    let c = edit_range_fill_color()
+    assert ui.linear_to_srgb_u8(c.r) == 0x9Au8
+    assert ui.linear_to_srgb_u8(c.g) == 0x7Eu8
+    assert ui.linear_to_srgb_u8(c.b) == 0x28u8
+    assert (c.a - 0.30).abs() < 0.001
+    // Mute action: only when a live player exists and the target differs.
+    assert player_mute_action(false, false, true).is_none()
+    assert player_mute_action(true, true, true).is_none()
+    assert player_mute_action(true, false, false).is_none()
+    assert player_mute_action(true, false, true) == .Some(true)
+    assert player_mute_action(false, true, true) == .Some(false)
+    // A new/released player (retry) drops the applied flag so mute is re-applied.
+    let ps = StudioState { workspace_name: "S", workspace_root: "/s" }
+    ps.player.muted_applied = true
+    assert player_mute_action(true, ps.player.muted_applied, true).is_none()
+    player_mute_reset(mut ps.player)
+    assert player_mute_action(true, ps.player.muted_applied, true) == .Some(true)
+}
+
+test "new captions default to New caption at width/2 and round(height * 0.76)" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let ws = edit_test_ws()?
+            let id = edit_test_item(ws, "Caption defaults")?
+            ws.write_bytes("items/$id/render.mp4", [1u8, 2u8])?
+            let s = edit_test_state(ws, id)
+            s.media = "render.mp4"
+            s.duration = 2.0
+            s.player.width = 1080
+            s.player.height = 1920
+            on_edit(ws, mut s, EditMsg.AddCaption)
+            assert s.edit.caption_draft == "New caption"
+            assert s.edit.caption_size == "77"
+            assert (s.edit.caption_x - 0.5).abs() < 0.0001
+            // round(1920 * 0.76) = 1459 -> 1459 / 1920
+            assert (s.edit.caption_y - 1459.0 / 1920.0).abs() < 0.0001
+            assert s.edit.caption_x_text == "0.50" && s.edit.caption_y_text == "0.76"
+            on_edit(ws, mut s, EditMsg.CancelCaption)
+            // 1080x1920 composition: same defaults.
+            let comp = edit_test_comp()
+            let s2 = StudioState {
+                workspace_name: "Studio"
+                workspace_root: "/studio"
+                selected_composition: .Some(comp)
+                duration: 2.0
+                selected_doc: .Some(cutfac.core.ItemDoc { title: "Teaser" })
+            }
+            on_edit(ws, mut s2, EditMsg.AddCaption)
+            assert s2.edit.caption_draft == "New caption"
+            assert s2.edit.caption_size == "77"
+            assert (s2.edit.caption_y - 1459.0 / 1920.0).abs() < 0.0001
+        }
+    }
+}
+
+
+test "editor field focus resets when the focused field disappears" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let ws = edit_test_ws()?
+            let id = edit_test_item(ws, "Focus resets")?
+            ws.mkdir("items/$id/references")?
+            ws.write_bytes("items/$id/references/one.mp4", [1u8, 2u8])?
+            let film = "{\"version\":1,\"output\":\"film.mp4\",\"width\":320,\"height\":240,\"fps\":{\"num\":30,\"den\":1},\"scenes\":[{\"id\":\"a\",\"frames\":60,\"background\":\"#101010\",\"video\":{\"src\":\"references/one.mp4\"},\"layers\":[]}]}"
+            let _ = cutfac.core.compose_json(ws, id, "{\"film\":$film}")?
+            let s = edit_test_state(ws, id)
+            s.duration = 2.0
+            s.playhead = 0.5
+            s.player.width = 320
+            s.player.height = 240
+            s.player.meta = PlayerMedia { fps: 30.0, duration: 2.0 }
+            let scene = ui.Scene.open<StudioMsg>(512, 629.0, 746.0)
+            defer scene.close()
+            let sh = ui.Window.headless(.Dark)
+            // Caption Cancel clears a stale field_focus and restores shortcuts.
+            on_edit(ws, mut s, EditMsg.AddCaption)
+            assert !s.edit.field_focus
+            s.edit.field_focus = true
+            on_edit(ws, mut s, EditMsg.CancelCaption)
+            assert !s.edit.field_focus
+            scene.invalidate()
+            let _ = scene.step_with(s, mut sh, ui.OutlineText {}, edit_test_draw)
+            s.edit.muted = false
+            edit_test_key(ws, mut scene, mut s, ui.KeyIn.Char { ch: 109u32 }, ui.Mods {})
+            assert s.edit.muted
+            // Caption Apply clears it too.
+            on_edit(ws, mut s, EditMsg.AddCaption)
+            on_edit(ws, mut s, EditMsg.CaptionText("Focus test"))
+            s.edit.field_focus = true
+            on_edit(ws, mut s, EditMsg.ApplyCaption)
+            assert !s.edit.field_focus
+            assert s.edit.caption_ix >= 0
+            scene.invalidate()
+            let _ = scene.step_with(s, mut sh, ui.OutlineText {}, edit_test_draw)
+            s.edit.muted = false
+            edit_test_key(ws, mut scene, mut s, ui.KeyIn.Char { ch: 109u32 }, ui.Mods {})
+            assert s.edit.muted
+            // Caption Delete clears it (the applied caption is still selected).
+            s.edit.field_focus = true
+            on_edit(ws, mut s, EditMsg.DeleteCaption)
+            assert !s.edit.field_focus
+            // Time panel: closing or applying resets focus.
+            on_edit(ws, mut s, EditMsg.ToggleTime)
+            assert s.edit.time_open
+            s.edit.field_focus = true
+            on_edit(ws, mut s, EditMsg.ToggleTime)
+            assert !s.edit.time_open && !s.edit.field_focus
+            on_edit(ws, mut s, EditMsg.ToggleTime)
+            s.edit.field_focus = true
+            on_edit(ws, mut s, EditMsg.TimeStart("0:00.5"))
+            on_edit(ws, mut s, EditMsg.TimeEnd("0:01.5"))
+            on_edit(ws, mut s, EditMsg.TimeApply)
+            assert !s.edit.time_open && !s.edit.field_focus
+            // Closing the tools tray resets focus.
+            on_edit(ws, mut s, EditMsg.ToggleTools)
+            assert s.edit.tools_open
+            s.edit.field_focus = true
+            on_edit(ws, mut s, EditMsg.ToggleTools)
+            assert !s.edit.tools_open && !s.edit.field_focus
+            // Changing items rebuilds the editor state, dropping any stale focus.
+            s.edit.field_focus = true
+            load_edit(ws, mut s, true)
+            assert !s.edit.field_focus
+        }
+    }
+}
+
+test "editor shortcuts stay off while a real chat field holds focus" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost, ui.WindowHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let ws = edit_test_ws()?
+            let id = edit_test_item(ws, "Chat focus")?
+            ws.write_bytes("items/$id/clip.mp4", [1u8, 2u8])?
+            let s = edit_test_state(ws, id)
+            s.active_tab = .Editor
+            s.duration = 2.0
+            s.playhead = 0.5
+            s.player.meta = PlayerMedia { fps: 24.0, duration: 2.0 }
+            let scene = ui.Scene.open<StudioMsg>(2048, 1280.0, 800.0)
+            defer scene.close()
+            let sh = ui.Window.headless(.Dark)
+            let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_studio)
+            let root = ui.key("root")
+            let stage = root.child("frame").child("body").child("content-slot").child("content").child("stage")
+            let composer = stage.child("video-workspace").child("chat-pane").child("chat-root")
+                .child("chat-composer").child("chat-input")
+            let field_id = composer.child("chat-draft-${s.chat.target_item}-${s.chat.target_created}")
+            let fr = scene.rect_of(field_id) ?? ui.Rect.zero()
+            assert fr.w > 50.0 && fr.h > 20.0
+            // Real focus: click the chat composer field.
+            for ev in [ui.Input.Move { x: fr.x + 20.0, y: fr.y + 14.0 }, ui.Input.Down { x: fr.x + 20.0, y: fr.y + 14.0 }, ui.Input.Up { x: fr.x + 20.0, y: fr.y + 14.0 }] {
+                let sent: Option<StudioMsg> = .None
+                scene.input_with(mut sent, ev, |_, mut v| draw_studio(s, mut v), |mut out, move msg, move cmds| {
+                    out = .Some(move msg)
+                    move cmds
+                })
+                if move sent is .Some(msg) {
+                    update_studio(ws, mut s, move msg)
+                }
+            }
+            scene.invalidate()
+            let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_studio)
+            assert s.chat.composer_focus
+            // Space and M go to the chat field, not the editor's play/mute shortcuts.
+            for key in [ui.Input.Key { key: ui.KeyIn.Space, mods: ui.Mods {} }, ui.Input.Key { key: ui.KeyIn.Char { ch: 109u32 }, mods: ui.Mods {} }] {
+                let sent: Option<StudioMsg> = .None
+                scene.input_with(mut sent, key, |_, mut v| draw_studio(s, mut v), |mut out, move msg, move cmds| {
+                    out = .Some(move msg)
+                    move cmds
+                })
+                if move sent is .Some(msg) {
+                    update_studio(ws, mut s, move msg)
+                }
+            }
+            assert !s.playing
+            assert !s.edit.muted
+            // Clicking the editor stage clears the composer focus and restores the shortcuts.
+            let stage_rect = scene.rect_of(stage.child("video-workspace").child("edit-pane").child("edit-root")
+                .child("edit-stage-row").child("edit-stage").child("edit-stage-hit")) ?? ui.Rect.zero()
+            assert stage_rect.w > 100.0
+            for ev in [ui.Input.Move { x: stage_rect.x + 40.0, y: stage_rect.y + 40.0 }, ui.Input.Down { x: stage_rect.x + 40.0, y: stage_rect.y + 40.0 }, ui.Input.Up { x: stage_rect.x + 40.0, y: stage_rect.y + 40.0 }] {
+                let sent: Option<StudioMsg> = .None
+                scene.input_with(mut sent, ev, |_, mut v| draw_studio(s, mut v), |mut out, move msg, move cmds| {
+                    out = .Some(move msg)
+                    move cmds
+                })
+                if move sent is .Some(msg) {
+                    update_studio(ws, mut s, move msg)
+                }
+            }
+            scene.invalidate()
+            let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_studio)
+            assert !s.chat.composer_focus
+            let sent: Option<StudioMsg> = .None
+            scene.input_with(mut sent, ui.Input.Key { key: ui.KeyIn.Char { ch: 109u32 }, mods: ui.Mods {} }, |_, mut v| draw_studio(s, mut v), |mut out, move msg, move cmds| {
+                out = .Some(move msg)
+                move cmds
+            })
+            if move sent is .Some(msg) {
+                update_studio(ws, mut s, move msg)
+            }
+            assert s.edit.muted
+        }
     }
 }

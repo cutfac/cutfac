@@ -51,6 +51,7 @@ pub struct PlayerState {
     priv fetch_pending: bool = false
     priv seek_target: f64 = 0.0
     priv was_playing: bool = false
+    priv muted_applied: bool = false
     priv frame_time: f64 = -1.0
     priv frame_w: u64 = 0
     priv frame_h: u64 = 0
@@ -253,6 +254,7 @@ priv fn player_error(mut s: StudioState, en: str, kr: str) -> bool {
 priv fn player_failed(mut s: StudioState, en: str, kr: str) -> bool needs { PlayerNative } {
     native_release(mut s.player.stage)
     native_release(mut s.player.sampler)
+    player_mute_reset(mut s.player)
     s.playing = false
     s.player.was_playing = false
     s.player.ready = false
@@ -414,7 +416,23 @@ priv fn load_player_media(ws: cutfac.core.Workspace, mut s: StudioState) -> bool
     } else if !native_open(mut s.player.stage, path) {
         return player_failed(mut s, "could not open video ($rel)", "영상을 열 수 없습니다 ($rel)")
     }
+    player_mute_reset(mut s.player)
     true
+}
+
+/// Forgotten mute state after the AVPlayer session is replaced or released, so an open
+/// player re-applies `setMuted:` on its next frame.
+pub fn player_mute_reset(mut ps: PlayerState) {
+    ps.muted_applied = false
+}
+
+/// Whether the live AVPlayer still needs `setMuted:` applied, and to what value.
+pub fn player_mute_action(muted: bool, applied: bool, has_player: bool) -> Option<bool> {
+    if !has_player || muted == applied {
+        .None
+    } else {
+        .Some(muted)
+    }
 }
 
 priv fn clamp_player_time(t: f64, duration: f64) -> f64 {
@@ -434,6 +452,11 @@ priv fn player_begin_seek(mut s: StudioState, target: f64) needs { PlayerNative 
 }
 
 priv fn player_video(mut s: StudioState, mut window: ui.Window) -> bool needs { ui.WindowHost, PlayerNative } {
+    // Keep AVPlayer muted state in step with the editor's mute toggle.
+    if player_mute_action(s.edit.muted, s.player.muted_applied, s.player.stage.player.raw != 0) is .Some(want) {
+        PlayerNative.player_mute(s.player.stage.player, want)
+        s.player.muted_applied = want
+    }
     let status = native_status(s.player.stage)
     let now = PlayerNative.host_time()
     if status == 2 {
@@ -457,7 +480,7 @@ priv fn player_video(mut s: StudioState, mut window: ui.Window) -> bool needs { 
     let dur = s.player.meta.duration
     let start = clamp_player_time(s.range_start, dur)
     let end = clamp_player_time(s.range_end, dur)
-    let looping = s.range_start >= 0.0 && end > start
+    let looping = s.edit.looping && s.range_start >= 0.0 && end > start
     let explicit_seek = !s.player.ready || s.seek_serial != s.player.last_seek
     let starting = s.playing && !s.player.was_playing
     let outside = looping && (s.playhead < start || s.playhead >= end)

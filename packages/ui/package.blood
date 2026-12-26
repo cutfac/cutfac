@@ -60,6 +60,7 @@ Package {
             "release",
             "runUntilDate:",
             "seekToTime:toleranceBefore:toleranceAfter:",
+            "setMuted:",
             "setObject:forKey:",
             "status",
         ]

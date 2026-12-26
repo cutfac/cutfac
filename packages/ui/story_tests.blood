@@ -434,13 +434,14 @@ test "story canvas drawing survives tiny panes without overflow and keeps far it
             let host = ui.Window.headless(.Dark)
             scene.invalidate()
             let _ = scene.step_with(s, mut host, ui.OutlineText {}, st_draw)
-            let key = ui.key("story-root").child("story-body-scroll").child("story-canvas-board")
+            let key = ui.key("story-root").child("story-board-row").child("story-canvas-board")
             let .Some(node) = scene.slab.v.decl.find(key) else { assert false; return }
             let board = scene.slab.shown.presented[node.to_u64()]
             assert board.w > 0.0 && board.h > 0.0 && board.y + board.h <= 420.0
+            // World 640-unit width maps onto the canvas width (painter and pointer use the same scale).
             let (sx, sy) = st_screen_point(s, 100.0, 740.0)
             let x = board.x + sx * board.w / 640.0
-            let y = board.y + sy * board.h / 360.0
+            let y = board.y + sy * board.w / 640.0
             assert x > board.x && x < board.x + board.w && y > board.y && y < board.y + board.h
             scene.input_with(mut s, ui.Input.Down { x, y }, st_draw, |mut state, move msg, move cmds| {
                 match move msg {
@@ -493,6 +494,167 @@ test "story canvas drawing survives tiny panes without overflow and keeps far it
             assert rr.w > 100.0 && rr.w <= 180.0
             assert rr.h > 80.0 && rr.h <= 160.0
             w.close()
+        }
+    }
+}
+
+priv fn st_board_draw(st: StudioState, mut v: ui.View<StudioMsg>) {
+    draw_story(st, mut v, 1268.0, 746.0)
+}
+
+priv fn st_board_state() -> StudioState {
+    StudioState {
+        workspace_name: "Studio"
+        workspace_root: "/studio"
+        items: [
+            cutfac.core.ItemSummary { id: "item-1", title: "Three brewing mistakes", status: "drafting", format: "", media_count: 0, open_feedback: 0, awaiting_decision: 0 },
+        ]
+        selected_index: 0
+        selected_doc: .Some(cutfac.core.ItemDoc { title: "Three brewing mistakes", status: "drafting" })
+    }
+}
+
+priv fn st_click_board(mut scene: ui.Scene<StudioMsg>, s: StudioState, key: ui.Id) -> Option<StudioMsg> {
+    let r = scene.rect_of(key) ?? ui.Rect.zero()
+    assert r.w > 0.0 && r.h > 0.0
+    let x = r.x + r.w * 0.5
+    let y = r.y + r.h * 0.5
+    let sent: Option<StudioMsg> = .None
+    for event in [ui.Input.Move { x, y }, ui.Input.Down { x, y }, ui.Input.Up { x, y }] {
+        scene.input_with(mut sent, event, |_, mut v| st_board_draw(s, mut v), |mut out, move msg, move cmds| {
+            out = .Some(move msg)
+            move cmds
+        })
+    }
+    sent
+}
+
+test "storyboard page matches the reference layout and routes canvas tools" {
+    let s = st_board_state()
+    s.story.view_zoom = 1.2
+    let scene = ui.Scene.open<StudioMsg>(256, 1268.0, 746.0)
+    defer scene.close()
+    let sh = ui.Window.headless(.Dark)
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, st_board_draw)
+    let root = ui.key("story-root")
+    let rr = scene.rect_of(root) ?? ui.Rect.zero()
+    assert (rr.w - 1268.0).abs() < 0.01 && (rr.h - 746.0).abs() < 0.01
+    let title = scene.rect_of(root.child("story-header").child("story-title")) ?? ui.Rect.zero()
+    assert (title.x - 16.0).abs() < 0.1 && (title.y - 10.0).abs() < 0.1 && (title.h - 16.0).abs() < 0.1
+    let close = scene.rect_of(root.child("story-header").child("story-close")) ?? ui.Rect.zero()
+    assert (close.x - 1224.0).abs() < 0.5 && (close.y - 4.0).abs() < 0.1 && (close.w - 28.0).abs() < 0.1 && (close.h - 28.0).abs() < 0.1
+    let board = scene.rect_of(root.child("story-board-row").child("story-canvas-board")) ?? ui.Rect.zero()
+    assert (board.x - 16.0).abs() < 0.1 && (board.y - 40.0).abs() < 0.1 && (board.w - 1236.0).abs() < 0.1 && (board.h - 706.0).abs() < 0.1
+    assert scene.rect_of(root.child("story-board-row").child("story-canvas-board").child("story-hint-anchor").child("story-hint-row").child("story-hint")) is .Some(_)
+    let anchor = root.child("story-board-row").child("story-canvas-board").child("story-bottom-anchor").child("story-tools-row")
+    let zoom = scene.rect_of(anchor.child("story-tools-left").child("story-zoom-pill")) ?? ui.Rect.zero()
+    assert (zoom.x - 28.0).abs() < 0.1 && (zoom.y - 698.0).abs() < 0.1 && (zoom.h - 28.0).abs() < 0.1
+    let tools = scene.rect_of(anchor.child("story-tools")) ?? ui.Rect.zero()
+    assert (tools.y - 694.0).abs() < 0.1 && (tools.h - 36.0).abs() < 0.1
+    assert (tools.x + tools.w * 0.5 - 634.0).abs() < 1.0
+    let play = scene.rect_of(anchor.child("story-tools-right").child("story-play-wrap")) ?? ui.Rect.zero()
+    assert (play.right() - 1240.0).abs() < 0.1 && (play.y - 698.0).abs() < 0.1 && (play.w - 28.0).abs() < 0.1
+    let sel = scene.rect_of(anchor.child("story-tools").child("story-tool-select")) ?? ui.Rect.zero()
+    assert (sel.w - 28.0).abs() < 0.1 && (sel.h - 28.0).abs() < 0.1
+    assert scene.rect_of(root.child("story-board-row").child("story-canvas-board").child("story-grid-0-0")) is .Some(_)
+    assert scene.rect_of(root.child("story-board-row").child("story-canvas-board").child("story-canvas-hit")) is .Some(_)
+    let close_msg = st_click_board(mut scene, s, root.child("story-header").child("story-close"))
+    let .Some(m1) = close_msg else { assert false; return }
+    match m1 {
+        .SetTab(ix) => assert ix == 1u8
+        _ => assert false
+    }
+    let rect_msg = st_click_board(mut scene, s, anchor.child("story-tools").child("story-tool-rect"))
+    let .Some(m2) = rect_msg else { assert false; return }
+    match m2 {
+        .Story(.Tool(4)) => assert true
+        _ => assert false
+    }
+    // With cuts present the Cuts & versions button opens the panel inside the canvas.
+    let sc = st_board_state()
+    sc.story.cuts = [cutfac.core.StoryCut { id: "cut-1", seconds: 2.0, line: "Opening line", visual: "Stage" }]
+    sc.story.mode = 0
+    scene.invalidate()
+    let _ = scene.step_with(sc, mut sh, ui.OutlineText {}, st_board_draw)
+    assert scene.rect_of(root.child("story-board-row").child("story-canvas-board").child("story-panel-anchor").child("story-panel-row").child("story-panel")) is .Some(_)
+    assert scene.rect_of(root.child("story-board-row").child("story-canvas-board").child("story-panel-anchor").child("story-panel-row").child("story-panel").child("story-panel-scroll").child("story-add-row").child("story-add-cut")) is .Some(_)
+}
+
+
+test "empty storyboard opens at the overview max zoom (120%)" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let ws = st_ws()?
+            let (id, _) = cutfac.core.create_item(ws, "Empty board", "reel", "Hook", "")?
+            let s = build_initial_state(ws)
+            assert s.story.canvas.is_empty() && s.story.cuts.is_empty()
+            assert (s.story.view_zoom - 1.2).abs() < 0.0001
+            assert s.story.view_pan_x == 0.0 && s.story.view_pan_y == 0.0
+            // A canvas item still frames the item's bounds.
+            let doc = cutfac.core.PlanningDoc {
+                rev: 2
+                canvas: [
+                    cutfac.core.CanvasItem { id: "far", kind: "note", x: 30.0, y: 700.0, w: 160.0, h: 80.0, text: "기획 메모", rev: 2 },
+                ]
+            }
+            let _ = cutfac.core.save_planning(ws, id, doc)?
+            let loaded = build_initial_state(ws)
+            assert loaded.story.canvas.len() == 1 && loaded.story.view_zoom < 0.95
+        }
+    }
+}
+
+test "storyboard notes select by clicking the canvas; sketch has no button" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let ws = st_ws()?
+            let (id, _) = cutfac.core.create_item(ws, "Click note", "reel", "Hook", "")?
+            let doc = cutfac.core.PlanningDoc {
+                rev: 2
+                canvas: [
+                    cutfac.core.CanvasItem { id: "n1", kind: "note", x: 200.0, y: 120.0, w: 160.0, h: 80.0, text: "메모 텍스트", rev: 2 },
+                ]
+            }
+            let _ = cutfac.core.save_planning(ws, id, doc)?
+            let s = build_initial_state(ws)
+            assert s.story.view_zoom > 0.9
+            let scene = ui.Scene.open<StudioMsg>(256, 1268.0, 746.0)
+            defer scene.close()
+            let sh = ui.Window.headless(.Dark)
+            let _ = scene.step_with(s, mut sh, ui.OutlineText {}, st_board_draw)
+            let root = ui.key("story-root")
+            // The original has no sketch tool, so no sketch button is drawn.
+            let anchor = root.child("story-board-row").child("story-canvas-board").child("story-bottom-anchor").child("story-tools-row")
+            assert scene.rect_of(anchor.child("story-tools").child("story-tool-sketch")) is .None
+            assert scene.rect_of(anchor.child("story-tools").child("story-tool-select")) is .Some(_)
+            // Click a note in the middle of the canvas: it selects and loads its text.
+            let board = scene.rect_of(root.child("story-board-row").child("story-canvas-board")) ?? ui.Rect.zero()
+            let base = board.w / STORY_WORLD_W
+            let zoom = s.story.view_zoom.to_f32()
+            let wx = 280.0f32
+            let wy = 160.0f32
+            let px = board.x + (wx - s.story.view_pan_x.to_f32()) * base * zoom
+            let py = board.y + (wy - s.story.view_pan_y.to_f32()) * base * zoom
+            for ev in [ui.Input.Move { x: px, y: py }, ui.Input.Down { x: px, y: py }, ui.Input.Up { x: px, y: py }] {
+                let sent: Option<StudioMsg> = .None
+                scene.input_with(mut sent, ev, |_, mut v| st_board_draw(s, mut v), |mut out, move msg, move cmds| {
+                    out = .Some(move msg)
+                    move cmds
+                })
+                if sent is .Some(msg) {
+                    match msg {
+                        .Story(event) => on_story(ws, mut s, event.clone())
+                        _ => {}
+                    }
+                }
+            }
+            assert s.story.selection == ["n1"]
+            assert s.story.note_id == "n1"
+            assert s.story.note_text == "메모 텍스트"
+            scene.invalidate()
+            let _ = scene.step_with(s, mut sh, ui.OutlineText {}, st_board_draw)
+            let bar = root.child("story-board-row").child("story-canvas-board").child("story-select-anchor").child("story-select-row").child("story-select")
+            assert scene.rect_of(bar.child("note-text-${s.story.item_id.len()}-${s.story.item_id}-n1")) is .Some(_)
         }
     }
 }
