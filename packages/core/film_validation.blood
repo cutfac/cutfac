@@ -708,6 +708,8 @@ pub fn fv_validate_simplified(comp: Composition, allow_empty: bool) -> () fails 
             fv_need(cap.font_size >= 4 && cap.font_size <= 512)?
             fv_need(fv_color_ok(cap.color))?
             fv_need(fv_text_height_ok(cap.text, cap.font_size, comp.width))?
+            fv_need(cap.from < scene.frames)?
+            fv_need(cap.until == 0 || (cap.from < cap.until && cap.until <= scene.frames))?
             c += 1
         }
 

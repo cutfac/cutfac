@@ -16,6 +16,9 @@ pub struct CaptionLayer {
     pub y: f64 = 0.8
     pub font_size: u64 = 48
     pub color: str = "#FFFFFF"
+    /// Scene-relative start frame. `until == 0` means the caption runs to the scene end.
+    pub from: u64 = 0
+    pub until: u64 = 0
 }
 
 @derive(Eq, Show, std.Json)

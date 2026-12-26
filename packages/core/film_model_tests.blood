@@ -464,6 +464,9 @@ test "replacing a caption id creates a new layer without inheriting old timing" 
     let edited = comp.clone()
     edited.scenes[0].captions[0].id = "new"
     edited.scenes[0].captions[0].text = "New"
+    // Caption timing is part of CaptionLayer now; a fresh caption starts untimed.
+    edited.scenes[0].captions[0].from = 0
+    edited.scenes[0].captions[0].until = 0
     let out = encode_composition(edited)
     let parsed = std.json.Value.parse(out)?
     let layers = fmt_get(fmt_at(fmt_get(parsed, "scenes"), 0), "layers")
@@ -532,4 +535,174 @@ test "normalized main output enforces the 512 KiB limit after projection" {
     }
     assert failed
     assert encode_composition(comp).is_empty()
+}
+
+test "caption timing from/until round-trips through main projection and simplified decode" {
+    let comp = Composition {
+        fps: 30,
+        width: 320,
+        height: 180,
+        scenes: [
+            Scene {
+                id: "a",
+                frames: 60,
+                source: "",
+                captions: [
+                    CaptionLayer {
+                        id: "cap-1",
+                        text: "Timed",
+                        x: 0.5,
+                        y: 0.8,
+                        font_size: 20,
+                        color: "#ffffff",
+                        from: 5,
+                        until: 20,
+                    },
+                    CaptionLayer {
+                        id: "cap-2",
+                        text: "Tail",
+                        x: 0.5,
+                        y: 0.8,
+                        font_size: 20,
+                        color: "#ffffff",
+                        from: 30,
+                    },
+                    CaptionLayer {
+                        id: "cap-3",
+                        text: "Whole",
+                        x: 0.5,
+                        y: 0.8,
+                        font_size: 20,
+                        color: "#ffffff",
+                    },
+                ],
+            },
+        ],
+    }
+    validate_composition(comp)?
+    let encoded = encode_composition(comp)
+    let parsed = std.json.Value.parse(encoded)?
+    let layers = fmt_get(fmt_at(fmt_get(parsed, "scenes"), 0), "layers")
+    assert (fmt_get(fmt_at(layers, 0), "from").as_u64() ?? 0) == 5
+    assert (fmt_get(fmt_at(layers, 0), "until").as_u64() ?? 0) == 20
+    assert (fmt_get(fmt_at(layers, 1), "from").as_u64() ?? 0) == 30
+    assert fmt_get(fmt_at(layers, 1), "until").is_null()
+    // A layer without timing stays without timing.
+    assert fmt_get(fmt_at(layers, 2), "from").is_null()
+    assert fmt_get(fmt_at(layers, 2), "until").is_null()
+    let loaded = decode_composition(encoded)?
+    assert loaded.scenes[0].captions[0].from == 5u64
+    assert loaded.scenes[0].captions[0].until == 20u64
+    assert loaded.scenes[0].captions[1].from == 30u64
+    assert loaded.scenes[0].captions[1].until == 0u64
+    assert loaded.scenes[0].captions[2].from == 0u64
+    assert loaded.scenes[0].captions[2].until == 0u64
+    assert encode_composition(loaded) == encoded
+
+    // Simplified JSON decode accepts optional from/until.
+    let simple_raw = r##"{"fps":30,"width":320,"height":180,"scenes":[{"id":"a","frames":60,"captions":[{"id":"c1","text":"Hi","from":2,"until":10},{"id":"c2","text":"Whole"}]}]}"##
+    let simple = decode_composition(simple_raw)?
+    assert simple.scenes[0].captions[0].from == 2u64
+    assert simple.scenes[0].captions[0].until == 10u64
+    assert simple.scenes[0].captions[1].from == 0u64
+    assert simple.scenes[0].captions[1].until == 0u64
+}
+
+test "caption timing patch adds, changes and removes from/until on a main-backed film" {
+    let raw = r##"{"version":1,"output":"film.mp4","width":320,"height":180,"fps":{"num":30,"den":1},"scenes":[{"id":"a","frames":60,"background":"#000000","layers":[{"kind":"text","id":"title","text":"Hi","size":20,"color":"#ffffff","x":160,"y":90,"customText":1}]}]}"##
+    let comp = decode_composition(raw)?
+    assert comp.scenes[0].captions[0].from == 0u64
+    assert comp.scenes[0].captions[0].until == 0u64
+    // Unchanged timing keeps the layer byte-identical (no from/until added).
+    assert encode_composition(comp) == raw
+
+    // Add timing.
+    let timed = comp.clone()
+    timed.scenes[0].captions[0].from = 5
+    timed.scenes[0].captions[0].until = 25
+    let added = encode_composition(timed)
+    let added_v = std.json.Value.parse(added)?
+    let added_l = fmt_at(fmt_get(fmt_at(fmt_get(added_v, "scenes"), 0), "layers"), 0)
+    assert (fmt_get(added_l, "from").as_u64() ?? 0) == 5
+    assert (fmt_get(added_l, "until").as_u64() ?? 0) == 25
+    assert (fmt_get(added_l, "customText").as_u64() ?? 0) == 1
+    let reloaded = decode_composition(added)?
+    assert reloaded.scenes[0].captions[0].from == 5u64
+    assert reloaded.scenes[0].captions[0].until == 25u64
+
+    // Change timing.
+    let changed = reloaded.clone()
+    changed.scenes[0].captions[0].from = 10
+    changed.scenes[0].captions[0].until = 40
+    let changed_out = encode_composition(changed)
+    let changed_v = std.json.Value.parse(changed_out)?
+    let changed_l = fmt_at(fmt_get(fmt_at(fmt_get(changed_v, "scenes"), 0), "layers"), 0)
+    assert (fmt_get(changed_l, "from").as_u64() ?? 0) == 10
+    assert (fmt_get(changed_l, "until").as_u64() ?? 0) == 40
+    // Text edit alone preserves the stored timing.
+    let text_edit = reloaded.clone()
+    text_edit.scenes[0].captions[0].text = "Hello"
+    let text_out = encode_composition(text_edit)
+    let text_v = std.json.Value.parse(text_out)?
+    let text_l = fmt_at(fmt_get(fmt_at(fmt_get(text_v, "scenes"), 0), "layers"), 0)
+    assert (fmt_get(text_l, "from").as_u64() ?? 0) == 5
+    assert (fmt_get(text_l, "until").as_u64() ?? 0) == 25
+
+    // Remove until only (tail to scene end keeps from).
+    let tail = reloaded.clone()
+    tail.scenes[0].captions[0].until = 0
+    let tail_out = encode_composition(tail)
+    let tail_v = std.json.Value.parse(tail_out)?
+    let tail_l = fmt_at(fmt_get(fmt_at(fmt_get(tail_v, "scenes"), 0), "layers"), 0)
+    assert (fmt_get(tail_l, "from").as_u64() ?? 0) == 5
+    assert fmt_get(tail_l, "until").is_null()
+
+    // Remove all timing from a timed layer restores the untimed layer.
+    let whole = reloaded.clone()
+    whole.scenes[0].captions[0].from = 0
+    whole.scenes[0].captions[0].until = 0
+    let whole_out = encode_composition(whole)
+    let whole_v = std.json.Value.parse(whole_out)?
+    let whole_l = fmt_at(fmt_get(fmt_at(fmt_get(whole_v, "scenes"), 0), "layers"), 0)
+    assert fmt_get(whole_l, "from").is_null()
+    assert fmt_get(whole_l, "until").is_null()
+    // The untimed round-trip itself stays byte-identical without timing keys.
+    assert whole_out == raw
+}
+
+test "caption timing validation rejects out-of-range frames" {
+    let base = Composition {
+        fps: 30,
+        width: 320,
+        height: 180,
+        scenes: [
+            Scene {
+                id: "a",
+                frames: 30,
+                source: "",
+                captions: [CaptionLayer { id: "c", text: "Hi", from: 5, until: 20 }],
+            },
+        ],
+    }
+    validate_composition(base)?
+    let until_past = base.clone()
+    until_past.scenes[0].captions[0].until = 31
+    assert encode_composition(until_past).is_empty()
+    let equal = base.clone()
+    equal.scenes[0].captions[0].from = 20
+    equal.scenes[0].captions[0].until = 20
+    assert encode_composition(equal).is_empty()
+    let reversed = base.clone()
+    reversed.scenes[0].captions[0].from = 20
+    reversed.scenes[0].captions[0].until = 10
+    assert encode_composition(reversed).is_empty()
+    let from_past = base.clone()
+    from_past.scenes[0].captions[0].from = 30
+    from_past.scenes[0].captions[0].until = 0
+    assert encode_composition(from_past).is_empty()
+    // from alone is valid while inside the scene.
+    let tail_ok = base.clone()
+    tail_ok.scenes[0].captions[0].from = 25
+    tail_ok.scenes[0].captions[0].until = 0
+    assert !encode_composition(tail_ok).is_empty()
 }

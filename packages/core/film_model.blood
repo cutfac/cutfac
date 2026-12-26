@@ -281,7 +281,29 @@ fn fm_make_text_layer(cap: CaptionLayer, width: u64, height: u64) -> std.json.Va
     let py = fm_round_i64(cap.y * height.to_f64())
     o.push("x", fm_val_i64(px))
     o.push("y", fm_val_i64(py))
+    if cap.until > 0 {
+        o.push("from", fm_val_u64(cap.from))
+        o.push("until", fm_val_u64(cap.until))
+    } else if cap.from > 0 {
+        o.push("from", fm_val_u64(cap.from))
+    }
     o.finish()
+}
+
+/// Writes or removes `from` / `until` on a text layer according to `cap` timing.
+fn fm_set_text_timing(layer: std.json.Value, from: u64, until: u64) -> std.json.Value {
+    let out = layer.clone()
+    if until > 0 {
+        out = fm_set(out, "from", fm_val_u64(from))
+        out = fm_set(out, "until", fm_val_u64(until))
+    } else if from > 0 {
+        out = fm_set(out, "from", fm_val_u64(from))
+        out = fm_remove(out, "until")
+    } else {
+        out = fm_remove(out, "from")
+        out = fm_remove(out, "until")
+    }
+    out
 }
 
 fn fm_make_image_layer(id: str, src: str, width: u64, height: u64) -> std.json.Value {
@@ -333,7 +355,8 @@ fn fm_scene_from_simplified(sc: Scene, width: u64, height: u64) -> std.json.Valu
         if !fv_name_ok(cap.id) || !fv_text_ok(cap.text) || !fv_color_ok(cap.color) ||
             cap.font_size < 4 || cap.font_size > 512 ||
             !std.f64.is_finite(cap.x) || cap.x < 0.0 || cap.x > 1.0 ||
-            !std.f64.is_finite(cap.y) || cap.y < 0.0 || cap.y > 1.0 {
+            !std.f64.is_finite(cap.y) || cap.y < 0.0 || cap.y > 1.0 ||
+            cap.from >= sc.frames || (cap.until != 0 && !(cap.from < cap.until && cap.until <= sc.frames)) {
             fail .InvalidRange { from: 0, until: 0 }
         }
         layers.push(fm_make_text_layer(cap, width, height))
@@ -435,6 +458,8 @@ fn fm_project_main_comp(root: std.json.Value) -> Composition {
                                                 y: ly.to_f64() / height.to_f64(),
                                                 font_size: fm_get_u64(layer, "size") ?? 48,
                                                 color: fm_get_str(layer, "color") ?? "#FFFFFF",
+                                                from: fm_get_u64(layer, "from") ?? 0,
+                                                until: fm_get_u64(layer, "until") ?? 0,
                                             })
                                         }
                                     }
@@ -710,6 +735,9 @@ fn fm_patch_text_layer(
                 let py = fm_round_i64(new_cap.y * height.to_f64())
                 out = fm_set(out, "y", fm_val_i64(py))
             }
+            if old_cap.from != new_cap.from || old_cap.until != new_cap.until {
+                out = fm_set_text_timing(out, new_cap.from, new_cap.until)
+            }
         }
         .None => {
             out = fm_set(out, "text", fm_val_str(new_cap.text))
@@ -719,6 +747,7 @@ fn fm_patch_text_layer(
             let py = fm_round_i64(new_cap.y * height.to_f64())
             out = fm_set(out, "x", fm_val_i64(px))
             out = fm_set(out, "y", fm_val_i64(py))
+            out = fm_set_text_timing(out, new_cap.from, new_cap.until)
         }
     }
     out
@@ -1031,7 +1060,9 @@ fn fm_decode_simplified(raw: str) -> Composition fails { CompositionError } {
                     let y = fm_decode_opt_f64(cap, "y", 0.8)?
                     let font_size = fm_decode_opt_u64(cap, "font_size", 48)?
                     let color = fm_decode_opt_str(cap, "color", "#FFFFFF")?
-                    captions.push(CaptionLayer { id: cid, text, x, y, font_size, color })
+                    let from = fm_decode_opt_u64(cap, "from", 0)?
+                    let until = fm_decode_opt_u64(cap, "until", 0)?
+                    captions.push(CaptionLayer { id: cid, text, x, y, font_size, color, from, until })
                     j += 1
                 }
             }
