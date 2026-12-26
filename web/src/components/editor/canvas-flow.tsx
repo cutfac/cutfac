@@ -189,6 +189,7 @@ function CanvasFlowScope({
   });
 
   const holder = useRef<HTMLDivElement>(null);
+  const moving = useRef(false);
   const [pane, setPane] = useState<{ width: number; height: number }>();
 
   const planRef = useRef(plan);
@@ -431,6 +432,16 @@ function CanvasFlowScope({
 
   useSyncRememberedViewport({ root, itemId, created }, openViewport);
 
+  // Promote the viewport layer only while moving so Chromium keeps zoomed text sharp at rest.
+  function setViewportMoving(active: boolean) {
+    if (moving.current === active) return;
+    const viewport = holder.current?.querySelector<HTMLElement>(".react-flow__viewport");
+
+    if (!viewport) return;
+    moving.current = active;
+    viewport.style.willChange = active ? "transform" : "";
+  }
+
   return (
     <div ref={holder} className="size-full">
       {openViewport && (
@@ -451,7 +462,11 @@ function CanvasFlowScope({
           minZoom={0.12}
           maxZoom={2.5}
           proOptions={proOptions}
-          onMoveEnd={(_, viewport) => rememberViewport({ root, itemId, created }, viewport)}
+          onMove={() => setViewportMoving(true)}
+          onMoveEnd={(_, viewport) => {
+            setViewportMoving(false);
+            rememberViewport({ root, itemId, created }, viewport);
+          }}
           onNodeDragStart={scene.onNodeDragStart}
           onNodeDrag={scene.onNodeDrag}
           onNodeDragStop={onNodeDragStop}
