@@ -32,7 +32,11 @@ const VIDEOS_BYTES = 1024 * 1024;
 export const VIDEOS_FILE = "videos.log";
 
 /** What names a video in the count. A copy of its folder under another id is another video. */
-const videoKey = (item: Item) => `${item.id}@${item.doc.created ?? ""}`;
+const videoKey = (item: Item) => {
+  const created = (item.doc.created ?? "").trim().replace(/\s+/g, " ");
+
+  return `${item.id}@${created}`;
+};
 
 interface VideoCount {
   readonly made: ReadonlySet<string>;
@@ -49,7 +53,8 @@ const countOf = (videos: string): VideoCount => {
   let unnamed = 0;
 
   for (const line of videos.split("\n")) {
-    const [time = "", kind, key] = line.trim().split(" ");
+    const [time = "", kind, ...keyParts] = line.trim().split(" ");
+    const key = keyParts.length === 0 ? undefined : keyParts.join(" ");
 
     if (kind === "made" && key !== undefined) made.add(key);
     else if (kind === "seen" && key !== undefined) seen.add(key);
