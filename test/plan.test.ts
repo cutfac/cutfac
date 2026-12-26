@@ -21,7 +21,7 @@ import { TestClock } from "effect/testing";
 import { AppData } from "../src/core/appData.ts";
 import { createItem, listItemIds } from "../src/core/items.ts";
 import { Workspace } from "../src/core/workspace.ts";
-import { CountKeychain } from "../src/countKeychain.ts";
+import { CountKeychain, remembered } from "../src/countKeychain.ts";
 import {
   LICENSE_PUBLIC_KEY,
   LicenseKey,
@@ -392,10 +392,14 @@ describe("videos the desktop app didn't make", () => {
 /** The login keychain's copy of the count, kept in memory for the test. */
 const keychainCopy = Layer.effect(
   CountKeychain,
-  Effect.map(Ref.make<ReadonlyArray<string>>([]), (kept) => ({
-    read: Effect.asSome(Ref.get(kept)),
-    write: (lines: ReadonlyArray<string>) => Ref.set(kept, lines),
-  })),
+  Effect.gen(function* () {
+    const kept = yield* Ref.make<ReadonlyArray<string>>([]);
+
+    return yield* remembered({
+      read: Effect.asSome(Ref.get(kept)),
+      write: (lines) => Ref.set(kept, lines),
+    });
+  }),
 );
 
 /** The desktop app on this Mac, its count kept in the login keychain too. */

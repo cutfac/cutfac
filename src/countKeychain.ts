@@ -1,4 +1,4 @@
-import { Context, Effect, Layer, Option, Schema } from "effect";
+import { Context, Effect, Layer, Option, Ref, Schema } from "effect";
 import type { ChildProcessSpawner } from "effect/process";
 
 import { BUNDLED } from "./core/build.ts";
@@ -10,18 +10,67 @@ import { run } from "./core/process.ts";
  * written is let go, as with the count file.
  */
 export interface CountCopy {
-  /** The count's lines kept so far, or none when the copy can't be read now. */
+  /** The count's lines kept so far, read fresh, or none when the copy can't be read now. */
   readonly read: Effect.Effect<Option.Option<ReadonlyArray<string>>>;
   /** Keeps exactly `lines` from now on. */
   readonly write: (lines: ReadonlyArray<string>) => Effect.Effect<void>;
 }
 
-const NO_COPY: CountCopy = { read: Effect.succeedNone, write: () => Effect.void };
+/** The count's copy as the app uses it: fresh reads, a memo of the last read, and additive writes. */
+export interface CountStore {
+  /** The count's lines kept so far, read fresh, or none when the copy can't be read now. */
+  readonly read: Effect.Effect<Option.Option<ReadonlyArray<string>>>;
+  /** The last successful read, or none before one; a failed read is retried. */
+  readonly recent: Effect.Effect<Option.Option<ReadonlyArray<string>>>;
+  /** Writes `lines` and the copy's fresh lines together; nothing is written when the fresh read is none. */
+  readonly add: (lines: ReadonlyArray<string>) => Effect.Effect<void>;
+}
+
+const NO_COPY: CountStore = {
+  read: Effect.succeedNone,
+  recent: Effect.succeedNone,
+  add: () => Effect.void,
+};
 
 /** The count's copy in the account's login keychain: the desktop app's alone, none elsewhere. */
-export const CountKeychain = Context.Reference<CountCopy>("cutfac/CountKeychain", {
+export const CountKeychain = Context.Reference<CountStore>("cutfac/CountKeychain", {
   defaultValue: () => NO_COPY,
 });
+
+/**
+ * A copy remembering its last successful read for the life of the wrapper. Every successful fresh
+ * read updates the memo; failed reads are retried. Every add reads the copy fresh first, so lines
+ * another process wrote are kept, skips the write when the copy already holds them, and clears
+ * the memo after writing so the next recent read sees what the copy really holds.
+ */
+export const remembered = (copy: CountCopy): Effect.Effect<CountStore> =>
+  Effect.map(Ref.make(Option.none<ReadonlyArray<string>>()), (memo) => {
+    const fresh = Effect.tap(copy.read, (read) =>
+      Option.isSome(read) ? Ref.set(memo, read) : Effect.void,
+    );
+
+    return {
+      read: fresh,
+      recent: Effect.gen(function* () {
+        const kept = yield* Ref.get(memo);
+
+        return Option.isSome(kept) ? kept : yield* fresh;
+      }),
+      add: (lines) =>
+        Effect.gen(function* () {
+          const held = yield* fresh;
+
+          if (Option.isNone(held)) return;
+
+          if (lines.every((line) => held.value.includes(line))) return;
+
+          const kept = [...new Set([...held.value, ...lines])];
+
+          yield* copy.write(kept);
+          yield* Ref.set(memo, Option.none());
+        }),
+    };
+  });
 
 const SERVICE = "com.cutfac.app.free-videos";
 
@@ -98,6 +147,6 @@ export const countKeychain = Layer.effect(
         ),
       );
 
-    return { read, write } satisfies CountCopy;
+    return yield* remembered({ read, write } satisfies CountCopy);
   }),
 );

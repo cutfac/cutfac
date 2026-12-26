@@ -44,6 +44,8 @@ the account's home whatever `HOME` says, and the released app keeps a copy of th
 login keychain, so losing the file loses no count. It reads and writes the copy only through
 `/usr/bin/security`, and only while the keychain is unlocked, so it never asks for a password; with
 the keychain locked or unavailable it counts from the file alone. Builds from source keep no copy.
+On a paid plan, status checks neither read nor sync the copy; creating a video or counting one on
+first work still adds to it.
 
 ## Releasing the app
 

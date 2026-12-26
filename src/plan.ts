@@ -8,7 +8,7 @@ import { run } from "./core/process.ts";
 import { sceneOwner } from "./core/scenes.ts";
 import { nowIso } from "./core/time.ts";
 import { Workspace } from "./core/workspace.ts";
-import { CountKeychain, countKeychain } from "./countKeychain.ts";
+import { CountKeychain, type CountStore, countKeychain } from "./countKeychain.ts";
 import { paidInSettings } from "./license.ts";
 
 /** How many videos the desktop app's free version makes on one Mac, with every feature open. */
@@ -156,6 +156,12 @@ const OPEN_SOURCE: Plan = { edition: "open-source" };
 
 const PAID: Plan = { edition: "desktop", paid: true };
 
+const freePlanOf = (videos: string): Plan => {
+  const used = usedOf(countOf(videos));
+
+  return { edition: "desktop", paid: false, used: Math.min(used, FREE_VIDEOS), limit: FREE_VIDEOS };
+};
+
 /** What the desktop app's settings and video count say about the plan now. */
 export const planOf = Effect.fnUntraced(function* (
   settings: Option.Option<string>,
@@ -163,9 +169,7 @@ export const planOf = Effect.fnUntraced(function* (
 ): Effect.fn.Return<Plan> {
   if (Option.isSome(settings) && (yield* paidInSettings(settings.value))) return PAID;
 
-  const used = usedOf(countOf(videos));
-
-  return { edition: "desktop", paid: false, used: Math.min(used, FREE_VIDEOS), limit: FREE_VIDEOS };
+  return freePlanOf(videos);
 });
 
 const linesOf = (text: string) =>
@@ -174,21 +178,31 @@ const linesOf = (text: string) =>
     .map((line) => line.trim())
     .filter((line) => line !== "");
 
-/**
- * The app's settings and video count in `dir`. The count is the count file's lines and its
- * keychain copy's together, so losing the file loses none, and the copy takes the file's new lines.
- * Files it hasn't written yet, or can't be read, are empty.
- */
-const readRecords = Effect.fnUntraced(function* (dir: string) {
+/** The desktop app's settings, when its file can be read. */
+const settingsOf = Effect.fnUntraced(function* (dir: string) {
   const ws = yield* Workspace;
   const path = yield* Path.Path;
-  const copy = yield* CountKeychain;
 
-  const [settings, file, kept] = yield* Effect.all(
+  return yield* ws.peekText(path.join(dir, "settings.json"), SETTINGS_BYTES).pipe(Effect.option);
+});
+
+/**
+ * The count in `dir`: the count file's lines and what `read` returns of its keychain copy, so
+ * losing the file loses none, and the copy takes the file's new lines. Files it hasn't written
+ * yet, or can't be read, are empty.
+ */
+const videosWith = Effect.fnUntraced(function* (
+  dir: string,
+  copy: CountStore,
+  read: CountStore["read"],
+) {
+  const ws = yield* Workspace;
+  const path = yield* Path.Path;
+
+  const [file, kept] = yield* Effect.all(
     [
-      ws.peekText(path.join(dir, "settings.json"), SETTINGS_BYTES).pipe(Effect.option),
       ws.peekText(path.join(dir, VIDEOS_FILE), VIDEOS_BYTES).pipe(Effect.orElseSucceed(() => "")),
-      copy.read,
+      read,
     ],
     { concurrency: "unbounded" },
   );
@@ -198,9 +212,28 @@ const readRecords = Effect.fnUntraced(function* (dir: string) {
     onSome: (copied) => [...new Set([...copied, ...linesOf(file)])],
   });
 
-  if (Option.exists(kept, (copied) => lines.length > copied.length)) yield* copy.write(lines);
+  if (Option.exists(kept, (copied) => lines.length > copied.length)) yield* copy.add(lines);
 
-  return [settings, lines.join("\n")] as const;
+  return lines.join("\n");
+});
+
+/** The count a decision needs: fresh from the keychain copy. */
+const videosOf = Effect.fnUntraced(function* (dir: string) {
+  const copy = yield* CountKeychain;
+
+  return yield* videosWith(dir, copy, copy.read);
+});
+
+/** The count to show: the copy's last successful read, with the file's lines. */
+const recentVideosOf = Effect.fnUntraced(function* (dir: string) {
+  const copy = yield* CountKeychain;
+
+  return yield* videosWith(dir, copy, copy.recent);
+});
+
+/** The app's settings and video count in `dir`. */
+const readRecords = Effect.fnUntraced(function* (dir: string) {
+  return yield* Effect.all([settingsOf(dir), videosOf(dir)], { concurrency: "unbounded" });
 });
 
 /** The plan now. */
@@ -208,8 +241,11 @@ export const planStatus = Effect.fn("plan.status")(function* () {
   const dir = yield* DesktopData;
 
   if (Option.isNone(dir)) return OPEN_SOURCE;
+  const settings = yield* settingsOf(dir.value);
 
-  return yield* planOf(...(yield* readRecords(dir.value)));
+  if (Option.isSome(settings) && (yield* paidInSettings(settings.value))) return PAID;
+
+  return freePlanOf(yield* recentVideosOf(dir.value));
 });
 
 /**
@@ -229,9 +265,7 @@ const record = Effect.fnUntraced(function* (
     Effect.catch((error) => Effect.logWarning(error.message)),
   );
 
-  const kept = yield* copy.read;
-
-  if (Option.isSome(kept)) yield* copy.write([...kept.value, line]);
+  yield* copy.add([line]);
 });
 
 /** A new video refused because the desktop app's free version has made all of its videos. */
@@ -348,6 +382,13 @@ export const workOn = Effect.fn("plan.workOn")(function* (id: string) {
   if (Option.isNone(dir)) return;
   const data = dir.value;
   const key = videoKey(yield* sceneOwner(yield* getItem(id)));
+  const path = yield* Path.Path;
+
+  const file = yield* ws
+    .peekText(path.join(data, VIDEOS_FILE), VIDEOS_BYTES)
+    .pipe(Effect.orElseSucceed(() => ""));
+
+  if (isCounted(countOf(file), key)) return;
 
   yield* ws.exclusive(
     "plan:videos",
