@@ -31,7 +31,7 @@
 
 - **Toolchain:** Blood `0.0.22`. `workspace.blood` pins the toolchain to `0.0.22`; `package.lock` tracks resolved dependencies. Upstream: [Blood v0.0.22 release](https://github.com/anomalyco/blood/releases/tag/v0.0.22).
 - **Native UI:** macOS 15 or later on Apple Silicon (arm64), with Xcode Command Line Tools 16.3 or later.
-- **Media:** `ffmpeg` (with `libx264`) and `ffprobe` on `PATH` for media commands and rendering. Full CI media checks also require the `libx265` and `aac` encoders and the `setts` bitstream filter in `ffmpeg`.
+- **Media:** `ffmpeg` (with `libx264` and `aac`) and `ffprobe` on `PATH` for media commands and rendering. Full CI media checks also require the `libx265` encoder and the `setts` bitstream filter in `ffmpeg`. Captions need nothing else: the Pretendard Bold font ships with the app and Cutfac rasterizes captions itself, with no ImageMagick, Pango, or installed fonts required.
 
 ### Install Blood 0.0.22
 

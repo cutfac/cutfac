@@ -21,7 +21,7 @@ env:
 
 jobs:
   native:
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 60
     env:
       SYSTEM_PATH: /opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
@@ -33,10 +33,15 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Confirm macOS 15 Apple Silicon runner
+      - name: Confirm macOS 26 Apple Silicon runner
         run: |
           set -euo pipefail
           test "$(uname -sm)" = "Darwin arm64"
+          major="$(sw_vers -productVersion | cut -d. -f1)"
+          case "$major" in
+            ''|*[!0-9]*) exit 1 ;;
+          esac
+          test "$major" -ge 26
           sw_vers
 
       - name: Allocate private native scratch
@@ -122,13 +127,8 @@ jobs:
             HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install ffmpeg
           fi
           check_ffmpeg
-          if ! command -v magick >/dev/null 2>&1 || ! command -v pango-view >/dev/null 2>&1; then
-            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install imagemagick pango
-          fi
           ffmpeg -hide_banner -version
           ffprobe -hide_banner -version
-          magick -version | head -n 2
-          pango-view --version | head -n 2
 
       - name: Copy workspace and fetch locked Blood packages
         id: fetch
@@ -140,12 +140,6 @@ jobs:
           git archive HEAD -- packages workspace.blood package.lock samples build LICENSE \
             tools/desktop tools/acceptance skills | tar -x -C "$NATIVE/src"
           test -f "$NATIVE/src/packages/desktop/package.blood"
-
-          mkdir -p "$NATIVE/home/Library/Fonts"
-          cp "$NATIVE/src"/samples/fonts/*.otf "$NATIVE/src"/samples/fonts/*.ttf "$NATIVE/home/Library/Fonts/"
-          if command -v fc-cache >/dev/null 2>&1; then
-            HOME="$NATIVE/home" fc-cache -f "$NATIVE/home/Library/Fonts" >/dev/null 2>&1 || true
-          fi
 
           # Fetch and all later assertions share only the disposable home and cache.
           cat > "$NATIVE/run" <<'SH'
@@ -195,21 +189,69 @@ jobs:
 
       - name: Verify ad-hoc desktop package
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        timeout-minutes: 10
+        timeout-minutes: 15
         run: |
+          set -euo pipefail
           cd -P "${NATIVE:?}/src"
+          candidates=()
+          add_candidate() {
+            local dev="$1" existing
+            [ -n "$dev" ] && [ -d "$dev" ] || return 0
+            for existing in ${candidates[@]+"${candidates[@]}"}; do
+              [ "$existing" = "$dev" ] && return 0
+            done
+            candidates+=("$dev")
+          }
+          selected="$(xcode-select -p 2>/dev/null || true)"
+          if [ -n "$selected" ] && [ -d "$selected" ] &&
+             DEVELOPER_DIR="$selected" xcrun --find actool >/dev/null 2>&1; then
+            add_candidate "$selected"
+          fi
+          versions="$NATIVE/xcode-versions.txt"
+          keyed="$NATIVE/xcode-keyed.txt"
+          sorted="$NATIVE/xcode-sorted.txt"
+          : > "$versions"
           for dev in /Applications/Xcode*.app/Contents/Developer; do
             [ -d "$dev" ] || continue
-            export DEVELOPER_DIR="$dev"
-            if xcodebuild -version | awk '$1 == "Xcode" && $2 + 0 >= 26 { ok=1 } END { exit !ok }' &&
-               xcrun --find actool; then
-              exec /usr/bin/env PATH="$NATIVE/home/.blood/bin:$SYSTEM_PATH" \
+            [ "$dev" = "$selected" ] && continue
+            ver="$(DEVELOPER_DIR="$dev" xcodebuild -version 2>/dev/null | awk '$1 == "Xcode" { print $2; exit }')"
+            [ -n "$ver" ] || continue
+            printf '%s\n' "$ver" | awk -F. '{ if (($1 + 0) >= 26) ok = 1 } END { exit !ok }' || continue
+            DEVELOPER_DIR="$dev" xcrun --find actool >/dev/null 2>&1 || continue
+            printf '%s|%s\n' "$ver" "$dev" >> "$versions"
+          done
+          if [ -s "$versions" ]; then
+            while IFS='|' read -r ver dev; do
+              key="$(printf '%s\n' "$ver" | awk -F. '{ printf "%05d%05d%05d", $1, $2, $3 }')"
+              printf '%s|%s\n' "$key" "$dev"
+            done < "$versions" > "$keyed"
+            LC_ALL=C sort -t'|' -k1,1r "$keyed" > "$sorted"
+            while IFS='|' read -r key dev; do
+              add_candidate "$dev"
+            done < "$sorted"
+          fi
+          [ "${#candidates[@]}" -gt 0 ] || {
+            echo 'Xcode 26+ with actool is required for Icon Composer assets' >&2
+            exit 1
+          }
+          log="$NATIVE/package-check.log"
+          for dev in "${candidates[@]}"; do
+            echo "Trying Xcode at $dev" >&2
+            if /usr/bin/env PATH="$NATIVE/home/.blood/bin:$SYSTEM_PATH" \
                 TMPDIR="$NATIVE/tmp/" BLOOD_TOOLCHAIN_AUTO="$BLOOD_TOOLCHAIN_AUTO" \
                 DEVELOPER_DIR="$dev" \
-                tools/desktop/package-check.sh --binary "$PWD/target/cutfac"
+                tools/desktop/package-check.sh --binary "$PWD/target/cutfac" >"$log" 2>&1; then
+              cat "$log"
+              exit 0
             fi
+            cat "$log" >&2
+            if ! grep -Fq -e 'actool failed to compile the icon bundle' \
+                -e 'control actool build of the pristine production icon failed' "$log"; then
+              exit 1
+            fi
+            echo "actool failed with $dev; trying the next installed Xcode" >&2
           done
-          echo 'Xcode 26+ with actool is required for Icon Composer assets' >&2
+          echo 'packaging failed with every installed Xcode' >&2
           exit 1
 
       - name: Process integration acceptance
