@@ -1,0 +1,763 @@
+namespace cutfac.ui
+
+// Settings → "Your agents" card: readiness, connect actions and permission modes.
+
+priv fn sa_test_state() -> StudioState {
+    let s = StudioState { workspace_name: "Studio", workspace_root: "/studio" }
+    s.platform.profile.dir = "/profile"
+    s.platform.profile.library = "/library"
+    s.platform.profile.locale = "en"
+    s.platform.profile.workspace = "/studio"
+    s.platform.profile.step = "empty"
+    s
+}
+
+priv fn sa_test_draw(s: StudioState, mut v: ui.View<StudioMsg>) {
+    v.col("sa-root", ui.Box { w: .Fill, h: .Fixed { pt: 900.0 }, gap: 0.0 }, |mut v| {
+        draw_settings_agents(s, mut v, 624.0)
+    })
+}
+
+priv fn sa_fake_agents() -> Vec<AgentInfo> {
+    [
+        AgentInfo { agent: "claude", state: "ready", version: "2.1.323", installed: true, connected: true, mode: "follow" },
+        AgentInfo { agent: "codex", state: "ready", version: "0.130.0", installed: true, connected: false, mode: "follow" },
+        AgentInfo { agent: "opencode", state: "ready", version: "2.6.0", installed: true, connected: true, mode: "edit" },
+        AgentInfo { agent: "antigravity", state: "missing", version: "", installed: false, connected: false, mode: "follow" },
+    ]
+}
+
+test "settings agents card draws skeletons while loading" {
+    let s = sa_test_state()
+    let w = ui.Scene.open<StudioMsg>(64, 624.0, 800.0)
+    let sh = ui.Window.headless(.Dark)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, sa_test_draw)
+    let card = w.rect_of(ui.key("sa-root").child("settings-agents-card")) ?? ui.Rect.zero()
+    assert (card.w - 624.0).abs() < 0.5
+    assert card.h > 140.0 && card.h < 190.0
+    let sk1 = w.rect_of(ui.key("sa-root").child("settings-agents-card").child("skeleton-1")) ?? ui.Rect.zero()
+    let sk2 = w.rect_of(ui.key("sa-root").child("settings-agents-card").child("skeleton-2")) ?? ui.Rect.zero()
+    assert (sk1.h - 64.0).abs() < 0.5 && (sk2.h - 64.0).abs() < 0.5
+    assert (sk2.y - (sk1.y + sk1.h) - 8.0).abs() < 0.5
+    w.close()
+}
+
+test "settings agents card matches ref 12 layout for connected, found and missing agents" {
+    let s = sa_test_state()
+    s.platform.agents.loaded = true
+    s.platform.agents.items = sa_fake_agents()
+    let w = ui.Scene.open<StudioMsg>(64, 624.0, 800.0)
+    let sh = ui.Window.headless(.Dark)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, sa_test_draw)
+    let card = ui.key("sa-root").child("settings-agents-card")
+    let crect = w.rect_of(card) ?? ui.Rect.zero()
+    assert (crect.w - 624.0).abs() < 0.5
+    let claude = card.child("settings-agent-claude")
+    let c_rect = w.rect_of(claude) ?? ui.Rect.zero()
+    assert c_rect.w > 560.0 && c_rect.w < 624.0
+    // Connected badge, update-free older agents show no Connect button.
+    let badge = w.rect_of(claude.child("top").child("actions").child("badge-pad").child("connected")) ?? ui.Rect.zero()
+    assert badge.w > 60.0 && (badge.h - 20.0).abs() < 1.5
+    assert w.rect_of(claude.child("top").child("actions").child("connect")).is_none()
+    // Permission select carries the original label and the row sits 14pt below the top row.
+    let sel = claude.child("footer").child("perm-row").child("permissions").child("trigger")
+    let sel_rect = w.rect_of(sel) ?? ui.Rect.zero()
+    assert (sel_rect.h - 28.0).abs() < 1.0 && sel_rect.w > 120.0
+    assert w.rect_of(claude.child("footer").child("perm-row").child("permissions").child("menu")).is_none()
+    // Codex: gold Connect button 32pt tall.
+    let codex = card.child("settings-agent-codex")
+    let cbtn = w.rect_of(codex.child("top").child("actions").child("connect")) ?? ui.Rect.zero()
+    assert cbtn.w > 60.0 && (cbtn.h - 32.0).abs() < 1.0
+    // Antigravity missing: outline badge, no permission footer.
+    let anti = card.child("settings-agent-antigravity")
+    let missing = w.rect_of(anti.child("top").child("actions").child("missing")) ?? ui.Rect.zero()
+    assert missing.w > 60.0 && (missing.h - 20.0).abs() < 1.5
+    assert w.rect_of(anti.child("footer")).is_none()
+    // Dividers between the four rows.
+    assert w.rect_of(card.child("agent-sep-1-wrap").child("agent-sep-1")).is_some()
+    assert w.rect_of(card.child("agent-sep-3-wrap").child("agent-sep-3")).is_some()
+    assert w.rect_of(card.child("agent-sep-4-wrap")).is_none()
+    w.close()
+}
+
+test "settings agents permission copy matches the original card" {
+    let claude = settings_agent_permission_hint(false, "claude", "follow")
+    assert claude == "Following your Claude Code settings. Runs edit files in this workspace. For anything more, Claude Code reviews on its own right now, so it won't ask you here."
+    let codex = settings_agent_permission_hint(false, "codex", "follow")
+    assert codex.contains("Following your Codex settings. Runs edit files in this workspace.")
+    let oc = settings_agent_permission_hint(false, "opencode", "edit")
+    assert oc == "Runs edit files in this workspace and use Cutfac's tools, and ask you here before anything more."
+    let ag = settings_agent_permission_hint(false, "antigravity", "follow")
+    assert ag.starts_with("Runs follow your Antigravity settings. Cutfac cannot read what Antigravity is set to. Cutfac doesn’t sandbox Antigravity.")
+    assert settings_agent_mode_label(false, "follow") == "Follow my settings"
+    assert settings_agent_mode_label(false, "edit") == "Cutfac · Standard"
+    assert settings_agent_mode_label(false, "auto") == "Cutfac · Auto"
+    assert settings_agent_mode_label(false, "full") == "Cutfac · Full access"
+    for id in settings_agent_ids() {
+        let modes = settings_agent_modes(id.clone())
+        assert modes.len() >= 2
+    }
+}
+
+test "settings agents reload and permission cycling use the desktop profile store" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let _ = cutfac.core.init_workspace("/studio", "Studio", "claude")?
+            let ws = cutfac.core.open_workspace("/studio")?
+            let made: bool = try {
+                std.sys.Fs.create_dir_mode("/profile", 448u32)?
+                true
+            } catch {
+                err => { let _ = err; true }
+            }
+            let _ = made
+            let s = sa_test_state()
+            // Defaults before any stored choice.
+            assert settings_agent_mode("/profile", "claude") == "follow"
+            assert settings_agent_mode("/profile", "opencode") == "edit"
+
+            on_platform(ws, mut s, .RefreshAgents)
+            assert s.platform.agents.loaded
+            assert s.platform.agents.items.len() == 4
+            assert s.platform.error_text.is_empty()
+            // No agent CLIs exist in MemFs, so all read as missing and are not connected.
+            for it in s.platform.agents.items {
+                assert !it.installed && !it.connected && it.state == "missing"
+            }
+
+            // Opening the permission dropdown never changes any stored mode.
+            on_platform(ws, mut s, .AgentPermissionMenu("claude"))
+            assert s.platform.agents.perm_open == "claude"
+            assert settings_agent_mode("/profile", "claude") == "follow"
+            on_platform(ws, mut s, .AgentPermissionMenu("claude"))
+            assert s.platform.agents.perm_open == ""
+            // An invalid or unavailable mode is refused without changing anything.
+            on_platform(ws, mut s, .AgentPermissionSet("claude", "not-a-mode"))
+            assert settings_agent_mode("/profile", "claude") == "follow"
+            assert !s.platform.agents.perm_error.is_empty()
+            on_platform(ws, mut s, .AgentPermissionSet("opencode", "auto"))
+            assert settings_agent_mode("/profile", "opencode") == "edit"
+            // Only an explicit pick saves the chosen mode into profile.dir/settings.
+            on_platform(ws, mut s, .AgentPermissionMenu("claude"))
+            on_platform(ws, mut s, .AgentPermissionSet("claude", "auto"))
+            assert s.platform.agents.perm_open == ""
+            assert s.platform.agents.perm_error.is_empty()
+            assert settings_agent_mode("/profile", "claude") == "auto"
+            assert settings_agent_next_mode_for_test(s, "claude") == "auto"
+            on_platform(ws, mut s, .AgentPermissionSet("claude", "follow"))
+            assert settings_agent_mode("/profile", "claude") == "follow"
+            on_platform(ws, mut s, .AgentPermissionSet("opencode", "full"))
+            assert settings_agent_mode("/profile", "opencode") == "full"
+            // Antigravity maps the auto choice to the stored full mode and reads back as auto.
+            on_platform(ws, mut s, .AgentPermissionSet("antigravity", "edit"))
+            assert settings_agent_mode("/profile", "antigravity") == "edit"
+            on_platform(ws, mut s, .AgentPermissionSet("antigravity", "auto"))
+            assert settings_agent_mode("/profile", "antigravity") == "auto"
+
+            // Refresh again reads the stored modes back into the state.
+            on_platform(ws, mut s, .RefreshAgents)
+            let cl = settings_agents_find(s, "claude") ?? AgentInfo {}
+            let op = settings_agents_find(s, "opencode") ?? AgentInfo {}
+            let ag = settings_agents_find(s, "antigravity") ?? AgentInfo {}
+            assert cl.mode == "follow" && op.mode == "full" && ag.mode == "auto"
+
+            // Connecting without an installed CLI fails cleanly and records the outcome.
+            on_platform(ws, mut s, .AgentConnect("antigravity"))
+            assert s.platform.agents.busy.is_empty()
+            assert s.platform.agents.outcome_agent == "antigravity"
+            assert !s.platform.agents.outcome_ok
+            assert !s.platform.agents.outcome_text.is_empty()
+            // Unknown agents are ignored.
+            on_platform(ws, mut s, .AgentConnect("nobody"))
+            assert s.platform.agents.outcome_agent == "antigravity"
+        }
+    }
+}
+
+priv fn settings_agent_next_mode_for_test(s: StudioState, agent: str) -> str {
+    match settings_agents_find(s, agent) {
+        .Some(it) => it.mode.clone()
+        .None => ""
+    }
+}
+
+test "settings agents card renders connected outcomes and errors" {
+    let s = sa_test_state()
+    s.platform.agents.loaded = true
+    s.platform.agents.items = sa_fake_agents()
+    s.platform.agents.outcome_agent = "codex"
+    s.platform.agents.outcome_ok = true
+    s.platform.agents.outcome_text = "registered \"cutfac-studio\" in Codex's config"
+    s.platform.agents.perm_error = "Could not save the permission choice."
+    s.platform.agents.busy = "claude"
+    let w = ui.Scene.open<StudioMsg>(64, 624.0, 800.0)
+    let sh = ui.Window.headless(.Dark)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, sa_test_draw)
+    let card = ui.key("sa-root").child("settings-agents-card")
+    let codex = card.child("settings-agent-codex")
+    assert w.rect_of(codex.child("top").child("content").child("outcome")).is_some()
+    assert w.rect_of(card.child("settings-agent-claude").child("footer").child("perm-error")).is_some()
+    w.close()
+}
+
+priv fn sa_ready(agent: str) -> cutfac.core.AgentReadiness {
+    cutfac.core.AgentReadiness { agent: agent.clone(), state: "ready", version: "1.0.0", fix: "" }
+}
+
+priv fn sa_ready_list() -> Vec<cutfac.core.AgentReadiness> {
+    [
+        sa_ready("claude"),
+        sa_ready("codex"),
+        sa_ready("opencode"),
+        sa_ready("antigravity"),
+        cutfac.core.AgentReadiness { agent: "claude", state: "outdated", version: "1.0.0", fix: "claude update" },
+    ]
+}
+
+test "auto connect registers workspace-local ready agents only when none is connected" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let _ = cutfac.core.init_workspace("/studio", "Studio", "claude")?
+            let ws = cutfac.core.open_workspace("/studio")?
+            // Fresh workspace: none connected, all ready -> Claude, OpenCode and Antigravity are
+            // registered in the workspace; the global Codex config is never written.
+            let done = settings_agents_auto_connect_with(ws.root, "/profile", sa_ready_list(), "cutfac")
+            assert done == ["claude", "opencode", "antigravity"]
+            assert settings_agent_connected(ws.root, "claude")
+            assert settings_agent_connected(ws.root, "opencode")
+            assert settings_agent_connected(ws.root, "antigravity")
+            assert !settings_agent_connected(ws.root, "codex")
+            // Running again with any agent connected is a no-op.
+            let again = settings_agents_auto_connect_with(ws.root, "/profile", sa_ready_list(), "cutfac")
+            assert again.is_empty()
+            // Attached studio state: the public entry point never connects Codex and reloads state.
+            let s = sa_test_state()
+            on_platform(ws, mut s, .RefreshAgents)
+            assert !settings_agent_connected(ws.root, "codex")
+            platform_auto_connect_agents(ws, mut s)
+            assert s.platform.agents.loaded && s.platform.agents.items.len() == 4
+            assert settings_agent_connected(ws.root, "claude")
+            assert !settings_agent_connected(ws.root, "codex")
+            // Detached profile is a no-op.
+            let detached = StudioState { workspace_name: "Studio", workspace_root: ws.root.clone() }
+            platform_auto_connect_agents(ws, mut detached)
+            assert !detached.platform.agents.loaded
+        }
+    }
+}
+
+test "auto connect skips everything when one agent is already connected" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let _ = cutfac.core.init_workspace("/studio", "Studio", "claude")?
+            let ws = cutfac.core.open_workspace("/studio")?
+            // Pre-connect only Claude.
+            let (ok, _detail) = settings_agent_connect(ws.root, "/profile", "claude", "cutfac")
+            assert ok && settings_agent_connected(ws.root, "claude")
+            let done = settings_agents_auto_connect_with(ws.root, "/profile", sa_ready_list(), "cutfac")
+            assert done.is_empty()
+            assert !settings_agent_connected(ws.root, "opencode")
+            assert !settings_agent_connected(ws.root, "antigravity")
+        }
+    }
+}
+
+test "auto connect ignores codex, outdated and missing agents" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let _ = cutfac.core.init_workspace("/studio", "Studio", "claude")?
+            let ws = cutfac.core.open_workspace("/studio")?
+            let list: Vec<cutfac.core.AgentReadiness> = [
+                cutfac.core.AgentReadiness { agent: "codex", state: "ready", version: "0.130.0", fix: "" },
+                cutfac.core.AgentReadiness { agent: "claude", state: "outdated", version: "1.0.0", fix: "claude update" },
+                cutfac.core.AgentReadiness { agent: "opencode", state: "missing", version: "", fix: "" },
+                cutfac.core.AgentReadiness { agent: "antigravity", state: "missing", version: "", fix: "" },
+            ]
+            let done = settings_agents_auto_connect_with(ws.root, "/profile", list, "cutfac")
+            assert done.is_empty()
+            assert !settings_agent_connected(ws.root, "codex")
+            assert !settings_agent_connected(ws.root, "claude")
+            assert !settings_agent_connected(ws.root, "opencode")
+            assert !settings_agent_connected(ws.root, "antigravity")
+        }
+    }
+}
+
+priv fn sa_ready4() -> Vec<cutfac.core.AgentReadiness> {
+    [
+        sa_ready("claude"),
+        sa_ready("codex"),
+        sa_ready("opencode"),
+        sa_ready("antigravity"),
+    ]
+}
+
+test "agent readiness is cached per workspace root and Connect re-probes only that agent" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let _ = cutfac.core.init_workspace("/studio", "Studio", "claude")?
+            let ws = cutfac.core.open_workspace("/studio")?
+            let s = sa_test_state()
+            // A prior probe cached for this workspace: claude ready, others missing.
+            s.platform.agents.loaded = true
+            s.platform.agents.root = "/studio"
+            s.platform.agents.readiness = [
+                sa_ready("claude"),
+                cutfac.core.AgentReadiness { agent: "codex", state: "missing", version: "", fix: "" },
+                cutfac.core.AgentReadiness { agent: "opencode", state: "missing", version: "", fix: "" },
+                cutfac.core.AgentReadiness { agent: "antigravity", state: "missing", version: "", fix: "" },
+            ]
+            s.platform.agents.perm_open = "claude"
+            on_platform(ws, mut s, .RefreshAgents)
+            // Settings reuses the cache: claude still reads ready although no CLI exists in MemFs.
+            let cl = settings_agents_find(s, "claude") ?? AgentInfo {}
+            assert cl.state == "ready" && cl.installed
+            assert s.platform.agents.perm_open == ""
+            assert s.platform.agents.root == "/studio" && s.platform.agents.readiness.len() == 4u64
+            // A different workspace root is not cached: it probes for real (all missing here).
+            s.workspace_root = "/other"
+            on_platform(ws, mut s, .RefreshAgents)
+            let cl2 = settings_agents_find(s, "claude") ?? AgentInfo {}
+            assert cl2.state == "missing" && !cl2.installed
+            assert s.platform.agents.root == "/other"
+
+            // Connect re-probes only the connected agent; the other three stay cached.
+            s.workspace_root = "/studio"
+            s.platform.agents.loaded = true
+            s.platform.agents.root = "/studio"
+            s.platform.agents.readiness = sa_ready4()
+            s.platform.agents.items = sa_fake_agents()
+            s.platform.agents.items[0].agent = "claude"
+            s.platform.agents.items[0].installed = true
+            s.platform.agents.items[0].connected = false
+            let before = s.platform.agents.readiness.len()
+            on_platform(ws, mut s, .AgentConnect("claude"))
+            assert s.platform.agents.outcome_agent == "claude"
+            assert s.platform.agents.outcome_ok
+            let cl3 = settings_agents_find(s, "claude") ?? AgentInfo {}
+            let op3 = settings_agents_find(s, "opencode") ?? AgentInfo {}
+            let cd3 = settings_agents_find(s, "codex") ?? AgentInfo {}
+            let ag3 = settings_agents_find(s, "antigravity") ?? AgentInfo {}
+            // Only Claude was probed (and reads missing in MemFs); the cached ready states of the
+            // other three are untouched.
+            assert cl3.state == "missing"
+            assert op3.state == "ready" && cd3.state == "ready" && ag3.state == "ready"
+            assert before == 4u64 && s.platform.agents.readiness.len() == 4u64
+        }
+    }
+}
+
+test "auto connect uses cached readiness without probing and returns early when already connected" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let _ = cutfac.core.init_workspace("/studio", "Studio", "claude")?
+            let ws = cutfac.core.open_workspace("/studio")?
+            // Cached readiness says claude/opencode ready although no CLI exists in MemFs: if the
+            // auto-connect path re-probed, nothing would connect.
+            let s = sa_test_state()
+            s.platform.agents.loaded = true
+            s.platform.agents.root = "/studio"
+            s.platform.agents.readiness = sa_ready4()
+            platform_auto_connect_agents(ws, mut s)
+            assert settings_agent_connected(ws.root, "claude")
+            assert settings_agent_connected(ws.root, "opencode")
+            assert settings_agent_connected(ws.root, "antigravity")
+            assert !settings_agent_connected(ws.root, "codex")
+            let cl = settings_agents_find(s, "claude") ?? AgentInfo {}
+            let cd = settings_agents_find(s, "codex") ?? AgentInfo {}
+            assert cl.connected && !cd.connected
+            // Already connected: returns before any probe or state rebuild.
+            let s2 = sa_test_state()
+            s2.platform.agents.loaded = false
+            platform_auto_connect_agents(ws, mut s2)
+            assert !s2.platform.agents.loaded
+            // A fresh workspace with nothing connected probes once for real: no CLI exists in
+            // MemFs, so all four read as missing and nothing is connected.
+            let _ = cutfac.core.init_workspace("/studio2", "Studio 2", "claude")?
+            let ws2 = cutfac.core.open_workspace("/studio2")?
+            let s3 = sa_test_state()
+            s3.workspace_root = "/studio2"
+            platform_auto_connect_agents(ws2, mut s3)
+            assert s3.platform.agents.loaded && s3.platform.agents.items.len() == 4
+            for it in s3.platform.agents.items {
+                assert it.state == "missing" && !it.connected
+            }
+            assert !settings_agent_connected("/studio2", "claude")
+        }
+    }
+}
+
+test "agent connect only writes to the exact workspace root, never a parent" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let _ = cutfac.core.init_workspace("/studio", "Studio", "claude")?
+            let ws = cutfac.core.open_workspace("/studio")?
+            std.sys.Fs.create_dir_mode("/studio/sub", 448u32)?
+            // A plain folder inside a workspace must never resolve upward to /studio.
+            let (ok, detail) = settings_agent_connect("/studio/sub", "/profile", "claude", "cutfac")
+            assert !ok && !detail.is_empty()
+            assert !settings_agent_connected("/studio/sub", "claude")
+            let written: bool = try {
+                ws.read_text(".mcp.json")?
+                true
+            } catch {
+                err => { let _ = err; false }
+            }
+            assert !written
+            // The real root works as before.
+            let (ok2, _d2) = settings_agent_connect("/studio", "/profile", "claude", "cutfac")
+            assert ok2 && settings_agent_connected("/studio", "claude")
+            assert !settings_agent_connected("/studio/sub", "claude")
+        }
+    }
+}
+
+test "connected roots compare canonically for symlinked aliases" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        let base = std.test.TempDir.new_in("/private/tmp", "cutfac-r5-")?
+        defer std.test.TempDir.close_quiet(move base)
+        let root = std.test.TempDir.path(base)
+        let _ = cutfac.core.init_workspace(root, "Studio", "claude")?
+        let (ok, _detail) = settings_agent_connect(root, "/private/tmp/cutfac-r5-profile", "claude", "cutfac")
+        assert ok
+        assert root.starts_with("/private/tmp/")
+        let alias = "/tmp${root["/private/tmp".len()..root.len()]}"
+        // The registration stores the canonical root; the /tmp alias resolves to it.
+        assert settings_agent_connected(alias, "claude")
+        assert settings_agent_connected(root, "claude")
+        // Creating in a non-root child of the real workspace still refuses.
+        std.sys.Fs.create_dir_mode("$root/sub", 448u32)?
+        let (ok_child, _) = settings_agent_connect("$root/sub", "/private/tmp/cutfac-r5-profile", "opencode", "cutfac")
+        assert !ok_child
+    }
+}
+
+test "privacy card renders the sharing rows and install id, and only saves on explicit picks" {
+    let s = sa_test_state()
+    s.platform.privacy_loaded = true
+    s.platform.sharing = cutfac.desktop.Sharing {
+        available: true
+        error_reports: .Some(true)
+        usage_stats: .None
+        install_id: .Some("3f6c2b0e-1d2a-4c3b-9f10-aa11bb22cc33")
+    }
+    s.platform.share_errors = .Some(true)
+    s.platform.share_stats = .None
+    let w = ui.Scene.open<StudioMsg>(128, 624.0, 800.0)
+    let sh = ui.Window.headless(.Dark)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, sa_privacy_draw)
+    let section = ui.key("sa-root").child("settings-privacy-section")
+    let head = w.rect_of(section.child("settings-privacy-head").child("title")) ?? ui.Rect.zero()
+    assert head.w > 100.0 && head.h > 12.0 && head.h < 24.0
+    let card = w.rect_of(section.child("settings-privacy-card")) ?? ui.Rect.zero()
+    assert (card.w - 624.0).abs() < 0.5 && card.h > 150.0
+    let row1 = w.rect_of(section.child("settings-privacy-card").child("privacy-error-reports")) ?? ui.Rect.zero()
+    let row2 = w.rect_of(section.child("settings-privacy-card").child("privacy-usage-stats")) ?? ui.Rect.zero()
+    assert row1.h > 40.0 && row2.y > row1.y + 30.0
+    let sw1 = w.rect_of(section.child("settings-privacy-card").child("privacy-error-reports").child("row").child("switch")) ?? ui.Rect.zero()
+    assert (sw1.w - 32.0).abs() < 0.5 && (sw1.h - 18.0).abs() < 0.5
+    let install = section.child("settings-privacy-card").child("privacy-install-id")
+    let iid = w.rect_of(install) ?? ui.Rect.zero()
+    assert iid.y > row2.y && iid.h > 40.0
+    let new_id = w.rect_of(install.child("row").child("privacy-new-id")) ?? ui.Rect.zero()
+    assert new_id.w > 40.0 && (new_id.h - 28.0).abs() < 0.5
+    // Nothing dirty: no Save row.
+    assert w.rect_of(section.child("settings-privacy-card").child("privacy-save-row")).is_none()
+    // Pending choice (staged by ShareStats) shows the Save row; still nothing saved yet.
+    s.platform.share_stats = .Some(true)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, sa_privacy_draw)
+    let save_row = w.rect_of(section.child("settings-privacy-card").child("privacy-save-row")) ?? ui.Rect.zero()
+    assert save_row.h > 20.0
+    let save_btn = w.rect_of(section.child("settings-privacy-card").child("privacy-save-row").child("privacy-save")) ?? ui.Rect.zero()
+    assert save_btn.w > 40.0 && (save_btn.h - 28.0).abs() < 0.5
+    // Confirmation for New ID shows inline while pending; Cancel clears it.
+    s.platform.share_stats = .None
+    s.platform.confirm = "renew_id"
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, sa_privacy_draw)
+    let confirm = w.rect_of(section.child("privacy-confirm")) ?? ui.Rect.zero()
+    assert confirm.h > 40.0
+    assert w.rect_of(section.child("privacy-confirm").child("privacy-confirm-actions").child("privacy-confirm-cancel")).is_some()
+    assert w.rect_of(section.child("privacy-confirm").child("privacy-confirm-actions").child("privacy-confirm-yes")).is_some()
+    w.close()
+
+    // Not loaded or unavailable: the card draws nothing (as the original returns null).
+    let s0 = sa_test_state()
+    let w0 = ui.Scene.open<StudioMsg>(128, 624.0, 800.0)
+    w0.invalidate()
+    let _ = w0.step_with(s0, mut sh, ui.OutlineText {}, sa_privacy_draw)
+    assert w0.rect_of(ui.key("sa-root").child("settings-privacy-section")).is_none()
+    let s1 = sa_test_state()
+    s1.platform.privacy_loaded = true
+    s1.platform.sharing = cutfac.desktop.Sharing { available: false }
+    w0.invalidate()
+    let _ = w0.step_with(s1, mut sh, ui.OutlineText {}, sa_privacy_draw)
+    assert w0.rect_of(ui.key("sa-root").child("settings-privacy-section")).is_none()
+    w0.close()
+}
+
+priv fn sa_privacy_draw(s: StudioState, mut v: ui.View<StudioMsg>) {
+    v.col("sa-root", ui.Box { w: .Fill, h: .Fixed { pt: 900.0 }, gap: 0.0 }, |mut v| {
+        draw_settings_privacy(s, mut v, 624.0)
+    })
+}
+
+test "Settings privacy: RefreshAgents loads sharing and confirmed New ID renews without a dialog" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let _ = cutfac.core.init_workspace("/studio", "Studio", "claude")?
+            let ws = cutfac.core.open_workspace("/studio")?
+            let made: bool = try {
+                std.sys.Fs.create_dir_mode("/profile", 448u32)?
+                true
+            } catch {
+                err => { let _ = err; true }
+            }
+            let _ = made
+            let s = sa_test_state()
+            assert !s.platform.privacy_loaded
+            on_platform(ws, mut s, .RefreshAgents)
+            assert s.platform.privacy_loaded
+            // Privacy tab closed: staged switches never save by themselves.
+            s.platform.open = false
+            s.platform.section = .Library
+            s.platform.sharing = cutfac.desktop.Sharing { available: true, install_id: .Some("old-id") }
+            s.platform.share_errors = .Some(true)
+            on_platform(ws, mut s, .ShareErrors(true))
+            assert s.platform.share_errors is .Some(true)
+            // SaveSharing persists the staged switch once the person presses Save.
+            s.platform.sharing.available = true
+            on_platform(ws, mut s, .SaveSharing)
+            assert !s.platform.notice.is_empty()
+            let stored = cutfac.desktop.sharing(s.platform.profile)
+            assert stored.error_reports is .Some(true)
+            // (Sharing availability is a release-build flag; simulate it for the renewal check.)
+            s.platform.sharing.available = true
+            // Renew requires the explicit confirmation step.
+            on_platform(ws, mut s, .RenewInstallId)
+            assert s.platform.confirm == "renew_id"
+            on_platform(ws, mut s, .Cancel)
+            assert s.platform.confirm.is_empty()
+            on_platform(ws, mut s, .RenewInstallId)
+            assert s.platform.confirm == "renew_id"
+            on_platform(ws, mut s, .Confirm)
+            assert s.platform.confirm.is_empty() && s.platform.queued.is_empty()
+            assert s.platform.notice.contains("renewed")
+            let new_id = match s.platform.sharing.install_id {
+                .Some(id) => id
+                .None => ""
+            }
+            assert !new_id.is_empty() && new_id != "old-id"
+        }
+    }
+}
+
+priv fn sa_logs_write(path: str, text: str) needs { std.sys.Fs } {
+    let os_path = std.path.OsPath.from_str(path)
+    let fd = try {
+        std.sys.Fs.open_mode_os(os_path, .ReadWriteCreateNoFollow, 384)?
+    } catch {
+        err => { let _ = err; return }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes = std.bytes.of_str(text)
+    let _ = try std.sys.Fs.write_all(fd, bytes.view_of())
+}
+
+test "feedback log fallback reads only the isolated data Logs folder in non-release builds" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let now = cutfac.desktop.logs_now_ms()
+            let day = cutfac.desktop.logs_date(now)
+            let line = cutfac.desktop.logs_format_line("app", "app.launch", 1500, true, now)
+            std.sys.Fs.create_dir_mode("/qa", 448u32)?
+            std.sys.Fs.create_dir_mode("/qa/Logs", 448u32)?
+            sa_logs_write("/qa/Logs/app-$day.log", line)
+            let got = platform_recent_logs_in("/qa", "", now)
+            assert got.contains("# app-$day.log")
+            assert got.contains("app.launch") && got.contains("\"level\":\"ERROR\"")
+            assert cutfac.desktop.logs_error_count(got) == 1
+            // A log only in the data root itself is never read or locked.
+            std.sys.Fs.create_dir_mode("/qa2", 448u32)?
+            sa_logs_write("/qa2/app-$day.log", line)
+            assert platform_recent_logs_in("/qa2", "", now).is_empty()
+            // Missing Logs folder or invalid data path: nothing.
+            std.sys.Fs.create_dir_mode("/qa3", 448u32)?
+            assert platform_recent_logs_in("/qa3", "", now).is_empty()
+            assert platform_recent_logs_in("/dev/null/cutfac", "", now).is_empty()
+            assert platform_recent_logs_in("", "", now).is_empty()
+        }
+    }
+}
+
+test "permission dropdown lists the modes and saves only the explicitly picked one" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let _ = cutfac.core.init_workspace("/studio", "Studio", "claude")?
+            let ws = cutfac.core.open_workspace("/studio")?
+            let made: bool = try {
+                std.sys.Fs.create_dir_mode("/profile", 448u32)?
+                true
+            } catch {
+                err => { let _ = err; true }
+            }
+            let _ = made
+            let s = sa_test_state()
+            s.platform.agents.loaded = true
+            s.platform.agents.root = "/studio"
+            s.platform.agents.items = sa_fake_agents()
+            s.platform.open = false
+            update_studio(ws, mut s, .Platform(.AgentPermissionMenu("claude")))
+            assert s.platform.agents.perm_open == "claude"
+            let w = ui.Scene.open<StudioMsg>(128, 624.0, 800.0)
+            let sh = ui.Window.headless(.Dark)
+            w.invalidate()
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, sa_test_draw)
+            let base = ui.key("sa-root").child("settings-agents-card").child("settings-agent-claude").child("footer").child("perm-row").child("permissions")
+            let menu = base.child("menu")
+            let mrect = w.rect_of(menu) ?? ui.Rect.zero()
+            assert mrect.w >= 144.0 && mrect.h > 100.0
+            // Claude offers four modes; the current one (follow) carries the check mark.
+            let opt0 = menu.child("opt-0")
+            let opt3 = menu.child("opt-3")
+            assert w.rect_of(opt0).is_some() && w.rect_of(opt3).is_some()
+            assert w.rect_of(opt0.child("check")).is_some()
+            assert w.rect_of(menu.child("opt-2").child("check")).is_none()
+            // Opening the menu changed nothing.
+            assert settings_agent_mode("/profile", "claude") == "follow"
+            // Clicking an item emits the explicit pick (opt-2 = "auto").
+            let sent: Option<StudioMsg> = .None
+            w.invalidate()
+            w.input_with(mut sent, ui.Input.Activate { id: opt0 }, |_, mut v| sa_test_draw(s, mut v), |mut out, move msg, move cmds| {
+                assert out.is_none()
+                out = .Some(move msg)
+                move cmds
+            })
+            assert sent is .Some(_)
+            update_studio(ws, mut s, .Platform(.AgentPermissionSet("claude", "auto")))
+            assert settings_agent_mode("/profile", "claude") == "auto"
+            assert s.platform.agents.perm_open == ""
+            // Another agent's menu is independent; switching closes the previous one.
+            update_studio(ws, mut s, .Platform(.AgentPermissionMenu("opencode")))
+            update_studio(ws, mut s, .Platform(.AgentPermissionMenu("claude")))
+            assert s.platform.agents.perm_open == "claude"
+            update_studio(ws, mut s, .Platform(.AgentPermissionMenu("claude")))
+            assert s.platform.agents.perm_open == ""
+            w.close()
+        }
+    }
+}
+
+priv fn sa_write_script(path: str, body: str) needs { std.sys.Fs } {
+    let os_path = std.path.OsPath.from_str(path)
+    let fd = try {
+        std.sys.Fs.open_mode_os(os_path, .ReadWriteCreateNoFollow, 493u32)?
+    } catch {
+        err => { let _ = err; return }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes = std.bytes.of_str(body)
+    let _ = try std.sys.Fs.write_all(fd, bytes.view_of())
+}
+
+test "refresh re-probes only agents cached as missing whose candidate program now exists" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new_in("/private/tmp", "cutfac-r6-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = std.test.TempDir.path(tmp)
+        let script = "$base/claude"
+        sa_write_script(script.clone(), "#!/bin/sh\necho \"2.1.300 (Claude Code)\"\n")
+        let cached: Vec<cutfac.core.AgentReadiness> = [
+            cutfac.core.AgentReadiness { agent: "claude", state: "missing", version: "", fix: "" },
+            cutfac.core.AgentReadiness { agent: "codex", state: "missing", version: "", fix: "" },
+            cutfac.core.AgentReadiness { agent: "opencode", state: "ready", version: "2.6.0", fix: "" },
+            cutfac.core.AgentReadiness { agent: "antigravity", state: "missing", version: "", fix: "" },
+        ]
+        // Claude's candidate program exists now; codex/antigravity have none; opencode is not missing.
+        let programs: Vec<str> = [script.clone(), "", "", ""]
+        let after = settings_agents_refresh_readiness(cached, programs)
+        assert after.len() == 4u64
+        assert after[0].state == "ready" && after[0].version == "2.1.300"
+        assert after[1].state == "missing" && after[1].version == ""
+        assert after[2].state == "ready" && after[2].version == "2.6.0"
+        assert after[3].state == "missing"
+        // Ready/outdated entries are never probed again, even when a program path is supplied.
+        let old: Vec<cutfac.core.AgentReadiness> = [
+            cutfac.core.AgentReadiness { agent: "claude", state: "outdated", version: "2.1.256", fix: "claude update" },
+            cutfac.core.AgentReadiness { agent: "opencode", state: "ready", version: "2.4.5", fix: "" },
+        ]
+        let keep_programs: Vec<str> = [script.clone(), script.clone()]
+        let keep = settings_agents_refresh_readiness(old, keep_programs)
+        assert keep[0].state == "outdated" && keep[0].version == "2.1.256"
+        assert keep[1].state == "ready" && keep[1].version == "2.4.5"
+    }
+}
+
+test "refresh keeps missing agents cached when no candidate program exists" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let _ = cutfac.core.init_workspace("/studio", "Studio", "claude")?
+            let ws = cutfac.core.open_workspace("/studio")?
+            let s = sa_test_state()
+            s.platform.agents.loaded = true
+            s.platform.agents.root = "/studio"
+            s.platform.agents.readiness = [
+                cutfac.core.AgentReadiness { agent: "claude", state: "missing", version: "", fix: "" },
+                cutfac.core.AgentReadiness { agent: "codex", state: "missing", version: "", fix: "" },
+                cutfac.core.AgentReadiness { agent: "opencode", state: "missing", version: "", fix: "" },
+                cutfac.core.AgentReadiness { agent: "antigravity", state: "missing", version: "", fix: "" },
+            ]
+            on_platform(ws, mut s, .RefreshAgents)
+            assert s.platform.agents.root == "/studio" && s.platform.agents.readiness.len() == 4u64
+            for it in s.platform.agents.items {
+                assert it.state == "missing" && !it.installed
+            }
+            for r in s.platform.agents.readiness {
+                assert r.state == "missing"
+            }
+        }
+    }
+}
+
+test "connected detection matches the exact workspace root, never a path prefix" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            std.sys.Fs.create_dir_mode("/x", 448u32)?
+            let _ = cutfac.core.init_workspace("/x/brand-2", "Brand 2", "claude")?
+            let _ = cutfac.core.init_workspace("/x/brand", "Brand", "claude")?
+            let (ok, _d) = settings_agent_connect("/x/brand-2", "/profile", "claude", "cutfac")
+            assert ok
+            let (ok_o, _d2) = settings_agent_connect("/x/brand-2", "/profile", "opencode", "cutfac")
+            assert ok_o
+            assert settings_agent_connected("/x/brand-2", "claude")
+            assert settings_agent_connected("/x/brand-2", "opencode")
+            // /x/brand is a text prefix of /x/brand-2 but is not connected.
+            assert !settings_agent_connected("/x/brand", "claude")
+            assert !settings_agent_connected("/x/brand", "opencode")
+            // After connecting /x/brand itself, both match only their own registration.
+            let (ok_b, _d3) = settings_agent_connect("/x/brand", "/profile", "claude", "cutfac")
+            assert ok_b
+            assert settings_agent_connected("/x/brand", "claude")
+            assert settings_agent_connected("/x/brand-2", "claude")
+
+            // Token matcher: exact quoted tokens and exact --workspace arguments (JSON arrays, TOML).
+            let json = "{\"args\":[\"mcp\",\"--workspace\",\"/x/brand-2\"]}"
+            assert settings_agent_has_root_token(json.clone(), "/x/brand-2")
+            assert !settings_agent_has_root_token(json.clone(), "/x/brand")
+            let toml = "args = [\"mcp\", \"--workspace\", \"/x/brand\"]"
+            assert settings_agent_has_root_token(toml.clone(), "/x/brand")
+            assert !settings_agent_has_root_token(toml.clone(), "/x/bra")
+            assert !settings_agent_has_root_token(toml, "/x/brand-2")
+            assert settings_agent_has_root_token("codex mcp add x -- cutfac mcp --workspace /x/brand next", "/x/brand")
+            assert !settings_agent_has_root_token("codex mcp add x -- cutfac mcp --workspace /x/brand-2", "/x/brand")
+            assert settings_agent_has_root_token("--workspace=/x/brand", "/x/brand")
+            assert !settings_agent_has_root_token("--workspace=/x/brand-2", "/x/brand")
+            assert !settings_agent_has_root_token("\"/x/brand\"", "/x/br")
+        }
+    }
+}

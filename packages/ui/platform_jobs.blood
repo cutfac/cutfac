@@ -30,8 +30,8 @@ priv fn platform_requested_job(ws: cutfac.core.Workspace, mut s: StudioState) ->
             if job.via != s.platform.feedback.via || job.text != s.platform.feedback.message.trim() ||
                 job.email != s.platform.feedback.email.trim() { return .None }
             job.logs = job.via == "board" && job.logs && s.platform.feedback.logs
-            if job.logs && (s.platform.feedback.preview.is_empty() || !cutfac.desktop.is_release() ||
-                s.platform.feedback.preview != cutfac.desktop.recent_logs()) {
+            if job.logs && (s.platform.feedback.preview.is_empty() ||
+                s.platform.feedback.preview != platform_recent_logs()) {
                 s.platform.feedback.logs = false
                 s.platform.feedback.preview = ""
                 s.platform.error_text = tr(s.ko, "Logs changed. Review them again before attaching.", "로그가 변경되었습니다. 첨부하기 전에 다시 확인하세요.")

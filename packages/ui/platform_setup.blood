@@ -12,6 +12,12 @@ struct PlatformSetupState {
     practice: PracticePicker = PracticePicker {}
     done: bool = false
     workspace_root: str = ""
+    /// Which of the five "what do you make" questions is showing: purpose, website, folder,
+    /// platforms or details.
+    make_part: str = "purpose"
+    lang_menu_open: bool = false
+    body_focus: bool = false
+    agents: Vec<cutfac.core.AgentReadiness> = []
 }
 
 enum PlatformSetupMsg {
@@ -20,15 +26,19 @@ enum PlatformSetupMsg {
     Next
     Skip
     SetLocale(str)
+    SetLangMenu(bool)
     PickAgent(str)
     PickPurpose(str)
     TogglePlatform(str)
     ToggleBriefSkipped
     BodyChanged(str)
+    BodyFocus(bool)
     SourceChanged(str)
     AddSource
     ClearSources
     ChooseFolder
+    MakePart(str)
+    MakeNext
     TurnOnScreen
     TurnOnAccessibility
     CheckScreen
@@ -185,6 +195,11 @@ priv fn platform_setup_refresh_permissions(mut s: PlatformSetupState) needs { cu
 
 priv fn platform_setup_next(mut s: PlatformSetupState) needs { std.sys.Fs, std.sys.Clock, cutfac.desktop.DesktopHost } {
     let step = platform_setup_step(s)
+    if step == "agent" && s.profile.draft.agent.is_empty() {
+        // Moving on from the agent step keeps the ready default the card showed as picked.
+        let sel = ps_selected_agent(s)
+        if !sel.is_empty() { s.profile.draft.agent = sel }
+    }
     if step == "make" {
         // Completing the make step records answers and creates the workspace.
         let prepared: Option<cutfac.core.Workspace> = try {
@@ -218,6 +233,7 @@ priv fn platform_setup_next(mut s: PlatformSetupState) needs { std.sys.Fs, std.s
     }
     s.error_text = ""
     s.profile.step = next.clone()
+    if next == "make" { s.make_part = "purpose" }
     if next == "folder" {
         platform_setup_load_sharing(mut s)
     }
@@ -298,7 +314,9 @@ priv fn on_setup(
         .GetStarted => {
             s.error_text = ""
             s.profile.step = "agent"
+            s.make_part = "purpose"
             platform_setup_persist(mut s)
+            s.agents = settings_agents_readiness()
         }
         .Next => platform_setup_next(mut s)
         .Back => {
@@ -314,11 +332,52 @@ priv fn on_setup(
             }
             if !prev.is_empty() {
                 s.profile.step = prev.clone()
+                if prev == "make" { s.make_part = "purpose" }
+                if prev == "agent" && s.agents.is_empty() { s.agents = settings_agents_readiness() }
                 platform_setup_persist(mut s)
             }
         }
+        .MakePart(part) => {
+            if part == "purpose" || part == "website" || part == "folder" ||
+                part == "platforms" || part == "details" {
+                s.make_part = part
+                s.error_text = ""
+            }
+        }
+        .MakeNext => {
+            let part = s.make_part.clone()
+            if part == "website" {
+                let raw = s.source_input.trim().clone()
+                if !raw.is_empty() && !s.profile.draft.sources.contains(raw) {
+                    s.profile.draft.sources.push(raw)
+                    platform_setup_persist(mut s)
+                }
+                s.source_input = ""
+                s.make_part = "folder"
+                s.error_text = ""
+            } else if part == "purpose" {
+                s.make_part = "website"
+                s.error_text = ""
+            } else if part == "folder" {
+                s.make_part = "platforms"
+                s.error_text = ""
+            } else if part == "platforms" {
+                s.make_part = "details"
+                s.error_text = ""
+                s.body_focus = true
+            } else {
+                platform_setup_next(mut s)
+            }
+        }
+        .BodyFocus(on) => {
+            s.body_focus = on
+        }
+        .SetLangMenu(open) => {
+            s.lang_menu_open = open
+        }
         .StartMaking => platform_setup_open(mut s, false, mut cmds)
         .SetLocale(v) => {
+            s.lang_menu_open = false
             if v == "ko" || v == "en" {
                 s.profile.locale = v
                 let now_ko = s.profile.locale == "ko"
@@ -340,6 +399,10 @@ priv fn on_setup(
             if v == "promote" || v == "tips" || v == "brand" || v == "own" {
                 s.profile.draft.purpose = v
                 platform_setup_persist(mut s)
+                // Picking a purpose moves on to the next question, as the original does.
+                if platform_setup_step(s) == "make" && s.make_part == "purpose" {
+                    s.make_part = "website"
+                }
             }
         }
         .TogglePlatform(v) => {
@@ -401,15 +464,31 @@ priv fn on_setup(
     }
 }
 
-// ---- Drawing (dark neutrals + single gold action, 90x35pt window safe area) ----
+// ---- Drawing: the original Welcome onboarding flow, rem-clamped to the window ----
 
-priv fn platform_setup_text_style(mut v: ui.View<PlatformSetupMsg>, color: ui.Color, size: f32, face: u8) -> ui.StyleId {
-    v.style(ui.Style {
-        font: ui.Font.sized(size, face)
+priv fn ps_icon<Msg>(mut v: ui.View<Msg>, key: str, name: str, size: f32, color: ui.Color) {
+    let glyph = lucide(name)
+    let st = v.style(ui.Style {
+        font: ui.Font.aligned(size, TH_ICON_FACE, .Center)
         color: .Some(color)
     })
+    v.text_box(key, glyph, .Fixed { pt: size }, .Fixed { pt: size }, st)
+    v.decorative()
 }
 
+/// Single-line text measured to its own width, so a tight button never wraps its label.
+priv fn ps_txt<Msg>(mut v: ui.View<Msg>, key: str, text: str, size: f32, weight: u16, color: ui.Color) {
+    let font = th_font(size, weight)
+    let tw = ui.nonneg_f32(v.measure_text(text.clone(), font)) + 2.0
+    let pitch = if size > 12.5 { size * 18.0 / 13.0 } else { size * 16.0 / 12.0 }
+    let st = v.style(ui.Style {
+        font
+        color: .Some(color)
+    })
+    v.text_box(key, text, .Fixed { pt: tw }, .Fixed { pt: pitch }, st)
+}
+
+/// Generic button shared with the practice picker (dark ghost / gold primary, 8pt radius).
 priv fn platform_setup_button<Msg>(
     mut v: ui.View<Msg>,
     key: str,
@@ -418,483 +497,1502 @@ priv fn platform_setup_button<Msg>(
     primary: bool,
 ) {
     let id = v.scope_id().child(key)
-    let gold = studio_gold()
-    let ink = ui.Color.from_rgb(0x111113u32, 1.0)
-    let text = studio_ink()
     let st = if primary {
         v.style(ui.Style {
-            font: ui.Font.aligned(12.5, ui.FACE_SEMIBOLD, .Center)
-            bg: .Some(gold)
-            hover_bg: .Some(ui.Color.over_srgb(gold, ui.Color.from_rgb(0xFFFFFFu32, 1.0), 0.14))
-            pressed_bg: .Some(ui.Color.over_srgb(gold, ui.Color.from_rgb(0x000000u32, 1.0), 0.12))
-            color: .Some(ink)
-            hover_color: .Some(ink)
-            pressed_color: .Some(ink)
+            font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center)
+            bg: .Some(th_brand())
+            hover_bg: .Some(th_brand_hover())
+            color: .Some(th_brand_fg())
+            hover_color: .Some(th_brand_fg())
+            border_w: 1.0
+            border: .Some(ui.Color.clear())
             radius: 8.0
-            pad: ui.Insets.xy(14.0, 8.0)
+            pad: ui.Insets { left: 13.0, top: 0.0, right: 13.0, bottom: 0.0 }
             focus_for: id
         })
     } else {
         v.style(ui.Style {
-            font: ui.Font.aligned(12.5, ui.FACE_MEDIUM, .Center)
+            font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center)
             bg: .Some(ui.Color.clear())
-            hover_bg: .Some(ui.Color.from_rgb(0xFFFFFFu32, 0.07))
-            pressed_bg: .Some(ui.Color.from_rgb(0xFFFFFFu32, 0.12))
-            color: .Some(text)
-            hover_color: .Some(text)
-            pressed_color: .Some(text)
+            hover_bg: .Some(th_over(th_bg(), 0x2A2A2A, 0.50))
+            color: .Some(th_fg())
+            hover_color: .Some(th_fg())
             border_w: 1.0
             border: .Some(ui.Color.clear())
-            hover_border: .Some(ui.Color.from_rgb(0xFFFFFFu32, 0.10))
-            pressed_border: .Some(gold)
             radius: 8.0
-            pad: ui.Insets.xy(14.0, 8.0)
+            pad: ui.Insets { left: 13.0, top: 0.0, right: 13.0, bottom: 0.0 }
             focus_for: id
         })
     }
-    v.button_styled(key, label, st, move msg)
-}
-
-priv fn platform_setup_field_spec(mut v: ui.View<PlatformSetupMsg>) -> ui.FieldSpec {
-    let surface = studio_surface()
-    let gold = studio_gold()
-    let st = v.style(ui.Style {
-        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
-        bg: .Some(surface)
-        hover_bg: .Some(surface)
-        pressed_bg: .Some(surface)
-        color: .Some(studio_ink())
-        hover_color: .Some(studio_ink())
-        pressed_color: .Some(studio_ink())
-        border_w: 1.0
-        border: .Some(studio_border())
-        hover_border: .Some(studio_subtle())
-        pressed_border: .Some(gold)
-        radius: 8.0
-        pad: ui.Insets.xy(10.0, 7.0)
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 32.0 }, gap: 6.0, align: .Center, justify: .Center, style: st }, |mut v| {
+        ps_txt(mut v, "label", label.clone(), 13.0, 500u16, if primary { th_brand_fg() } else { th_fg() })
     })
-    ui.FieldSpec {
-        w: .Fill
-        h: .Fixed { pt: 34.0 }
-        font: .Some(ui.Font.sized(13.0, ui.FACE_REGULAR))
-        style: st
-    }
+    v.on_click(move msg)
+    v.describe(ui.SELECTABLE, label)
 }
 
 priv fn platform_setup_marked(selected: bool, label: str) -> str {
     if selected { "• $label" } else { label.clone() }
 }
 
-priv fn draw_setup_welcome(s: PlatformSetupState, mut v: ui.View<PlatformSetupMsg>) {
-    let ko = platform_setup_ko(s)
-    platform_setup_heading(mut v, "setup-welcome-title", tr(ko, "Welcome to Cutfac", "Cutfac에 오신 것을 환영합니다"))
-    platform_setup_para(
-        mut v,
-        "setup-welcome-body",
-        tr(
-            ko,
-            "Set up your first workspace or try editing a sample video. No agent starts during setup.",
-            "첫 작업공간을 설정하거나 샘플 영상을 편집해 보세요. 설정 중에는 에이전트가 실행되지 않습니다.",
-        ),
-    )
-    v.row("setup-welcome-actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-        platform_setup_button(
-            mut v,
-            "setup-get-started",
-            tr(ko, "Get started", "시작하기"),
-            PlatformSetupMsg.GetStarted,
-            true,
-        )
-        draw_practice(s.practice, ko, true, mut v, |move action| PlatformSetupMsg.Practice(move action))
-        platform_setup_button(
-            mut v,
-            "setup-skip-welcome",
-            tr(ko, "Skip to the editor", "편집기로 건너뛰기"),
-            PlatformSetupMsg.Skip,
-            false,
-        )
-    }
+priv fn ps_min(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+
+/// The original scales rem with the window: `clamp(16px, 1.6vmin + 4px, 20px)`.
+pub fn ps_scale(vw: f32, vh: f32) -> f32 {
+    let mn = ps_min(vw, vh)
+    let rem = 1.6 * (mn / 100.0) + 4.0
+    let c = if rem < 16.0 { 16.0 } else if rem > 20.0 { 20.0 } else { rem }
+    c / 16.0
 }
 
-priv fn draw_setup_agent(s: PlatformSetupState, mut v: ui.View<PlatformSetupMsg>) {
-    let ko = platform_setup_ko(s)
-    platform_setup_heading(mut v, "setup-agent-title", tr(ko, "Which agent will you use?", "어떤 에이전트를 사용할까요?"))
-    platform_setup_para(
-        mut v,
-        "setup-agent-body",
-        tr(
-            ko,
-            "Pick the agent you plan to use. You can change this later. Cutfac does not install or sign in to an agent from this window.",
-            "사용할 에이전트를 고르세요. 나중에 바꿀 수 있습니다. 이 창에서 에이전트를 설치하거나 로그인하지 않습니다.",
-        ),
-    )
-    let options = ["claude", "codex", "opencode", "antigravity"]
-    let labels = ["Claude Code", "Codex", "OpenCode", "Antigravity"]
-    let i: u64 = 0
-    while i < 4u64 {
-        let id = options[i]
-        let selected = s.profile.draft.agent == id
-        let marked = platform_setup_marked(selected, labels[i])
-        let key = "setup-agent-${i}"
-        let msg = PlatformSetupMsg.PickAgent(id.clone())
-        platform_setup_button(mut v, key, marked, msg, false)
-        i += 1u64
-    }
+fn ps_col_w_base(wide: bool) -> f32 { if wide { 512.0 } else { 448.0 } }
+
+priv fn ps_no_color() -> ui.Color { ui.Color.clear() }
+
+priv fn ps_lines_count<Msg>(mut v: ui.View<Msg>, text: str, size: f32, weight: u16, width: f32) -> u64 {
+    let font = th_font(size, weight)
+    if text.is_empty() { return 1u64 }
+    let lines = settings_wrap_lines(mut v, text, font, width)
+    if lines.len() == 0u64 { 1u64 } else { lines.len() }
 }
 
-priv fn draw_setup_make(s: PlatformSetupState, mut v: ui.View<PlatformSetupMsg>) {
-    let ko = platform_setup_ko(s)
-    platform_setup_heading(mut v, "setup-make-title", tr(ko, "What do you want to make?", "무엇을 만들고 싶으세요?"))
-    platform_setup_para(
-        mut v,
-        "setup-make-body",
-        tr(
-            ko,
-            "Answers become brief.md and the material in about.md. You can skip any question.",
-            "답변은 brief.md와 about.md의 자료가 됩니다. 어떤 질문이든 건너뛸 수 있습니다.",
-        ),
-    )
-    platform_setup_caption(mut v, "setup-purpose-cap", tr(ko, "Purpose", "목적"))
-    let pids = ["promote", "tips", "brand", "own"]
-    let plabels = [
-        tr(ko, "Promote my product or service", "내 제품이나 서비스 홍보"),
-        tr(ko, "Information and tips", "정보와 팁"),
-        tr(ko, "A personal brand", "개인 브랜드"),
-        tr(ko, "In my own words", "직접 설명"),
-    ]
-    let i: u64 = 0
-    while i < 4u64 {
-        let id = pids[i]
-        let selected = s.profile.draft.purpose == id
-        let label = platform_setup_marked(selected, plabels[i])
-        let key = "setup-purpose-${i}"
-        let msg = PlatformSetupMsg.PickPurpose(id.clone())
-        platform_setup_button(mut v, key, label, msg, false)
-        i += 1u64
+/// One single-line text box at an explicit line height, horizontally aligned within `width`.
+priv fn ps_line<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    text: str,
+    size: f32,
+    weight: u16,
+    line_h: f32,
+    color: ui.Color,
+    align: ui.TextAlign,
+    width: f32,
+) {
+    let font = ui.Font.aligned(size, th_face(weight), align)
+    let st = v.style(ui.Style { font, color: .Some(color) })
+    v.text_box(key, text, .Fixed { pt: width }, .Fixed { pt: line_h }, st)
+}
+
+/// Wrapped paragraph drawn one measured line per text box at `pitch`.
+priv fn ps_wrap<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    text: str,
+    size: f32,
+    weight: u16,
+    pitch: f32,
+    color: ui.Color,
+    align: ui.TextAlign,
+    width: f32,
+) {
+    let font = th_font(size, weight)
+    let lines = settings_wrap_lines(mut v, text, font, width)
+    let st = v.style(ui.Style { font, color: .Some(color), text_align: .Some(align) })
+    v.col(key, ui.Box { w: .Fixed { pt: width }, h: .Hug, gap: 0.0 }, |mut v| {
+        for ln in lines {
+            v.text_box("line", ln.clone(), .Fill, .Fixed { pt: pitch }, st)
+        }
+    })
+}
+
+priv fn ps_marked(selected: bool, label: str) -> str {
+    if selected { "✓ $label" } else { label.clone() }
+}
+
+priv fn ps_btn<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    variant: str,
+    size: str,
+    icon_start: str,
+    icon_end: str,
+    fill: bool,
+    fixed_w: f32,
+    k: f32,
+    enabled: bool,
+    move msg: Msg,
+) {
+    let id = v.scope_id().child(key)
+    let lg = size == "lg"
+    let h = (if lg { 36.0 } else { 28.0 }) * k
+    let text_pt = 13.0 * k
+    let icon_pt = 16.0 * k
+    let gap = (if lg { 6.0 } else { 4.0 }) * k
+    let has_s = !icon_start.is_empty()
+    let has_e = !icon_end.is_empty()
+    let primary = variant == "primary"
+    let pl_base = if primary {
+        if has_s { 12.0 } else { 16.0 }
+    } else if has_s {
+        if lg { 12.0 } else { 8.0 }
+    } else if lg {
+        16.0
+    } else {
+        12.0
     }
-
-    platform_setup_caption(mut v, "setup-platforms-cap", tr(ko, "Platforms", "플랫폼"))
-    let fids = ["tiktok", "shorts", "reels", "other"]
-    let flabels = ["TikTok", "YouTube Shorts", "Instagram Reels", tr(ko, "Other", "기타")]
-    let j: u64 = 0
-    while j < 4u64 {
-        let id = fids[j]
-        let selected = s.profile.draft.platforms.contains(id)
-        let label = platform_setup_marked(selected, flabels[j])
-        let key = "setup-platform-${j}"
-        let msg = PlatformSetupMsg.TogglePlatform(id.clone())
-        platform_setup_button(mut v, key, label, msg, false)
-        j += 1u64
+    let pr_base = if primary {
+        if has_e && !has_s { 12.0 } else if has_s && !has_e { 12.0 } else { 16.0 }
+    } else if has_e {
+        if lg { 12.0 } else { 8.0 }
+    } else if lg {
+        16.0
+    } else {
+        12.0
     }
+    let bg = match variant {
+        "primary" => if enabled { th_brand() } else { th_muted() }
+        "outline" => th_over(th_bg(), 0xFAFAFA, 0.06)
+        "secondary" => th_muted()
+        _ => ps_no_color()
+    }
+    let hover = match variant {
+        "primary" => if enabled { th_brand_hover() } else { th_muted() }
+        "outline" => th_over(th_bg(), 0xFAFAFA, 0.10)
+        "secondary" => th_secondary_hover()
+        _ => th_over(th_bg(), 0x2A2A2A, 0.50)
+    }
+    let fg = if primary {
+        if enabled { th_brand_fg() } else { th_muted_fg() }
+    } else {
+        th_fg()
+    }
+    let opacity = if !enabled && !primary { 0.5 } else { 1.0 }
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(hover)
+        border_w: 1.0
+        border: .Some(ui.Color.clear())
+        radius: 8.0 * k
+        pad: ui.Insets { left: pl_base * k + 1.0, top: 0.0, right: pr_base * k + 1.0, bottom: 0.0 }
+        opacity
+        focus_for: id
+    })
+    v.row(key, ui.Box {
+        w: if fixed_w > 0.0 { .Fixed { pt: fixed_w * k } } else if fill { .Fill } else { .Hug }
+        h: .Fixed { pt: h }
+        gap
+        align: .Center
+        justify: .Center
+        style: st
+    }, |mut v| {
+        if has_s {
+            ps_icon(mut v, "icon-start", icon_start.clone(), icon_pt, fg)
+        }
+        ps_txt(mut v, "label", label.clone(), text_pt, 500u16, fg)
+        if has_e {
+            ps_icon(mut v, "icon-end", icon_end.clone(), icon_pt, fg)
+        }
+    })
+    if enabled {
+        v.on_click(move msg)
+    }
+    v.describe(if enabled { 0u8 } else { ui.DISABLED }, label)
+}
 
-    platform_setup_caption(mut v, "setup-body-cap", tr(ko, "Anything else", "그 밖의 내용"))
-    let body_spec = platform_setup_field_spec(mut v)
-    v.field(
-        "setup-body",
-        tr(ko, "Anything else", "그 밖의 내용"),
-        s.profile.draft.body.clone(),
-        body_spec,
-        |move value| PlatformSetupMsg.BodyChanged(value),
-    )
+/// Plain text measure for a 13k/500 label (onboarding button width helper).
+priv fn ps_label_w<Msg>(mut v: ui.View<Msg>, text: str, size: f32, weight: u16) -> f32 {
+    v.measure_text(text, th_font(size, weight))
+}
 
-    platform_setup_caption(mut v, "setup-sources-cap", tr(ko, "Your material (optional)", "자료 (선택)"))
-    platform_setup_para_small(
-        mut v,
-        "setup-sources-body",
-        tr(
-            ko,
-            "A website or a local folder helps Cutfac learn your material. Folders are read where they are, not copied.",
-            "웹사이트나 로컬 폴더는 Cutfac이 자료를 배우는 데 도움이 됩니다. 폴더는 복사하지 않고 원래 위치에서 읽습니다.",
-        ),
-    )
-    let src_spec = platform_setup_field_spec(mut v)
-    v.field(
-        "setup-source-input",
-        tr(ko, "Website or folder", "웹사이트 또는 폴더"),
-        s.source_input.clone(),
-        src_spec,
-        |move value| PlatformSetupMsg.SourceChanged(value),
-    )
-    v.row("setup-source-actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-        platform_setup_button(
-            mut v,
-            "setup-source-add",
-            tr(ko, "Add source", "자료 추가"),
-            PlatformSetupMsg.AddSource,
-            false,
-        )
-        platform_setup_button(
-            mut v,
-            "setup-source-folder",
-            tr(ko, "Choose folder…", "폴더 선택…"),
-            PlatformSetupMsg.ChooseFolder,
-            false,
-        )
-        if !s.profile.draft.sources.is_empty() {
-            platform_setup_button(
-                mut v,
-                "setup-source-clear",
-                tr(ko, "Clear sources", "자료 비우기"),
-                PlatformSetupMsg.ClearSources,
-                false,
-            )
+priv fn ps_ellipsize<Msg>(mut v: ui.View<Msg>, text: str, font: ui.Font, max_w: f32) -> str {
+    if text.is_empty() || max_w <= 0.0 { return "" }
+    if v.measure_text(text, font) <= max_w { return text.clone() }
+    let end = text.len()
+    while end > 0u64 {
+        let cut = text.floor_char_boundary(end)
+        let piece = text[0..cut].clone()
+        let cand = "$piece…"
+        if v.measure_text(cand.clone(), font) <= max_w { return cand }
+        if cut == 0u64 { break }
+        end = cut - 1u64
+    }
+    "…"
+}
+
+priv fn ps_brand_icon(mut v: ui.View<PlatformSetupMsg>, size: f32) {
+    let u = size / 32.0
+    let tile_st = v.style(ui.Style {
+        radius: 7.0 * u
+        gradient: .Some(ui.Gradient {
+            from: ui.Color.from_rgb(0x332F2Bu32, 1.0)
+            to: ui.Color.from_rgb(0x0E0D0Cu32, 1.0)
+            vertical: true
+        })
+    })
+    let card1_st = v.style(ui.Style {
+        radius: 3.25 * u
+        bg: .Some(th_over(ui.Color.from_rgb(0x332F2Bu32, 1.0), 0xF6F4F1, 0.38))
+    })
+    let card2_st = v.style(ui.Style {
+        radius: 3.25 * u
+        gradient: .Some(ui.Gradient {
+            from: ui.Color.from_rgb(0xF4C022u32, 1.0)
+            to: ui.Color.from_rgb(0xE3A90Fu32, 1.0)
+            vertical: true
+        })
+    })
+    let card3_st = v.style(ui.Style {
+        radius: 3.25 * u
+        gradient: .Some(ui.Gradient {
+            from: ui.Color.from_rgb(0xFFFEFBu32, 1.0)
+            to: ui.Color.from_rgb(0xE6E1D8u32, 1.0)
+            vertical: true
+        })
+    })
+    v.stack("setup-icon", ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size }, style: tile_st }, |mut v| {
+        v.col("card-wrap-1", ui.Box {
+            w: .Fixed { pt: size }, h: .Fixed { pt: size },
+            pad: ui.Insets { left: 6.5 * u, top: 4.0 * u, right: 0.0, bottom: 0.0 }
+        }, |mut v| {
+            v.rect("card-1", ui.Box { w: .Fixed { pt: 12.0 * u }, h: .Fixed { pt: 18.0 * u }, style: card1_st })
+        })
+        v.col("card-wrap-2", ui.Box {
+            w: .Fixed { pt: size }, h: .Fixed { pt: size },
+            pad: ui.Insets { left: 10.0 * u, top: 7.0 * u, right: 0.0, bottom: 0.0 }
+        }, |mut v| {
+            v.rect("card-2", ui.Box { w: .Fixed { pt: 12.0 * u }, h: .Fixed { pt: 18.0 * u }, style: card2_st })
+        })
+        v.col("card-wrap-3", ui.Box {
+            w: .Fixed { pt: size }, h: .Fixed { pt: size },
+            pad: ui.Insets { left: 13.5 * u, top: 10.0 * u, right: 0.0, bottom: 0.0 }
+        }, |mut v| {
+            v.rect("card-3", ui.Box { w: .Fixed { pt: 12.0 * u }, h: .Fixed { pt: 18.0 * u }, style: card3_st })
+        })
+    })
+    v.decorative()
+}
+
+/// Agent logos as faithful simplified marks (the original uses LobeHub Icons SVGs):
+/// Claude Code's pixel mascot, Codex's white tile with a violet glyph, OpenCode's frame,
+/// and Antigravity's rising spark.
+priv fn ps_agent_logo(mut v: ui.View<PlatformSetupMsg>, agent: str, size: f32) {
+    let bg = th_over(th_over(th_bg(), 0x2A2A2A, 0.50), 0x171717, 0.80)
+    let u = size / 24.0
+    if agent == "opencode" {
+        let frame_st = v.style(ui.Style { bg: .Some(th_fg()), radius: 0.5 * u })
+        let hole_st = v.style(ui.Style { bg: .Some(bg) })
+        let dim_st = v.style(ui.Style { bg: .Some(th_over(bg, 0xFAFAFA, 0.40)) })
+        v.stack("logo-opencode", ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size } }, |mut v| {
+            v.col("l-open-frame-wrap", ui.Box {
+                w: .Fixed { pt: size }, h: .Fixed { pt: size },
+                pad: ui.Insets { left: 3.0 * u, top: 1.0 * u, right: 0.0, bottom: 0.0 }
+            }, |mut v| {
+                v.rect("frame", ui.Box { w: .Fixed { pt: 18.0 * u }, h: .Fixed { pt: 22.0 * u }, style: frame_st })
+            })
+            v.col("l-open-hole-wrap", ui.Box {
+                w: .Fixed { pt: size }, h: .Fixed { pt: size },
+                pad: ui.Insets { left: 7.0 * u, top: 5.0 * u, right: 0.0, bottom: 0.0 }
+            }, |mut v| {
+                v.rect("hole", ui.Box { w: .Fixed { pt: 10.0 * u }, h: .Fixed { pt: 14.0 * u }, style: hole_st })
+            })
+            v.col("l-open-dim-wrap", ui.Box {
+                w: .Fixed { pt: size }, h: .Fixed { pt: size },
+                pad: ui.Insets { left: 7.0 * u, top: 11.0 * u, right: 0.0, bottom: 0.0 }
+            }, |mut v| {
+                v.rect("dim", ui.Box { w: .Fixed { pt: 10.0 * u }, h: .Fixed { pt: 8.0 * u }, style: dim_st })
+            })
+        })
+        v.decorative()
+        return
+    }
+    if agent == "antigravity" {
+        let c1 = ui.Color.from_rgb(0x4285F4u32, 1.0)
+        let c2 = ui.Color.from_rgb(0x34A853u32, 1.0)
+        let c3 = ui.Color.from_rgb(0x9B72CBu32, 1.0)
+        let mid = th_over(c1, 0x34A853, 0.5)
+        let size_v = ui.Size { w: size, h: size }
+        v.canvas("logo-antigravity", size_v, |mut c, _t| {
+            let cx = 12.0 * u
+            let cy = 12.0 * u
+            let rad = 9.2 * u
+            let top = ui.canvas.Pt.new(cx, cy - rad)
+            let bot = ui.canvas.Pt.new(cx, cy + rad)
+            let lef = ui.canvas.Pt.new(cx - rad, cy)
+            let rig = ui.canvas.Pt.new(cx + rad, cy)
+            let ctr = ui.canvas.Pt.new(cx, cy)
+            c.tri(top, rig, ctr, c1, c3, mid, 0u32)
+            c.tri(rig, bot, ctr, c3, c2, mid, 0u32)
+            c.tri(bot, lef, ctr, c2, c1, mid, 0u32)
+            c.tri(lef, top, ctr, c1, c1, mid, 0u32)
+        })
+        v.decorative()
+        return
+    }
+    if agent == "claude" {
+        let ink = ui.Color.from_rgb(0xD97757u32, 1.0)
+        let blocks: Vec<(f32, f32, f32, f32)> = [
+            (3.0, 5.0, 18.0, 5.949),
+            (0.0, 10.949, 24.0, 3.102),
+            (19.513, 14.051, 1.487, 5.949),
+            (3.0, 14.051, 1.487, 5.949),
+            (4.487, 17.079, 1.513, 2.921),
+            (7.488, 17.079, 1.512, 2.921),
+            (15.0, 17.079, 1.513, 2.921),
+            (16.513, 17.079, 1.487, 2.921),
+        ]
+        let ink_st = v.style(ui.Style { bg: .Some(ink) })
+        let eye_st = v.style(ui.Style { bg: .Some(bg) })
+        v.stack("logo-claude", ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size } }, |mut v| {
+            let i = 0u64
+            while i < blocks.len() {
+                let b = blocks[i]
+                v.col("b-$i", ui.Box {
+                    w: .Fixed { pt: size }, h: .Fixed { pt: size },
+                    pad: ui.Insets { left: b.0 * u, top: b.1 * u, right: 0.0, bottom: 0.0 }
+                }, |mut v| {
+                    v.rect("r-$i", ui.Box { w: .Fixed { pt: b.2 * u }, h: .Fixed { pt: b.3 * u }, style: ink_st })
+                })
+                i += 1u64
+            }
+            // Eye cut-outs.
+            v.col("eye-1-wrap", ui.Box {
+                w: .Fixed { pt: size }, h: .Fixed { pt: size },
+                pad: ui.Insets { left: 6.0 * u, top: 8.102 * u, right: 0.0, bottom: 0.0 }
+            }, |mut v| {
+                v.rect("eye-1", ui.Box { w: .Fixed { pt: 1.488 * u }, h: .Fixed { pt: 2.847 * u }, style: eye_st })
+            })
+            v.col("eye-2-wrap", ui.Box {
+                w: .Fixed { pt: size }, h: .Fixed { pt: size },
+                pad: ui.Insets { left: 16.51 * u, top: 8.102 * u, right: 0.0, bottom: 0.0 }
+            }, |mut v| {
+                v.rect("eye-2", ui.Box { w: .Fixed { pt: 1.49 * u }, h: .Fixed { pt: 2.847 * u }, style: eye_st })
+            })
+        })
+        v.decorative()
+        return
+    }
+    // codex: white rounded tile with a violet-to-blue gradient glyph
+    let tile_st = v.style(ui.Style { bg: .Some(th_fg()), radius: 4.5 * u })
+    let glyph_st = v.style(ui.Style {
+        radius: 2.5 * u
+        gradient: .Some(ui.Gradient {
+            from: ui.Color.from_rgb(0xB1A7FFu32, 1.0)
+            to: ui.Color.from_rgb(0x3941FFu32, 1.0)
+            vertical: true
+        })
+    })
+    v.stack("logo-codex", ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size }, style: tile_st }, |mut v| {
+        v.col("l-codex-glyph-wrap", ui.Box {
+            w: .Fixed { pt: size }, h: .Fixed { pt: size },
+            pad: ui.Insets { left: 6.0 * u, top: 6.0 * u, right: 6.0 * u, bottom: 6.0 * u }
+        }, |mut v| {
+            v.rect("l-codex-glyph", ui.Box { w: .Fixed { pt: 12.0 * u }, h: .Fixed { pt: 12.0 * u }, style: glyph_st })
+        })
+    })
+    v.decorative()
+}
+
+priv fn ps_agent_ready(s: PlatformSetupState, id: str) -> bool {
+    for r in s.agents {
+        if r.agent == id && r.state == "ready" { return true }
+    }
+    false
+}
+
+priv fn ps_agent_state(s: PlatformSetupState, id: str) -> str {
+    for r in s.agents {
+        if r.agent == id { return r.state.clone() }
+    }
+    "missing"
+}
+
+priv fn ps_agent_version(s: PlatformSetupState, id: str) -> str {
+    for r in s.agents {
+        if r.agent == id { return r.version.clone() }
+    }
+    ""
+}
+
+priv fn ps_agent_status_text(s: PlatformSetupState, ko: bool, id: str) -> str {
+    let state = ps_agent_state(s, id.clone())
+    if state == "ready" { return tr(ko, "Ready", "준비됐어요") }
+    if state == "outdated" {
+        let v = ps_agent_version(s, id)
+        return if v.is_empty() {
+            tr(ko, "Needs an update", "업데이트가 필요해요")
+        } else {
+            tr(ko, "Version $v needs an update", "$v 버전은 업데이트가 필요해요")
         }
     }
-    if !s.profile.draft.sources.is_empty() {
-        let joined = std.text.join(s.profile.draft.sources, "\n")
-        platform_setup_para_small(mut v, "setup-sources-list", joined)
-    }
-
-    let skipped = s.profile.draft.brief_skipped
-    let skip_label = platform_setup_marked(skipped, tr(ko, "Skip brief details", "브리프 내용 건너뛰기"))
-    platform_setup_button(
-        mut v,
-        "setup-brief-skip",
-        skip_label,
-        PlatformSetupMsg.ToggleBriefSkipped,
-        false,
-    )
+    tr(ko, "Not on this Mac yet", "아직 설치되지 않았어요")
 }
 
-priv fn draw_setup_access(s: PlatformSetupState, mut v: ui.View<PlatformSetupMsg>) {
-    let ko = platform_setup_ko(s)
-    platform_setup_heading(mut v, "setup-access-title", tr(ko, "Permissions", "권한"))
-    platform_setup_para(
-        mut v,
-        "setup-access-body",
-        tr(
+/// The card shown as picked: the explicit draft choice, else the first ready agent on this Mac.
+priv fn ps_selected_agent(s: PlatformSetupState) -> str {
+    let draft = s.profile.draft.agent.clone()
+    if draft == "claude" || draft == "codex" || draft == "opencode" || draft == "antigravity" {
+        return draft
+    }
+    for r in s.agents {
+        if r.state == "ready" { return r.agent.clone() }
+    }
+    ""
+}
+
+priv fn ps_agent_hint(s: PlatformSetupState, ko: bool) -> str {
+    let ready = 0u64
+    for r in s.agents {
+        if r.state == "ready" { ready += 1u64 }
+    }
+    if ready > 1u64 {
+        return tr(ko, "Choose which agent to use for your videos.", "영상을 만들 에이전트를 골라 주세요.")
+    }
+    if ready == 0u64 {
+        return tr(
             ko,
-            "Agents can record your screen and click or type in other apps when you ask them to. Nothing is requested until you press Turn on. You can skip this and turn them on later in System Settings.",
-            "에이전트는 요청할 때 화면을 녹화하고 다른 앱을 클릭하거나 입력할 수 있습니다. 켜기를 누르기 전에는 아무것도 요청하지 않습니다. 이 단계를 건너뛰고 나중에 시스템 설정에서 켤 수도 있습니다.",
-        ),
-    )
-    let screen_state = platform_setup_permission_label(ko, s.permission_screen)
-    v.row("setup-access-screen", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
-        platform_setup_caption(mut v, "setup-screen-cap", tr(ko, "Screen Recording", "화면 기록"))
-        platform_setup_caption(mut v, "setup-screen-state", screen_state)
-        platform_setup_button(
-            mut v,
-            "setup-screen-turn-on",
-            tr(ko, "Turn on", "켜기"),
-            PlatformSetupMsg.TurnOnScreen,
-            false,
-        )
-        platform_setup_button(
-            mut v,
-            "setup-screen-check",
-            tr(ko, "Check again", "다시 확인"),
-            PlatformSetupMsg.CheckScreen,
-            false,
+            "OpenCode also offers free models. Available models depend on your account.",
+            "OpenCode에서는 무료 모델도 선택할 수 있어요. 제공되는 모델은 계정에 따라 달라요.",
         )
     }
-    let access_state = platform_setup_permission_label(ko, s.permission_accessibility)
-    v.row("setup-access-accessibility", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
-        platform_setup_caption(mut v, "setup-access-cap", tr(ko, "Accessibility", "손쉬운 사용"))
-        platform_setup_caption(mut v, "setup-access-state", access_state)
-        platform_setup_button(
-            mut v,
-            "setup-access-turn-on",
-            tr(ko, "Turn on", "켜기"),
-            PlatformSetupMsg.TurnOnAccessibility,
-            false,
-        )
-        platform_setup_button(
-            mut v,
-            "setup-access-check",
-            tr(ko, "Check again", "다시 확인"),
-            PlatformSetupMsg.CheckAccessibility,
-            false,
-        )
+    ""
+}
+
+priv fn ps_agent_ids() -> Vec<str> { ["claude", "codex", "opencode", "antigravity"] }
+
+fn ps_agent_name(ko: bool, id: str) -> str {
+    match id {
+        "claude" => "Claude Code"
+        "codex" => "Codex"
+        "opencode" => "OpenCode"
+        "antigravity" => "Antigravity"
+        _ => id.clone()
     }
 }
 
-priv fn draw_setup_share_choice(
+// ---- Step copy (the original's onboarding strings) ----
+
+priv fn ps_welcome_title(ko: bool) -> str { tr(ko, "Welcome to Cutfac", "컷팩에 오신 걸 환영해요") }
+priv fn ps_welcome_body1(ko: bool) -> str { tr(ko, "Make short videos by asking your agent.", "에이전트에게 말로 부탁해서 짧은 영상을 만들어요.") }
+priv fn ps_welcome_body2(ko: bool) -> str {
+    tr(ko, "Point at any moment to change it, and try a few versions side by side.", "고치고 싶은 순간을 가리키고, 여러 버전을 나란히 비교해 보세요.")
+}
+priv fn ps_welcome_start(ko: bool) -> str { tr(ko, "Get started", "시작하기") }
+priv fn ps_skip_to_editor(ko: bool) -> str { tr(ko, "Skip to the editor", "건너뛰고 바로 만들기") }
+
+priv fn ps_agent_title(ko: bool) -> str { tr(ko, "Get your agent ready", "에이전트를 준비할게요") }
+priv fn ps_agent_body(ko: bool) -> str {
+    tr(ko, "Cutfac makes videos through Claude Code, Codex, OpenCode, or Antigravity on this Mac. One is enough.", "컷팩은 이 Mac의 Claude Code, Codex, OpenCode, Antigravity 중 하나로 영상을 만들어요. 하나만 있으면 돼요.")
+}
+priv fn ps_agent_picked(ko: bool) -> str { tr(ko, "Using this one", "이걸로 쓸게요") }
+
+priv fn ps_part_title(ko: bool, part: str, purpose: str) -> str {
+    let own = purpose == "own"
+    match part {
+        "purpose" => tr(ko, "What do you do?", "어떤 일을 하나요?"),
+        "website" => tr(ko, "Any website your agent should read?", "에이전트가 읽었으면 하는 웹사이트가 있나요?"),
+        "folder" => tr(ko, "Any folder your agent should read?", "에이전트가 읽었으면 하는 폴더가 있나요?"),
+        "platforms" => tr(ko, "Where will they go?", "어디에 올릴 건가요?"),
+        _ => if own {
+            tr(ko, "What do you want to make?", "무엇을 만들고 싶으세요?")
+        } else {
+            tr(ko, "Anything else your agent should know?", "에이전트가 더 알아야 할 게 있나요?")
+        }
+    }
+}
+
+priv fn ps_part_body(ko: bool, part: str, purpose: str) -> str {
+    let own = purpose == "own"
+    match part {
+        "purpose" => tr(ko, "Your agent reads it before every video. You can change it all later under Brief in the sidebar.", "에이전트는 영상을 만들기 전에 이 내용을 읽어요. 나중에 사이드바의 브리프에서 바꿀 수 있어요."),
+        "website" => tr(ko, "Like your product page or app listing. You can add more later from Brief.", "제품 페이지나 앱 소개처럼요. 나중에 브리프에서 더 추가할 수 있어요."),
+        "folder" => tr(ko, "Like a brand kit or your footage. Your agent reads it where it is; add more later from Brief.", "브랜드 키트나 촬영 원본처럼요. 에이전트는 원래 위치에서 읽어요. 나중에 브리프에서 더 추가할 수 있어요."),
+        "platforms" => tr(ko, "Pick any. They set the shape and length.", "여러 개를 골라도 돼요. 모양과 길이가 정해져요."),
+        _ => if own {
+            tr(ko, "Write down whatever comes to mind. Long and detailed is fine.", "떠오르는 대로 적어 주세요. 길고 자세해도 괜찮아요.")
+        } else {
+            tr(ko, "Write down whatever comes to mind. Long and detailed is fine, or leave it empty.", "떠오르는 대로 적어 주세요. 길고 자세해도 좋고, 비워 두어도 돼요.")
+        }
+    }
+}
+
+priv fn ps_purpose_ids() -> Vec<str> { ["promote", "tips", "brand", "own"] }
+
+priv fn ps_purpose_label(ko: bool, id: str) -> str {
+    match id {
+        "promote" => tr(ko, "I run a business", "사업을 해요"),
+        "tips" => tr(ko, "I teach what I know", "아는 것을 알려줘요"),
+        "brand" => tr(ko, "I'm a creator", "크리에이터예요"),
+        _ => tr(ko, "Something else", "그 밖의 것")
+    }
+}
+
+priv fn ps_purpose_hint(ko: bool, id: str) -> str {
+    match id {
+        "promote" => tr(ko, "A product, app, shop or service", "제품, 앱, 가게, 서비스"),
+        "tips" => tr(ko, "Expertise, how-tos, lessons", "전문 지식, 사용법, 강의"),
+        "brand" => tr(ko, "My day, my thoughts, my story", "내 하루, 생각, 이야기"),
+        _ => tr(ko, "Say it in your own words", "내 말로 직접 설명")
+    }
+}
+
+priv fn ps_purpose_example(ko: bool, purpose: str) -> str {
+    match purpose {
+        "promote" => tr(ko, "e.g. A budgeting app for students. Light and friendly.", "예: 대학생용 가계부 앱. 밝고 친근하게."),
+        "tips" => tr(ko, "e.g. Quick cooking tips for busy people.", "예: 바쁜 사람을 위한 빠른 요리 팁."),
+        "brand" => tr(ko, "e.g. A designer sharing their day. Calm and honest.", "예: 디자이너의 하루. 차분하고 솔직하게."),
+        "own" => tr(ko, "e.g. Lyric videos for my band's songs.", "예: 우리 밴드 노래의 가사 영상."),
+        _ => "",
+    }
+}
+
+priv fn ps_platform_ids() -> Vec<str> { ["tiktok", "shorts", "reels", "other"] }
+
+priv fn ps_platform_label(ko: bool, id: str) -> str {
+    match id {
+        "tiktok" => "TikTok"
+        "shorts" => "YouTube Shorts"
+        "reels" => "Instagram Reels"
+        _ => tr(ko, "Other", "기타")
+    }
+}
+
+priv fn ps_platform_width<Msg>(mut v: ui.View<Msg>, ko: bool, id: str, k: f32) -> f32 {
+    if !ko {
+        return match id {
+            "tiktok" => 79.9 * k
+            "shorts" => 136.4 * k
+            "reels" => 138.7 * k
+            _ => 75.0 * k
+        }
+    }
+    let text = ps_platform_label(ko, id)
+    let tw: f32 = v.measure_text(text, th_font(13.0 * k, 500u16))
+    2.0 + 20.0 * k + 16.0 * k + 4.0 * k + tw
+}
+
+priv fn ps_platform_icon(id: str) -> str {
+    match id {
+        "tiktok" => "music"
+        "shorts" => "play"
+        "reels" => "video"
+        _ => "ellipsis"
+    }
+}
+
+fn ps_folder_base(path: str) -> str {
+    let end = path.len()
+    while end > 1u64 && path.byte(end - 1u64) == 47u8 { end -= 1u64 }
+    let start = 0u64
+    let i = end
+    while i > 0u64 {
+        i -= 1u64
+        if path.byte(i) == 47u8 { start = i + 1u64; break }
+    }
+    path[start..end].clone()
+}
+
+fn ps_is_link(src: str) -> bool {
+    src.starts_with("http://") || src.starts_with("https://")
+}
+
+priv fn ps_first_folder(s: PlatformSetupState) -> str {
+    for src in s.profile.draft.sources {
+        if !ps_is_link(src.clone()) { return src.clone() }
+    }
+    ""
+}
+
+priv fn ps_sharing_available(s: PlatformSetupState, step: str) -> bool {
+    s.sharing_available && step != "empty"
+}
+
+// ---- Header strip, language menu, progress dots ----
+
+priv fn ps_header(s: PlatformSetupState, mut v: ui.View<PlatformSetupMsg>, ko: bool, step: str, k: f32) {
+    v.row("setup-header", ui.Box {
+        w: .Fill, h: .Fixed { pt: 40.0 * k }, gap: 8.0 * k, align: .Center, justify: .End,
+        pad: ui.Insets { left: 12.0 * k, top: 0.0, right: 12.0 * k, bottom: 0.0 }
+    }, |mut v| {
+        v.row("setup-header-actions", ui.Box { w: .Hug, h: .Hug, gap: 8.0 * k, align: .Center }, |mut v| {
+            if step == "welcome" {
+                // The original offers a sample only on the empty board's start screen, never in
+                // onboarding; the native sample picker stays reachable from Setup → Try a sample.
+                if s.practice.open {
+                    let langs = ["en", "ko"]
+                    let names = ["English", "한국어"]
+                    let i = 0u64
+                    while i < 2u64 {
+                        let active = (langs[i] == "ko") == ko
+                        let key = if i == 0u64 { "setup-lang-en" } else { "setup-lang-ko" }
+                        let label = names[i]
+                        ps_btn(
+                            mut v, key, label, if active { "secondary" } else { "ghost" }, "sm",
+                            "", "", false, 0.0, k, true, PlatformSetupMsg.SetLocale(langs[i].clone()),
+                        )
+                        i += 1u64
+                    }
+                }
+            } else {
+                if !s.practice.open {
+                    ps_btn(
+                        mut v, "setup-skip-top", tr(ko, "Skip setup", "전체 건너뛰기"), "ghost", "sm",
+                        "", "arrow-right", false, 106.9, k, true, PlatformSetupMsg.Skip,
+                    )
+                }
+                let lang_name = if ko { "한국어" } else { "English" }
+                let id = v.scope_id().child("setup-lang-trigger")
+                let st = v.style(ui.Style {
+                    bg: .Some(ps_no_color())
+                    hover_bg: .Some(th_over(th_bg(), 0x2A2A2A, 0.50))
+                    border_w: 1.0
+                    border: .Some(ui.Color.clear())
+                    radius: 8.0 * k
+                    pad: ui.Insets { left: 8.0 * k + 1.0, top: 0.0, right: 12.0 * k + 1.0, bottom: 0.0 }
+                    focus_for: id
+                })
+                v.row("setup-lang-trigger", ui.Box { w: .Fixed { pt: 86.5 * k }, h: .Fixed { pt: 28.0 * k }, gap: 4.0 * k, align: .Center, style: st }, |mut v| {
+                    ps_icon(mut v, "icon", "languages", 16.0 * k, th_fg())
+                    ps_txt(mut v, "label", lang_name.clone(), 13.0 * k, 500u16, th_fg())
+                })
+                v.on_click(PlatformSetupMsg.SetLangMenu(!s.lang_menu_open))
+                v.describe(ui.SELECTABLE, tr(ko, "Language: $lang_name", "언어: $lang_name"))
+            }
+        })
+    })
+}
+
+priv fn ps_lang_menu(s: PlatformSetupState, mut v: ui.View<PlatformSetupMsg>, vw: f32, k: f32) {
+    let menu_w = 132.0 * k
+    let layer_st = v.style(ui.Style {
+        pad: ui.Insets { left: vw - 12.0 * k - menu_w, top: 38.0 * k, right: 0.0, bottom: 0.0 }
+    })
+    v.col("setup-lang-layer", ui.Box { w: .Fill, h: .Fill, gap: 0.0, style: layer_st }, |mut v| {
+        v.on_click(PlatformSetupMsg.SetLangMenu(false))
+        v.key(ui.KeyIn.Escape, ui.Mods {}, PlatformSetupMsg.SetLangMenu(false))
+        let menu_st = v.style(ui.Style {
+            bg: .Some(th_popover())
+            border_w: 1.0
+            border: .Some(th_over(th_popover(), 0xFFFFFF, 0.08))
+            radius: 8.0 * k
+            pad: ui.Insets.all(4.0 * k)
+            shadow_blur: 2.0
+            shadow_dy: 1.0
+            shadow_alpha: 0.10
+        })
+        v.col("setup-lang-menu", ui.Box { w: .Fixed { pt: menu_w }, h: .Hug, gap: 0.0, style: menu_st }, |mut v| {
+            let opts = ["en", "ko"]
+            let names = ["English", "한국어"]
+            let i = 0u64
+            while i < 2u64 {
+                let ko_now = s.profile.locale == "ko"
+                let cur = (opts[i] == "ko") == ko_now
+                let label = names[i]
+                let id = v.scope_id().child("setup-lang-opt-$i")
+                let st = v.style(ui.Style {
+                    bg: .Some(ps_no_color())
+                    hover_bg: .Some(th_muted())
+                    radius: 6.0 * k
+                    pad: ui.Insets { left: 8.0 * k, top: 0.0, right: 8.0 * k, bottom: 0.0 }
+                    focus_for: id
+                })
+                v.row("setup-lang-opt-$i", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 * k }, gap: 6.0 * k, align: .Center, style: st }, |mut v| {
+                    if cur {
+                        ps_icon(mut v, "check", "check", 14.0 * k, th_fg())
+                    } else {
+                        v.spacer("check-pad", .Fixed { pt: 14.0 * k }, .Fixed { pt: 1.0 })
+                    }
+                    ps_txt(mut v, "label", label.clone(), 13.0 * k, 400u16, th_fg())
+                })
+                v.on_click(PlatformSetupMsg.SetLocale(opts[i].clone()))
+                v.describe(if cur { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, label)
+                i += 1u64
+            }
+        })
+    })
+}
+
+priv fn ps_dots_make_fraction(part: str) -> f32 {
+    match part {
+        "purpose" => 0.2
+        "website" => 0.4
+        "folder" => 0.6
+        "platforms" => 0.8
+        _ => 1.0
+    }
+}
+
+priv fn ps_dots(s: PlatformSetupState, mut v: ui.View<PlatformSetupMsg>, ko: bool, step: str, k: f32) {
+    let cur = match step {
+        "agent" => 1u64
+        "make" => 2u64
+        "access" => 3u64
+        "folder" | "empty" => 4u64
+        _ => 0u64
+    }
+    let st = v.style(ui.Style {
+        pad: ui.Insets { left: 0.0, top: 12.0 * k, right: 0.0, bottom: 32.0 * k }
+    })
+    v.row("setup-dots", ui.Box { w: .Fill, h: .Fixed { pt: 50.0 * k }, gap: 6.0 * k, align: .Center, justify: .Center, style: st }, |mut v| {
+        v.describe(0u8, tr(ko, "Step $cur of 4", "4단계 중 $cur단계"))
+        let dot = 6.0 * k
+        let i = 0u64
+        while i < 4u64 {
+            let n = i + 1u64
+            if step == "make" && n == 2u64 {
+                let track = v.style(ui.Style {
+                    bg: .Some(th_over(th_bg(), 0xFAFAFA, 0.15))
+                    corners: ui.CornerShape.Capsule
+                    clip_children: true
+                })
+                let filled = 40.0 * k * ps_dots_make_fraction(s.make_part.clone())
+                v.row("dot-wrap-$i", ui.Box { w: .Fixed { pt: 40.0 * k }, h: .Fixed { pt: dot }, gap: 0.0, align: .Center, justify: .Start, style: track }, |mut v| {
+                    if filled > 0.0 {
+                        let fill_st = v.style(ui.Style { bg: .Some(th_fg()), corners: ui.CornerShape.Capsule })
+                        v.rect("dot-fill", ui.Box { w: .Fixed { pt: filled }, h: .Fixed { pt: dot }, style: fill_st })
+                    }
+                    v.decorative()
+                })
+            } else if n == cur {
+                let fill_st = v.style(ui.Style { bg: .Some(th_fg()), corners: ui.CornerShape.Capsule })
+                v.rect("dot-$i", ui.Box { w: .Fixed { pt: 20.0 * k }, h: .Fixed { pt: dot }, style: fill_st })
+                v.decorative()
+            } else {
+                let c = if n < cur { th_over(th_bg(), 0xFAFAFA, 0.50) } else { th_over(th_bg(), 0xFAFAFA, 0.15) }
+                let fill_st = v.style(ui.Style { bg: .Some(c), corners: ui.CornerShape.Capsule })
+                v.rect("dot-$i", ui.Box { w: .Fixed { pt: dot }, h: .Fixed { pt: dot }, style: fill_st })
+                v.decorative()
+            }
+            i += 1u64
+        }
+    })
+}
+
+// ---- Content height (base layout before the frame centers it) ----
+
+priv fn ps_header_h<Msg>(mut v: ui.View<Msg>, title: str, body: str, ko: bool, k: f32, width: f32) -> f32 {
+    let _ = title
+    let lines = ps_lines_count(mut v, body, 13.0 * k, 400u16, width)
+    let _ = ko
+    32.0 * k + 8.0 * k + lines.to_f32() * 21.125 * k
+}
+
+priv fn ps_platform_rows_w<Msg>(mut v: ui.View<Msg>, ko: bool, k: f32, width: f32) -> (f32, u64) {
+    let ids = ps_platform_ids()
+    let gap: f32 = 8.0 * k
+    let row_w: f32 = 0.0
+    let rows: u64 = 1u64
+    let i = 0u64
+    while i < ids.len() {
+        let bw: f32 = ps_platform_width(mut v, ko, ids[i].clone(), k)
+        if row_w > 0.0 && row_w + gap + bw > width {
+            rows += 1u64
+            row_w = bw
+        } else {
+            row_w = if row_w == 0.0 { bw } else { row_w + gap + bw }
+        }
+        i += 1u64
+    }
+    let h = rows.to_f32() * 36.0 * k + (rows - 1u64).to_f32() * gap
+    (h, rows)
+}
+
+priv fn ps_content_height(s: PlatformSetupState, mut v: ui.View<PlatformSetupMsg>, step: str, ko: bool, k: f32, width: f32) -> f32 {
+    let err_h = if s.error_text.is_empty() { 0.0 } else {
+        ps_lines_count(mut v, s.error_text.clone(), 12.5 * k, 500u16, width).to_f32() * 18.0 * k
+    }
+    let err_block = if err_h > 0.0 { err_h + 32.0 * k } else { 0.0 }
+    if step == "welcome" {
+        return 96.0 * k + 32.0 * k + (36.0 * k + 12.0 * k + 42.25 * k) + 32.0 * k +
+            (36.0 * k + 6.0 * k + 36.0 * k + 16.0 * k + 28.0 * k)
+    }
+    if step == "agent" {
+        let header = ps_header_h(mut v, "", ps_agent_body(ko), ko, k, width)
+        let cards = 4.0 * 86.0 * k + 3.0 * 16.0 * k
+        let hint_text = ps_agent_hint(s, ko)
+        let hint_h = if hint_text.is_empty() { 0.0 } else {
+            32.0 * k + ps_lines_count(mut v, hint_text, 12.0 * k, 400u16, width).to_f32() * 19.5 * k
+        }
+        return err_block + header + 32.0 * k + cards + hint_h + 32.0 * k + 36.0 * k
+    }
+    if step == "make" {
+        let part = s.make_part.clone()
+        let title = ps_part_title(ko, part.clone(), s.profile.draft.purpose.clone())
+        let body = ps_part_body(ko, part.clone(), s.profile.draft.purpose.clone())
+        let header = ps_header_h(mut v, title, body, ko, k, width)
+        let field_h = if part == "purpose" {
+            62.0 * k * 2.0 + 8.0 * k
+        } else if part == "website" || part == "folder" {
+            44.0 * k
+        } else if part == "platforms" {
+            let (ph, _rows) = ps_platform_rows_w(mut v, ko, k, width)
+            ph
+        } else {
+            168.0 * k
+        }
+        return err_block + header + 32.0 * k + field_h + 32.0 * k + 36.0 * k
+    }
+    if step == "access" {
+        let header = ps_header_h(mut v, "", tr(ko, "It records your screen for your videos, and uses your apps when you ask.", "영상에 쓸 화면을 녹화하고, 부탁하면 앱을 직접 써요."), ko, k, width)
+        return err_block + header + 32.0 * k + 108.0 * k + 32.0 * k + 36.0 * k
+    }
+    // folder / empty (ready)
+    let title = tr(ko, "Start your first video", "첫 영상을 시작해 볼까요?")
+    let body = tr(ko, "Your videos and templates stay in this folder. You can set up an agent or change your brief later.", "영상과 템플릿은 이 폴더에 저장돼요. 에이전트 설정과 브리프 작성은 나중에 해도 돼요.")
+    let header = ps_header_h(mut v, title, body, ko, k, width)
+    let share_h = if ps_sharing_available(s, step) {
+        let hint = tr(ko, "Choose what to share. You can change either in Settings.", "공유할 항목을 선택하세요. 설정에서 언제든 바꿀 수 있어요.")
+        let lines = ps_lines_count(mut v, hint, 12.0 * k, 400u16, width).to_f32()
+        32.0 * k + 16.0 * k + 8.0 * k + lines * 19.5 * k + 16.0 * k + 28.0 * k + 8.0 * k + 28.0 * k
+    } else { 0.0 }
+    err_block + header + 32.0 * k + 56.0 * k + share_h + 32.0 * k + 36.0 * k
+}
+
+// ---- Steps ----
+
+priv fn draw_setup_welcome(s: PlatformSetupState, mut v: ui.View<PlatformSetupMsg>, ko: bool, k: f32, width: f32) {
+    v.col("setup-welcome-icon", ui.Box { w: .Fill, h: .Fixed { pt: 96.0 * k }, gap: 0.0, align: .Center, justify: .Center }, |mut v| {
+        ps_brand_icon(mut v, 96.0 * k)
+    })
+    v.col("setup-welcome-header", ui.Box { w: .Fill, h: .Hug, gap: 12.0 * k, align: .Center }, |mut v| {
+        ps_line(mut v, "setup-welcome-title", ps_welcome_title(ko), 30.0 * k, 600u16, 36.0 * k, th_fg(), .Center, width)
+        v.col("setup-welcome-lines", ui.Box { w: .Fill, h: .Hug, gap: 0.0, align: .Center }, |mut v| {
+            ps_line(mut v, "setup-welcome-body-1", ps_welcome_body1(ko), 13.0 * k, 400u16, 21.125 * k, th_muted_fg(), .Center, width)
+            ps_line(mut v, "setup-welcome-body-2", ps_welcome_body2(ko), 13.0 * k, 400u16, 21.125 * k, th_muted_fg(), .Center, width)
+        })
+    })
+    v.col("setup-welcome-lower", ui.Box { w: .Fill, h: .Hug, gap: 16.0 * k, align: .Center }, |mut v| {
+        v.col("setup-welcome-actions", ui.Box { w: .Fixed { pt: 256.0 * k }, h: .Hug, gap: 6.0 * k }, |mut v| {
+            ps_btn(
+                mut v, "setup-get-started", ps_welcome_start(ko), "primary", "lg",
+                "", "arrow-right", true, 0.0, k, true, PlatformSetupMsg.GetStarted,
+            )
+            ps_btn(
+                mut v, "setup-skip-welcome", ps_skip_to_editor(ko), "ghost", "lg",
+                "", "", true, 0.0, k, true, PlatformSetupMsg.Skip,
+            )
+        })
+        v.row("setup-welcome-lang-wrap", ui.Box { w: .Fill, h: .Hug, gap: 0.0, align: .Center, justify: .Center }, |mut v| {
+                // The icon hangs left of the toggle group; only the group is centered.
+                v.col("setup-welcome-lang-icon", ui.Box { w: .Fixed { pt: 20.0 * k }, h: .Fixed { pt: 28.0 * k }, gap: 0.0, align: .Start, justify: .Center }, |mut v| {
+                    ps_icon(mut v, "icon", "languages", 14.0 * k, th_muted_fg())
+                })
+                v.row("setup-welcome-lang", ui.Box { w: .Hug, h: .Hug, gap: 0.0, align: .Center }, |mut v| {
+                v.row("setup-welcome-toggle", ui.Box { w: .Hug, h: .Hug, gap: 8.0 * k, align: .Center }, |mut v| {
+                    let langs = ["en", "ko"]
+                    let names = ["English", "한국어"]
+                    let i = 0u64
+                    while i < 2u64 {
+                        let active = (langs[i] == "ko") == ko
+                        let label = names[i]
+                        let key = if i == 0u64 { "setup-lang-en" } else { "setup-lang-ko" }
+                        let id = v.scope_id().child(key)
+                        let st = v.style(ui.Style {
+                            bg: .Some(if active { th_over(th_bg(), 0xFAFAFA, 0.10) } else { ps_no_color() })
+                            hover_bg: .Some(th_over(th_bg(), 0xFAFAFA, 0.10))
+                            radius: 8.0 * k
+                            pad: ui.Insets { left: 10.0 * k, top: 0.0, right: 10.0 * k, bottom: 0.0 }
+                            focus_for: id
+                        })
+                        let tw = if i == 0u64 { 64.6 * k } else { 53.7 * k }
+                        v.row(key, ui.Box { w: .Fixed { pt: tw }, h: .Fixed { pt: 28.0 * k }, gap: 0.0, align: .Center, justify: .Center, style: st }, |mut v| {
+                            ps_txt(mut v, "label", label.clone(), 13.0 * k, 500u16, if active { th_fg() } else { th_muted_fg() })
+                        })
+                        v.on_click(PlatformSetupMsg.SetLocale(langs[i].clone()))
+                        v.describe(if active { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, label)
+                        i += 1u64
+                    }
+                })
+                v.col("setup-welcome-lang-pad", ui.Box { w: .Fixed { pt: 20.0 * k }, h: .Fixed { pt: 1.0 }, gap: 0.0 }, |mut v| { v.decorative() })
+            })
+        })
+    })
+}
+
+priv fn draw_setup_agent(s: PlatformSetupState, mut v: ui.View<PlatformSetupMsg>, ko: bool, k: f32, width: f32) {
+    v.col("setup-agent-head", ui.Box { w: .Fill, h: .Hug, gap: 8.0 * k }, |mut v| {
+        ps_line(mut v, "setup-agent-title", ps_agent_title(ko), 24.0 * k, 600u16, 32.0 * k, th_fg(), .Left, width)
+        ps_wrap(mut v, "setup-agent-body", ps_agent_body(ko), 13.0 * k, 400u16, 21.125 * k, th_muted_fg(), .Left, width)
+    })
+    let card_bg = th_over(th_bg(), 0x2A2A2A, 0.50)
+    let picked_agent = ps_selected_agent(s)
+    v.col("setup-agent-cards", ui.Box { w: .Fill, h: .Hug, gap: 16.0 * k }, |mut v| {
+        let ids = ps_agent_ids()
+        let i = 0u64
+        while i < ids.len() {
+            let id = ids[i].clone()
+            let selected = picked_agent == id
+            let wash_rgb: u32 = match id.clone() {
+                "claude" => 0xD97757u32
+                "codex" => 0x7A9DFFu32
+                "opencode" => 0xFAFAFAu32
+                _ => 0x4285F4u32
+            }
+            let wash_a = if selected { 0.22 } else { 0.09 }
+            let card_st = v.style(ui.Style {
+                bg: .Some(card_bg)
+                gradient: .Some(ui.Gradient {
+                    from: th_over(card_bg, wash_rgb, wash_a)
+                    to: th_over(card_bg, wash_rgb, if selected { 0.0 } else { 0.0 })
+                    vertical: false
+                })
+                border_w: 1.0
+                border: .Some(if selected { th_brand() } else { ui.Color.clear() })
+                radius: 8.0 * k
+                pad: ui.Insets { left: 16.0 * k + 1.0, top: 14.0 * k + 1.0, right: 16.0 * k + 1.0, bottom: 14.0 * k + 1.0 }
+                clip_children: true
+                focus_for: v.scope_id().child("setup-agent-$i")
+            })
+            let name = ps_agent_name(ko, id.clone())
+            v.row("setup-agent-$i", ui.Box { w: .Fill, h: .Fixed { pt: 86.0 * k }, gap: 14.0 * k, align: .Center, style: card_st }, |mut v| {
+                let media_st = v.style(ui.Style {
+                    bg: .Some(th_over(card_bg, 0x171717, 0.80))
+                    radius: 8.0 * k
+                })
+                v.row("setup-agent-media-$i", ui.Box {
+                    w: .Fixed { pt: 56.0 * k }, h: .Fixed { pt: 56.0 * k }, gap: 0.0,
+                    align: .Center, justify: .Center, style: media_st
+                }, |mut v| {
+                    ps_agent_logo(mut v, id.clone(), 36.0 * k)
+                })
+                v.col("setup-agent-content-$i", ui.Box { w: .Fill, h: .Hug, gap: 4.0 * k }, |mut v| {
+                    ps_line(mut v, "title", name.clone(), 13.0 * k, 500u16, 17.875 * k, th_fg(), .Left, width - 56.0 * k - 14.0 * k - 100.0 * k)
+                    let ready = ps_agent_ready(s, id.clone())
+                    let status = ps_agent_status_text(s, ko, id.clone())
+                    v.row("status", ui.Box { w: .Hug, h: .Hug, gap: 6.0 * k, align: .Center }, |mut v| {
+                        if ready {
+                            ps_icon(mut v, "check", "check", 14.0 * k, th_fg())
+                        }
+                        ps_txt(mut v, "label", status, 13.0 * k, 400u16, if ready { th_fg() } else { th_muted_fg() })
+                    })
+                })
+                if selected {
+                    ps_txt(mut v, "picked", ps_agent_picked(ko), 12.0 * k, 500u16, th_brand())
+                }
+            })
+            v.on_click(PlatformSetupMsg.PickAgent(id.clone()))
+            v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, name)
+            i += 1u64
+        }
+    })
+    let hint = ps_agent_hint(s, ko)
+    if !hint.is_empty() {
+        ps_wrap(mut v, "setup-agent-hint", hint, 12.0 * k, 400u16, 19.5 * k, th_muted_fg(), .Left, width)
+    }
+    v.row("setup-agent-actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0 * k, align: .Center, justify: .SpaceBetween }, |mut v| {
+        ps_btn(mut v, "setup-back", tr(ko, "Back", "이전"), "ghost", "lg", "", "", false, 64.2, k, true, PlatformSetupMsg.Back)
+        ps_btn(mut v, "setup-next", tr(ko, "Next", "다음"), "primary", "lg", "", "arrow-right", false, 80.5, k, true, PlatformSetupMsg.Next)
+    })
+}
+
+priv fn ps_make_actions(
     s: PlatformSetupState,
     mut v: ui.View<PlatformSetupMsg>,
+    ko: bool,
+    k: f32,
+    part: str,
+) {
+    let primary_label = if part == "purpose" {
+        if s.profile.draft.purpose.is_empty() { tr(ko, "Skip", "건너뛰기") } else { tr(ko, "Next", "다음") }
+    } else if part == "website" {
+        if s.source_input.trim().is_empty() { tr(ko, "Skip", "건너뛰기") } else { tr(ko, "Next", "다음") }
+    } else if part == "folder" {
+        if ps_first_folder(s).is_empty() { tr(ko, "Skip", "건너뛰기") } else { tr(ko, "Next", "다음") }
+    } else if part == "platforms" {
+        if s.profile.draft.platforms.is_empty() { tr(ko, "Skip", "건너뛰기") } else { tr(ko, "Next", "다음") }
+    } else if s.profile.draft.body.trim().is_empty() {
+        tr(ko, "Skip", "건너뛰기")
+    } else {
+        tr(ko, "Next", "다음")
+    }
+    v.row("setup-make-actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0 * k, align: .Center, justify: .SpaceBetween }, |mut v| {
+        let back_msg = if part == "purpose" { PlatformSetupMsg.Back } else {
+            let prev = if part == "website" { "purpose" } else if part == "folder" { "website" } else if part == "platforms" { "folder" } else { "platforms" }
+            PlatformSetupMsg.MakePart(prev)
+        }
+        ps_btn(mut v, "setup-make-back", tr(ko, "Back", "이전"), "ghost", "lg", "", "", false, 64.2, k, true, back_msg)
+        let next_msg = if part == "details" { PlatformSetupMsg.Next } else { PlatformSetupMsg.MakeNext }
+        let is_skip = primary_label == tr(ko, "Skip", "건너뛰기")
+        let fw = if is_skip { 78.7 } else { 80.5 }
+        ps_btn(mut v, "setup-make-next", primary_label, "primary", "lg", "", "arrow-right", false, fw, k, true, next_msg)
+    })
+}
+
+priv fn draw_setup_make(s: PlatformSetupState, mut v: ui.View<PlatformSetupMsg>, ko: bool, k: f32, width: f32) {
+    let part = s.make_part.clone()
+    let purpose = s.profile.draft.purpose.clone()
+    v.col("setup-make-head", ui.Box { w: .Fill, h: .Hug, gap: 8.0 * k }, |mut v| {
+        ps_line(mut v, "setup-make-title", ps_part_title(ko, part.clone(), purpose.clone()), 24.0 * k, 600u16, 32.0 * k, th_fg(), .Left, width)
+        ps_wrap(mut v, "setup-make-body", ps_part_body(ko, part.clone(), purpose.clone()), 13.0 * k, 400u16, 21.125 * k, th_muted_fg(), .Left, width)
+    })
+
+    if part == "purpose" {
+        let cw = (width - 8.0 * k) / 2.0
+        let ids = ps_purpose_ids()
+        v.col("setup-purpose-grid", ui.Box { w: .Fill, h: .Hug, gap: 8.0 * k }, |mut v| {
+            let r = 0u64
+            while r < 2u64 {
+                v.row("setup-purpose-row-$r", ui.Box { w: .Fill, h: .Hug, gap: 8.0 * k }, |mut v| {
+                    let c = 0u64
+                    while c < 2u64 {
+                        let id = ids[r * 2u64 + c].clone()
+                        let selected = s.profile.draft.purpose == id
+                        let id_scope = v.scope_id().child("setup-purpose-$id")
+                        let st = v.style(ui.Style {
+                            bg: .Some(if selected { th_over(th_bg(), 0xF3BA25, 0.12) } else { th_over(th_bg(), 0xFAFAFA, 0.06) })
+                            hover_bg: .Some(if selected { th_over(th_bg(), 0xF3BA25, 0.16) } else { th_over(th_bg(), 0xFAFAFA, 0.10) })
+                            border_w: 1.0
+                            border: .Some(if selected { th_brand() } else { ui.Color.clear() })
+                            radius: 8.0 * k
+                            pad: ui.Insets { left: 12.0 * k + 1.0, top: 12.0 * k + 1.0, right: 12.0 * k + 1.0, bottom: 12.0 * k + 1.0 }
+                            focus_for: id_scope
+                        })
+                        v.col("setup-purpose-$id", ui.Box { w: .Fixed { pt: cw }, h: .Fixed { pt: 62.0 * k }, gap: 4.0 * k, style: st }, |mut v| {
+                            ps_line(mut v, "title", ps_purpose_label(ko, id.clone()), 13.0 * k, 500u16, 18.0 * k, th_fg(), .Left, cw - 26.0 * k)
+                            ps_line(mut v, "hint", ps_purpose_hint(ko, id.clone()), 12.0 * k, 400u16, 16.0 * k, th_muted_fg(), .Left, cw - 26.0 * k)
+                        })
+                        v.on_click(PlatformSetupMsg.PickPurpose(id.clone()))
+                        v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, ps_purpose_label(ko, id.clone()))
+                        c += 1u64
+                    }
+                })
+                r += 1u64
+            }
+        })
+        ps_make_actions(s, mut v, ko, k, part)
+        return
+    }
+
+    if part == "website" {
+        let group_st = v.style(ui.Style {
+            bg: .Some(th_over(th_bg(), 0xFFFFFF, 0.06))
+            border_w: 1.0
+            border: .Some(ui.Color.clear())
+            radius: 8.0 * k
+            pad: ui.Insets { left: 8.0 * k + 1.0, top: 0.0, right: 0.0, bottom: 0.0 }
+        })
+        v.row("setup-website-group", ui.Box { w: .Fill, h: .Fixed { pt: 44.0 * k }, gap: 0.0, align: .Center, style: group_st }, |mut v| {
+            v.col("addon", ui.Box { w: .Fixed { pt: 16.0 * k }, h: .Hug, gap: 0.0 }, |mut v| {
+                ps_icon(mut v, "icon", "link", 16.0 * k, th_muted_fg())
+            })
+            let font = th_font(13.0 * k, 400u16)
+            let field_st = v.style(ui.Style {
+                font
+                bg: .Some(ps_no_color())
+                color: .Some(th_fg())
+                border_w: 0.0
+                radius: 0.0
+                pad: ui.Insets { left: 6.0 * k + 1.0, top: 12.0 * k + 1.0, right: 10.0 * k + 1.0, bottom: 12.0 * k + 1.0 }
+            })
+            let spec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: 42.0 * k }, font: .Some(font), style: field_st }
+            v.field(
+                "setup-website-input",
+                tr(ko, "yourwebsite.com", "yourwebsite.com"),
+                s.source_input.clone(),
+                spec,
+                |move val| PlatformSetupMsg.SourceChanged(move val),
+            )
+        })
+        v.on_key(ui.KeyIn.Enter, ui.Mods {}, PlatformSetupMsg.MakeNext)
+        ps_make_actions(s, mut v, ko, k, part)
+        return
+    }
+
+    if part == "folder" {
+        let folder = ps_first_folder(s)
+        let pick_st = v.style(ui.Style {
+            bg: .Some(th_over(th_bg(), 0xFAFAFA, 0.06))
+            hover_bg: .Some(th_over(th_bg(), 0xFAFAFA, 0.10))
+            border_w: 1.0
+            border: .Some(ui.Color.clear())
+            radius: 8.0 * k
+            pad: ui.Insets { left: 12.0 * k + 1.0, top: 0.0, right: 12.0 * k + 1.0, bottom: 0.0 }
+            focus_for: v.scope_id().child("setup-folder-pick")
+        })
+        v.row("setup-folder-pick", ui.Box { w: .Fill, h: .Fixed { pt: 44.0 * k }, gap: 6.0 * k, align: .Center, style: pick_st }, |mut v| {
+            ps_icon(mut v, "icon", "folder", 16.0 * k, th_fg())
+            if folder.is_empty() {
+                let label_st = v.style(ui.Style { font: th_font(13.0 * k, 400u16), color: .Some(th_muted_fg()) })
+                v.text_box("empty-label", tr(ko, "Choose a folder", "폴더 고르기"), .Fill, .Fixed { pt: 18.0 * k }, label_st)
+                let badge_st = v.style(ui.Style {
+                    bg: .Some(th_muted())
+                    radius: 8.0 * k
+                    pad: ui.Insets { left: 10.0 * k, top: 0.0, right: 10.0 * k, bottom: 0.0 }
+                })
+                v.row("browse-badge", ui.Box { w: .Hug, h: .Fixed { pt: 24.0 * k }, gap: 0.0, align: .Center, style: badge_st }, |mut v| {
+                    ps_txt(mut v, "label", tr(ko, "Browse…", "찾아보기…"), 12.0 * k, 500u16, th_fg())
+                })
+            } else {
+                let label_st = v.style(ui.Style { font: th_font(13.0 * k, 400u16), color: .Some(th_fg()) })
+                let fitted = ps_ellipsize(mut v, ps_folder_base(folder.clone()), th_font(13.0 * k, 400u16), width - 100.0 * k)
+                v.text_box("folder-label", fitted, .Fill, .Fixed { pt: 18.0 * k }, label_st)
+            }
+        })
+        v.on_click(PlatformSetupMsg.ChooseFolder)
+        v.describe(ui.SELECTABLE, if folder.is_empty() {
+            tr(ko, "Choose a folder", "폴더 고르기")
+        } else { folder.clone() })
+        if !folder.is_empty() {
+            v.row("setup-folder-clear-row", ui.Box { w: .Fill, h: .Hug, gap: 0.0, justify: .Start }, |mut v| {
+                ps_btn(mut v, "setup-folder-clear", tr(ko, "Remove chosen folder", "고른 폴더 빼기"), "ghost", "sm", "", "", false, 0.0, k, true, PlatformSetupMsg.ClearSources)
+            })
+        }
+        ps_make_actions(s, mut v, ko, k, part)
+        return
+    }
+
+    if part == "platforms" {
+        let ids = ps_platform_ids()
+        let gap: f32 = 8.0 * k
+        v.col("setup-platform-rows", ui.Box { w: .Fill, h: .Hug, gap: gap }, |mut v| {
+            let row_w: f32 = 0.0
+            let r = 0u64
+            // Two passes: group ids into rows by measured width, then draw each row.
+            let rows: Vec<Vec<u64>> = []
+            let cur: Vec<u64> = []
+            let i = 0u64
+            while i < ids.len() {
+                let bw: f32 = ps_platform_width(mut v, ko, ids[i].clone(), k)
+                if row_w > 0.0 && row_w + gap + bw > width {
+                    rows.push(cur.clone())
+                    cur = []
+                    row_w = bw
+                } else {
+                    row_w = if row_w == 0.0 { bw } else { row_w + gap + bw }
+                }
+                cur.push(i)
+                i += 1u64
+            }
+            if cur.len() > 0u64 { rows.push(cur.clone()) }
+            let kx = 0u64
+            while kx < rows.len() {
+                let row_ids = rows[kx].clone()
+                v.row("setup-platform-row-$kx", ui.Box { w: .Fill, h: .Hug, gap: gap, align: .Center }, |mut v| {
+                    let j = 0u64
+                    while j < row_ids.len() {
+                        let ix = row_ids[j]
+                        let id = ids[ix].clone()
+                        let selected = s.profile.draft.platforms.contains(id.clone())
+                        let text = ps_platform_label(ko, id.clone())
+                        let bw: f32 = ps_platform_width(mut v, ko, id.clone(), k)
+                        let key = "setup-platform-$ix"
+                        let id_scope = v.scope_id().child(key)
+                        let st = v.style(ui.Style {
+                            bg: .Some(if selected { th_over(th_bg(), 0xF3BA25, 0.12) } else { th_over(th_bg(), 0xFAFAFA, 0.06) })
+                            hover_bg: .Some(if selected { th_over(th_bg(), 0xF3BA25, 0.16) } else { th_over(th_bg(), 0xFAFAFA, 0.10) })
+                            border_w: 1.0
+                            border: .Some(if selected { th_brand() } else { ui.Color.clear() })
+                            radius: 8.0 * k
+                            pad: ui.Insets { left: 10.0 * k + 1.0, top: 0.0, right: 10.0 * k + 1.0, bottom: 0.0 }
+                            focus_for: id_scope
+                        })
+                        let ink = if selected { th_fg() } else { th_muted_fg() }
+                        v.row(key, ui.Box { w: .Fixed { pt: bw }, h: .Fixed { pt: 36.0 * k }, gap: 4.0 * k, align: .Center, justify: .Center, style: st }, |mut v| {
+                            ps_icon(mut v, "icon", ps_platform_icon(id.clone()), 16.0 * k, ink)
+                            ps_txt(mut v, "label", text.clone(), 13.0 * k, 500u16, ink)
+                        })
+                        v.on_click(PlatformSetupMsg.TogglePlatform(id.clone()))
+                        v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, text)
+                        j += 1u64
+                    }
+                })
+                kx += 1u64
+                r = kx
+            }
+            let _ = r
+        })
+        ps_make_actions(s, mut v, ko, k, part)
+        return
+    }
+
+    // details: tall multiline textarea (wrapped static copy + native field while focused)
+    let focused = s.body_focus
+    let value = s.profile.draft.body.clone()
+    let placeholder = if purpose.is_empty() { "" } else { ps_purpose_example(ko, purpose.clone()) }
+    let line_font = th_font(13.0 * k, 400u16)
+    let box_w = width
+    let inner_w = if box_w > 22.0 * k { box_w - 22.0 * k } else { 1.0 }
+    v.stack("setup-body-box", ui.Box { w: .Fill, h: .Fixed { pt: 168.0 * k }, gap: 0.0 }, |mut v| {
+        let box_st = v.style(ui.Style {
+            font: line_font
+            bg: .Some(th_over(th_bg(), 0xFFFFFF, 0.06))
+            color: .Some(th_fg())
+            border_w: 1.0
+            border: .Some(ui.Color.clear())
+            radius: 8.0 * k
+            clip_children: true
+        })
+        v.col("setup-body-static", ui.Box {
+            w: .Fill, h: .Fixed { pt: 168.0 * k }, gap: 0.0,
+            pad: ui.Insets { left: 10.0 * k + 1.0, top: 8.0 * k + 1.0, right: 10.0 * k + 1.0, bottom: 8.0 * k + 1.0 },
+            style: box_st
+        }, |mut v| {
+            if !focused {
+                let empty = value.trim().is_empty()
+                let raw = if empty { placeholder.clone() } else { value.clone() }
+                let lines = settings_wrap_lines(mut v, raw, line_font, inner_w)
+                let color = if empty { th_muted_fg() } else { th_fg() }
+                let st = v.style(ui.Style { font: line_font, color: .Some(color) })
+                let li = 0u64
+                while li < lines.len() && li < 8u64 {
+                    v.text_box("line-$li", lines[li].clone(), .Fill, .Fixed { pt: 18.0 * k }, st)
+                    li += 1u64
+                }
+            }
+        })
+        let fg = if focused { th_fg() } else { ps_no_color() }
+        let field_st = v.style(ui.Style {
+            font: line_font
+            bg: .Some(ps_no_color())
+            color: .Some(fg)
+            border_w: 0.0
+            radius: 0.0
+            pad: ui.Insets { left: 10.0 * k + 1.0, top: 8.0 * k + 1.0, right: 10.0 * k + 1.0, bottom: 8.0 * k + 1.0 }
+        })
+        let spec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: 168.0 * k }, font: .Some(line_font), style: field_st }
+        v.field("setup-body", placeholder.clone(), value.clone(), spec, |move val| PlatformSetupMsg.BodyChanged(move val))
+        v.on_input(|move ev: ui.InputEvent| -> ui.Reply<PlatformSetupMsg> {
+            match ev.kind {
+                .Focus => .Send(PlatformSetupMsg.BodyFocus(true)),
+                .Blur => .Send(PlatformSetupMsg.BodyFocus(false)),
+                _ => .Pass
+            }
+        })
+    })
+    ps_make_actions(s, mut v, ko, k, part)
+}
+
+priv fn ps_access_row(
+    s: PlatformSetupState,
+    mut v: ui.View<PlatformSetupMsg>,
+    ko: bool,
+    k: f32,
+    width: f32,
+    key: str,
+    icon: str,
+    name: str,
+    status: str,
+    primary: bool,
+    move turn_on: PlatformSetupMsg,
+    move check: PlatformSetupMsg,
+) {
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 32.0 * k }, gap: 12.0 * k, align: .Center }, |mut v| {
+        let box_st = v.style(ui.Style { bg: .Some(th_bg()), radius: 8.0 * k })
+        v.row("icon-box", ui.Box { w: .Fixed { pt: 32.0 * k }, h: .Fixed { pt: 32.0 * k }, gap: 0.0, align: .Center, justify: .Center, style: box_st }, |mut v| {
+            ps_icon(mut v, "icon", icon.clone(), 16.0 * k, th_fg())
+        })
+        let name_w = width - 32.0 * k - 12.0 * k - 150.0 * k
+        let name_st = v.style(ui.Style { font: th_font(13.0 * k, 500u16), color: .Some(th_fg()) })
+        let fitted = ps_ellipsize(mut v, name.clone(), th_font(13.0 * k, 500u16), name_w)
+        v.text_box("name", fitted, .Fill, .Fixed { pt: 18.0 * k }, name_st)
+        if status == "authorized" {
+            v.row("on-state", ui.Box { w: .Hug, h: .Hug, gap: 4.0 * k, align: .Center }, |mut v| {
+                ps_icon(mut v, "check", "check", 14.0 * k, th_fg())
+                ps_txt(mut v, "label", tr(ko, "On", "켜짐"), 12.0 * k, 500u16, th_fg())
+            })
+        } else {
+            ps_btn(mut v, "turn-on", tr(ko, "Turn on", "켜기"), if primary { "primary" } else { "outline" }, "sm", "", "", false, 0.0, k, true, turn_on)
+            ps_btn(mut v, "check-again", tr(ko, "Check again", "다시 확인"), "ghost", "sm", "", "", false, 0.0, k, true, check)
+        }
+    })
+    let _ = s
+}
+
+priv fn draw_setup_access(s: PlatformSetupState, mut v: ui.View<PlatformSetupMsg>, ko: bool, k: f32, width: f32) {
+    v.col("setup-access-head", ui.Box { w: .Fill, h: .Hug, gap: 8.0 * k }, |mut v| {
+        ps_line(mut v, "setup-access-title", tr(ko, "Let your agent see and use your screen", "에이전트가 화면을 보고 쓸 수 있게 해 주세요"), 24.0 * k, 600u16, 32.0 * k, th_fg(), .Left, width)
+        ps_wrap(
+            mut v, "setup-access-body",
+            tr(ko, "It records your screen for your videos, and uses your apps when you ask.", "영상에 쓸 화면을 녹화하고, 부탁하면 앱을 직접 써요."),
+            13.0 * k, 400u16, 21.125 * k, th_muted_fg(), .Left, width,
+        )
+    })
+    let screen_ok = s.permission_screen == "authorized"
+    let access_ok = s.permission_accessibility == "authorized"
+    let all_ok = screen_ok && access_ok
+    let card_st = v.style(ui.Style { bg: .Some(th_muted()), radius: 8.0 * k, pad: ui.Insets.all(16.0 * k) })
+    v.col("setup-access-card", ui.Box { w: .Fill, h: .Hug, gap: 12.0 * k, style: card_st }, |mut v| {
+        ps_access_row(
+            s, mut v, ko, k, width - 32.0 * k - 2.0,
+            "setup-access-screen", "monitor", tr(ko, "Screen Recording", "화면 기록"),
+            s.permission_screen.clone(), !screen_ok,
+            PlatformSetupMsg.TurnOnScreen, PlatformSetupMsg.CheckScreen,
+        )
+        ps_access_row(
+            s, mut v, ko, k, width - 32.0 * k - 2.0,
+            "setup-access-accessibility", "mouse-pointer-2", tr(ko, "Device Control and Data Access", "기기 제어 및 데이터 접근"),
+            s.permission_accessibility.clone(), screen_ok && !access_ok,
+            PlatformSetupMsg.TurnOnAccessibility, PlatformSetupMsg.CheckAccessibility,
+        )
+    })
+    v.row("setup-access-actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0 * k, align: .Center, justify: .SpaceBetween }, |mut v| {
+        ps_btn(mut v, "setup-back", tr(ko, "Back", "이전"), "ghost", "lg", "", "", false, 64.2, k, true, PlatformSetupMsg.Back)
+        if all_ok {
+            ps_btn(mut v, "setup-access-next", tr(ko, "Next", "다음"), "primary", "lg", "", "arrow-right", false, 80.5, k, true, PlatformSetupMsg.Next)
+        } else {
+            ps_btn(mut v, "setup-access-skip", tr(ko, "Skip for now", "나중에 하기"), "ghost", "lg", "", "", false, 0.0, k, true, PlatformSetupMsg.Next)
+        }
+    })
+}
+
+priv fn ps_share_row(
+    s: PlatformSetupState,
+    mut v: ui.View<PlatformSetupMsg>,
+    ko: bool,
+    k: f32,
     key: str,
     label: str,
     choice: Option<bool>,
-    move accept: PlatformSetupMsg,
-    move decline: PlatformSetupMsg,
+    move yes: PlatformSetupMsg,
+    move no: PlatformSetupMsg,
 ) {
-    let ko = platform_setup_ko(s)
-    v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
-        platform_setup_caption(mut v, "label", label)
-        let yes = platform_setup_marked(choice is .Some(true), tr(ko, "Share", "공유"))
-        let no = platform_setup_marked(choice is .Some(false), tr(ko, "Don't share", "공유 안 함"))
-        platform_setup_button(mut v, "share", yes, move accept, false)
-        platform_setup_button(mut v, "decline", no, move decline, false)
-    }
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 28.0 * k }, gap: 8.0 * k, align: .Center, justify: .SpaceBetween }, |mut v| {
+        ps_txt(mut v, "label", label, 13.0 * k, 500u16, th_fg())
+        v.row("choices", ui.Box { w: .Hug, h: .Hug, gap: 8.0 * k, align: .Center }, |mut v| {
+            let share = ps_marked(choice is .Some(true), tr(ko, "Share", "공유"))
+            let decline = ps_marked(choice is .Some(false), tr(ko, "Don't share", "공유 안 함"))
+            ps_btn(mut v, "share", share, if choice is .Some(true) { "secondary" } else { "outline" }, "sm", "", "", false, 0.0, k, true, yes)
+            ps_btn(mut v, "decline", decline, if choice is .Some(false) { "secondary" } else { "outline" }, "sm", "", "", false, 0.0, k, true, no)
+        })
+    })
+    let _ = s
 }
 
-priv fn draw_setup_ready(s: PlatformSetupState, mut v: ui.View<PlatformSetupMsg>) {
-    let ko = platform_setup_ko(s)
-    platform_setup_heading(mut v, "setup-ready-title", tr(ko, "Ready to make your first video", "첫 영상을 만들 준비가 되었습니다"))
-    let ws = if !s.workspace_root.is_empty() {
-        s.workspace_root.clone()
-    } else {
-        s.profile.prepared.clone()
-    }
-    let location = if ws.is_empty() {
-        tr(ko, "The workspace will be created when you start.", "시작할 때 작업공간을 만듭니다.")
-    } else {
-        tr(ko, "Workspace: $ws", "작업공간: $ws")
-    }
-    platform_setup_para_small(mut v, "setup-ready-workspace", location)
-    if s.profile.step == "empty" { return }
-    draw_practice(s.practice, ko, false, mut v, |move action| PlatformSetupMsg.Practice(move action))
-    if s.sharing_available {
-        platform_setup_caption(mut v, "setup-sharing-cap", tr(ko, "Sharing (optional)", "공유 (선택)"))
-        platform_setup_para_small(
-            mut v,
-            "setup-sharing-body",
-            tr(
-                ko,
-                "Choose what to share. You can change your choices later under Desktop → Privacy.",
-                "공유할 항목을 선택하세요. 나중에 데스크톱 → 개인정보에서 변경할 수 있습니다.",
-            ),
+priv fn draw_setup_ready(s: PlatformSetupState, mut v: ui.View<PlatformSetupMsg>, ko: bool, k: f32, width: f32, step: str) {
+    v.col("setup-ready-head", ui.Box { w: .Fill, h: .Hug, gap: 8.0 * k }, |mut v| {
+        ps_line(
+            mut v, "setup-ready-title",
+            tr(ko, "Start your first video", "첫 영상을 시작해 볼까요?"),
+            24.0 * k, 600u16, 32.0 * k, th_fg(), .Left, width,
         )
-        draw_setup_share_choice(
-            s,
-            mut v,
-            "setup-share-errors",
-            tr(ko, "Error reports", "오류 보고서"),
-            s.profile.draft.share_errors,
-            PlatformSetupMsg.ShareErrors(true),
-            PlatformSetupMsg.ShareErrors(false),
+        ps_wrap(
+            mut v, "setup-ready-body",
+            tr(ko, "Your videos and templates stay in this folder. You can set up an agent or change your brief later.", "영상과 템플릿은 이 폴더에 저장돼요. 에이전트 설정과 브리프 작성은 나중에 해도 돼요."),
+            13.0 * k, 400u16, 21.125 * k, th_muted_fg(), .Left, width,
         )
-        draw_setup_share_choice(
-            s,
-            mut v,
-            "setup-share-stats",
-            tr(ko, "Usage statistics", "사용 통계"),
-            s.profile.draft.share_usage,
-            PlatformSetupMsg.ShareStats(true),
-            PlatformSetupMsg.ShareStats(false),
-        )
+    })
+    let ws = if !s.workspace_root.is_empty() { s.workspace_root.clone() } else { s.profile.prepared.clone() }
+    let saved_st = v.style(ui.Style { bg: .Some(th_muted()), radius: 8.0 * k, pad: ui.Insets { left: 16.0 * k, top: 12.0 * k, right: 16.0 * k, bottom: 12.0 * k } })
+    v.row("setup-ready-saved", ui.Box { w: .Fill, h: .Fixed { pt: 56.0 * k }, gap: 12.0 * k, align: .Start, style: saved_st }, |mut v| {
+        ps_icon(mut v, "icon", "folder", 16.0 * k, th_muted_fg())
+        v.col("saved-text", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }, |mut v| {
+            ps_line(mut v, "setup-ready-saved-label", tr(ko, "Saved in", "저장 위치"), 12.0 * k, 400u16, 16.0 * k, th_muted_fg(), .Left, width - 60.0 * k)
+            let path_text = if ws.is_empty() { tr(ko, "Created when you start", "시작할 때 만들어요") } else { ws.clone() }
+            let mono = ui.Font.aligned(12.0 * k, ui.FACE_MONO, .Left)
+            let fitted = ps_ellipsize(mut v, path_text, mono, width - 60.0 * k)
+            let st = v.style(ui.Style { font: mono, color: .Some(th_fg()) })
+            v.text_box("setup-ready-saved-path", fitted, .Fill, .Fixed { pt: 16.0 * k }, st)
+        })
+    })
+    if ps_sharing_available(s, step) {
+        v.col("setup-sharing", ui.Box { w: .Fill, h: .Hug, gap: 8.0 * k }, |mut v| {
+            ps_line(mut v, "setup-sharing-cap", tr(ko, "Sharing (optional)", "공유 (선택)"), 12.0 * k, 500u16, 16.0 * k, th_muted_fg(), .Left, width)
+            ps_wrap(
+                mut v, "setup-sharing-body",
+                tr(ko, "Choose what to share. You can change either in Settings.", "공유할 항목을 선택하세요. 설정에서 언제든 바꿀 수 있어요."),
+                12.0 * k, 400u16, 19.5 * k, th_muted_fg(), .Left, width,
+            )
+            v.col("setup-sharing-choices", ui.Box { w: .Fill, h: .Hug, gap: 8.0 * k }, |mut v| {
+                ps_share_row(
+                    s, mut v, ko, k, "setup-share-errors", tr(ko, "Error reports", "오류 보고서"),
+                    s.profile.draft.share_errors, PlatformSetupMsg.ShareErrors(true), PlatformSetupMsg.ShareErrors(false),
+                )
+                ps_share_row(
+                    s, mut v, ko, k, "setup-share-stats", tr(ko, "Usage statistics", "사용 통계"),
+                    s.profile.draft.share_usage, PlatformSetupMsg.ShareStats(true), PlatformSetupMsg.ShareStats(false),
+                )
+            })
+        })
     }
-}
-
-priv fn platform_setup_heading(mut v: ui.View<PlatformSetupMsg>, key: str, text: str) {
-    let st = platform_setup_text_style(mut v, studio_ink(), 19.0, ui.FACE_SEMIBOLD)
-    v.text(key, text, st)
-}
-
-priv fn platform_setup_caption(mut v: ui.View<PlatformSetupMsg>, key: str, text: str) {
-    let st = platform_setup_text_style(mut v, studio_muted(), 12.0, ui.FACE_MEDIUM)
-    v.text(key, text, st)
-}
-
-priv fn platform_setup_para(mut v: ui.View<PlatformSetupMsg>, key: str, text: str) {
-    let st = platform_setup_text_style(mut v, studio_ink(), 13.5, ui.FACE_REGULAR)
-    v.text(key, text, st)
-}
-
-priv fn platform_setup_para_small(mut v: ui.View<PlatformSetupMsg>, key: str, text: str) {
-    let st = platform_setup_text_style(mut v, studio_muted(), 12.5, ui.FACE_REGULAR)
-    v.text(key, text, st)
+    v.row("setup-ready-actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0 * k, align: .Center, justify: .SpaceBetween }, |mut v| {
+        ps_btn(mut v, "setup-back", tr(ko, "Back", "이전"), "ghost", "lg", "", "", false, 64.2, k, true, PlatformSetupMsg.Back)
+        let label = if step == "empty" { tr(ko, "Open workspace", "작업공간 열기") } else { tr(ko, "Start making", "만들기 시작") }
+        ps_btn(mut v, "setup-start", label, "primary", "lg", "", "arrow-right", false, 130.5, k, true, PlatformSetupMsg.StartMaking)
+    })
 }
 
 priv fn draw_setup(s: PlatformSetupState, mut v: ui.View<PlatformSetupMsg>) {
     let ko = platform_setup_ko(s)
-    let root_st = v.style(ui.Style { bg: .Some(studio_bg()) })
-    let content_st = v.style(ui.Style { pad: ui.Insets.xy(24.0, 12.0) })
+    let vw = v.width()
+    let vh = v.height()
+    let k = ps_scale(vw, vh)
     let step = platform_setup_step(s)
-
-    v.col("setup-root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
-        // Reserve the top-left 90x35pt window safe area (traffic lights): keep the strip empty.
-        v.col("setup-safe-top", ui.Box { w: .Fill, h: .Fixed { pt: 35.0 } }, |mut v| { v.decorative() })
-        v.col("setup-content", ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: content_st }) { mut v =>
-            v.row("setup-header", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .SpaceBetween }) { mut v =>
-                platform_setup_caption(mut v, "setup-brand", "Cutfac Studio")
-                v.row("setup-header-actions", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                    let en = platform_setup_marked(!ko, "English")
-                    platform_setup_button(
-                        mut v,
-                        "setup-lang-en",
-                        en,
-                        PlatformSetupMsg.SetLocale("en"),
-                        false,
-                    )
-                    let kr = platform_setup_marked(ko, "한국어")
-                    platform_setup_button(
-                        mut v,
-                        "setup-lang-ko",
-                        kr,
-                        PlatformSetupMsg.SetLocale("ko"),
-                        false,
-                    )
-                    if !s.practice.open && step != "welcome" && step != "empty" {
-                        platform_setup_button(
-                            mut v,
-                            "setup-skip-top",
-                            tr(ko, "Skip setup", "설정 건너뛰기"),
-                            PlatformSetupMsg.Skip,
-                            false,
-                        )
-                    }
-                }
-            }
-            if !s.error_text.is_empty() {
-                let err_st = platform_setup_text_style(mut v, studio_danger(), 12.5, ui.FACE_MEDIUM)
-                v.text("setup-error", s.error_text.clone(), err_st)
-            }
-            let body_key = if s.practice.open { "setup-practice" } else { "setup-body-$step" }
-            v.scroll(body_key, ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
-                if s.practice.open {
-                    v.key(.Escape, ui.Mods {}, PlatformSetupMsg.Practice(.Back))
-                    draw_practice(s.practice, ko, step == "welcome", mut v, |move action| PlatformSetupMsg.Practice(move action))
-                    return
-                }
-                match step {
-                    "welcome" => draw_setup_welcome(s, mut v)
-                    "agent" => draw_setup_agent(s, mut v)
-                    "make" => draw_setup_make(s, mut v)
-                    "access" => draw_setup_access(s, mut v)
-                    "folder" => draw_setup_ready(s, mut v)
-                    "empty" => draw_setup_ready(s, mut v)
-                    _ => draw_setup_welcome(s, mut v)
-                }
-            }
-            if step == "empty" {
-                platform_setup_button(mut v, "setup-open", tr(ko, "Open workspace", "작업공간 열기"), PlatformSetupMsg.StartMaking, true)
-            } else if !s.practice.open && step != "welcome" {
-                v.row("setup-footer", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
-                    platform_setup_button(
-                        mut v,
-                        "setup-back",
-                        tr(ko, "Back", "이전"),
-                        PlatformSetupMsg.Back,
-                        false,
-                    )
-                    if step == "folder" {
-                        platform_setup_button(
-                            mut v,
-                            "setup-start",
-                            tr(ko, "Start making", "만들기 시작"),
-                            PlatformSetupMsg.StartMaking,
-                            true,
-                        )
-                    } else {
-                        platform_setup_button(
-                            mut v,
-                            "setup-next",
-                            tr(ko, "Next", "다음"),
-                            PlatformSetupMsg.Next,
-                            true,
-                        )
-                    }
-                }
-            }
-        }
+    let root_st = v.style(ui.Style { bg: .Some(th_bg()) })
+    let wide = step == "make"
+    let col_w = ps_col_w_base(wide) * k
+    let avail_w = if vw - 48.0 * k > 1.0 { vw - 48.0 * k } else { 1.0 }
+    let eff_w = if col_w < avail_w { col_w } else { avail_w }
+    let has_dots = step != "welcome"
+    let dots_h = if has_dots { 50.0 * k } else { 0.0 }
+    let main_h = vh - 40.0 * k - dots_h
+    let content_h = if s.practice.open {
+        0.0
+    } else {
+        ps_content_height(s, mut v, step.clone(), ko, k, eff_w)
     }
+    // A scrolling step shows the 11pt scrollbar inside main, narrowing the centered column
+    // (the original's agent step sits at x=399.3 for this reason).
+    let scroll_w = if !s.practice.open && content_h + 80.0 * k > main_h { 11.0 } else { 0.0 }
+    let side = if vw - scroll_w > eff_w { (vw - scroll_w - eff_w) / 2.0 } else { 0.0 }
+    let pad_top = if s.practice.open {
+        40.0 * k
+    } else {
+        let room = main_h - (content_h + 80.0 * k)
+        40.0 * k + if room > 0.0 { room / 2.0 } else { 0.0 }
+    }
+
+    v.stack("setup-root", ui.Box { w: .Fill, h: .Fill, gap: 0.0, style: root_st }, |mut v| {
+        v.col("setup-content", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }, |mut v| {
+            ps_header(s, mut v, ko, step.clone(), k)
+            v.scroll("setup-main", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }, |mut v| {
+                let body_key = if s.practice.open { "setup-practice" } else { "setup-body-$step" }
+                let col_gap = if s.practice.open { 8.0 * k } else { 32.0 * k }
+                v.col(body_key, ui.Box {
+                    w: .Fill, h: .Hug, gap: col_gap,
+                    pad: ui.Insets { left: side, top: pad_top, right: side + scroll_w, bottom: 0.0 }
+                }, |mut v| {
+                    if s.practice.open {
+                        v.key(ui.KeyIn.Escape, ui.Mods {}, PlatformSetupMsg.Practice(.Back))
+                        draw_practice(s.practice, ko, step == "welcome", mut v, |move action| PlatformSetupMsg.Practice(move action))
+                        return
+                    }
+                    match step {
+                        "welcome" => {
+                            draw_setup_welcome(s, mut v, ko, k, eff_w)
+                        }
+                        "agent" => {
+                            if !s.error_text.is_empty() {
+                                ps_wrap(mut v, "setup-error", s.error_text.clone(), 12.5 * k, 500u16, 18.0 * k, th_destructive(), .Left, eff_w)
+                            }
+                            draw_setup_agent(s, mut v, ko, k, eff_w)
+                        }
+                        "make" => {
+                            if !s.error_text.is_empty() {
+                                ps_wrap(mut v, "setup-error", s.error_text.clone(), 12.5 * k, 500u16, 18.0 * k, th_destructive(), .Left, eff_w)
+                            }
+                            draw_setup_make(s, mut v, ko, k, eff_w)
+                        }
+                        "access" => {
+                            if !s.error_text.is_empty() {
+                                ps_wrap(mut v, "setup-error", s.error_text.clone(), 12.5 * k, 500u16, 18.0 * k, th_destructive(), .Left, eff_w)
+                            }
+                            draw_setup_access(s, mut v, ko, k, eff_w)
+                        }
+                        _ => {
+                            if !s.error_text.is_empty() {
+                                ps_wrap(mut v, "setup-error", s.error_text.clone(), 12.5 * k, 500u16, 18.0 * k, th_destructive(), .Left, eff_w)
+                            }
+                            draw_setup_ready(s, mut v, ko, k, eff_w, step.clone())
+                        }
+                    }
+                })
+                v.spacer("setup-bottom", .Fill, .Fixed { pt: 40.0 * k })
+            })
+            if has_dots {
+                ps_dots(s, mut v, ko, step.clone(), k)
+            }
+        })
+        if s.lang_menu_open {
+            ps_lang_menu(s, mut v, vw, k)
+        }
+    })
 }
 
 priv fn draw_setup_error(s: PlatformSetupErrorState, mut v: ui.View<PlatformSetupErrorMsg>) {
-    let root_st = v.style(ui.Style { bg: .Some(studio_bg()), pad: ui.Insets.all(24.0) })
+    let root_st = v.style(ui.Style { bg: .Some(th_bg()), pad: ui.Insets.all(24.0) })
     let msg_st = v.style(ui.Style {
-        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
-        color: .Some(studio_ink())
+        font: th_font(13.0, 400u16)
+        color: .Some(th_fg())
     })
     v.col("setup-error-root", ui.Box { w: .Fill, h: .Fill, gap: 14.0, style: root_st }) { mut v =>
         v.col("setup-error-safe", ui.Box { w: .Fill, h: .Fixed { pt: 35.0 } }, |mut v| { v.decorative() })
@@ -928,8 +2026,9 @@ priv fn platform_run_error(ko: bool, message: str) -> u8 needs { ui.WindowHost, 
 priv fn platform_setup_shell(s: PlatformSetupState, mut sh: ui.app.Shell<ui.app.Main, PlatformSetupMsg>) {
     sh.window_with(ui.app.MAIN, app_title(), ui.app.WindowSpec {
         kind: .Standard {
-            initial_size: ui.app.Size.new(780.0, 640.0)
-            min: .Some(ui.app.Size.new(620.0, 420.0))
+            initial_size: ui.app.Size.new(1280.0, 800.0)
+            min: .Some(ui.app.Size.new(960.0, 640.0))
+            toolbar: .Unified { sidebar_w: 100000.0 }
         }
     })
     sh.on_close(PlatformSetupMsg.Quit)
@@ -964,6 +2063,7 @@ priv fn platform_run_setup(
     defer cutfac.desktop.release_instance(move lock)
     let r = ui.app.Runner.open<ui.app.Main, PlatformSetupMsg>()
     defer r.close()
+    register_ui_fonts(mut r)
     r.set_idle_wait_ms(120)
     let state = PlatformSetupState { profile: p }
     if !state.profile.workspace.is_empty() {
@@ -976,6 +2076,9 @@ priv fn platform_run_setup(
         )
     }
     let initial_step = platform_setup_step(state)
+    if initial_step == "agent" {
+        state.agents = settings_agents_readiness()
+    }
     if initial_step == "folder" || initial_step == "empty" {
         platform_setup_load_sharing(mut state)
     }

@@ -79,9 +79,15 @@ pub enum PlatformMsg {
     InstallUpdate(bool)
     FeedbackMessage(str)
     FeedbackEmail(str)
+    FeedbackFocus(bool)
     FeedbackLogs
     ReviewFeedback
+    FeedbackReview(bool)
     RefreshProfile
+    RefreshAgents
+    AgentConnect(str)
+    AgentPermissionMenu(str)
+    AgentPermissionSet(str, str)
 }
 
 /// App-owned desktop state. `profile` is supplied by the shell (launch_desktop / runtime
@@ -120,6 +126,7 @@ pub struct PlatformState {
     pub install_on_quit: bool = false
     pub restart_requested: bool = false
     pub feedback: StudioFeedback = StudioFeedback {}
+    pub agents: AgentsState = AgentsState {}
     jobs: PlatformJobs = PlatformJobs {}
     correction: PlatformCorrection = PlatformCorrection {}
 }
@@ -415,16 +422,27 @@ pub fn on_platform(
                 }
                 s.platform.confirm = ""
             } else if !s.platform.confirm.is_empty() {
-                s.platform.queued = s.platform.confirm.clone()
-                s.platform.confirm = ""
+                if s.platform.confirm == "renew_id" && !s.platform.open {
+                    // Confirmed from the Settings card (no dialog open): run it now, no queue tick.
+                    s.platform.confirm = ""
+                    platform_renew_id(mut s)
+                } else {
+                    s.platform.queued = s.platform.confirm.clone()
+                    s.platform.confirm = ""
+                }
             }
         }
         .Section(ix) => {
+            s.platform.open = true
             let sec = PlatformSection.from_index(ix)
             if sec == .Feedback {
                 if s.platform.section != .Feedback {
                     platform_cancel_dictation(mut s)
                     open_studio_feedback(mut s, "board", "")
+                    if platform_attached(s) {
+                        s.platform.feedback.preview = platform_recent_logs()
+                        s.platform.feedback.logs_loaded = true
+                    }
                 }
                 return
             }
@@ -562,10 +580,24 @@ pub fn on_platform(
             }
         }
         .Practice(action) => {
-            if s.platform.open && s.platform.section == .Setup && platform_attached(s) {
+            if !platform_attached(s) { return }
+            let opening = action is .Browse
+            if !s.platform.open {
+                if !opening { return }
+                // Opened from the palette with no panel up: the picker is its own modal dialog.
+                s.platform.open = true
+                s.platform.practice = PracticePicker { open: true, solo: true }
+            }
+            let solo = s.platform.practice.solo
+            platform_clear_messages(mut s)
+            let ko = s.ko
+            on_practice(mut s.platform.practice, ko, move action)
+            s.platform.practice.solo = solo
+            if !s.platform.practice.open && solo {
+                // The picker modal closed: no underlying section dialog should appear.
+                s.platform.open = false
+                s.platform.practice = PracticePicker {}
                 platform_clear_messages(mut s)
-                let ko = s.ko
-                on_practice(mut s.platform.practice, ko, move action)
             }
         }
         .SetupSkip => platform_finish_setup(mut s, true)
@@ -744,8 +776,109 @@ pub fn on_platform(
         .FeedbackEmail(text) => {
             if platform_edit_feedback(mut s) { s.platform.feedback.email = text }
         }
+        .FeedbackFocus(on) => {
+            s.platform.feedback.message_focus = on
+        }
         .FeedbackLogs => platform_feedback_logs(mut s)
-        .ReviewFeedback => platform_review_feedback(mut s)
+        .ReviewFeedback => {
+            platform_clear_messages(mut s)
+            platform_review_feedback(mut s)
+        }
+        .FeedbackReview(with_logs) => {
+            if !platform_edit_feedback(mut s) { return }
+            let board = s.platform.feedback.via == "board"
+            if with_logs && board && s.platform.feedback.preview.is_empty() && !s.platform.feedback.logs_loaded {
+                s.platform.feedback.preview = platform_recent_logs()
+                s.platform.feedback.logs_loaded = true
+            }
+            s.platform.feedback.logs = with_logs && board && !s.platform.feedback.preview.is_empty()
+            if with_logs && board && !s.platform.feedback.logs {
+                s.platform.error_text = tr(s.ko, "There are no recent logs to attach. Send without the log instead.", "첨부할 최근 로그가 없습니다. 로그 없이 보내세요.")
+                return
+            }
+            platform_review_feedback(mut s)
+        }
+        .RefreshAgents => {
+            s.platform.error_text = ""
+            s.platform.agents.outcome_agent = ""
+            s.platform.agents.outcome_text = ""
+            s.platform.agents.perm_error = ""
+            s.platform.agents.perm_open = ""
+            if platform_attached(s) && !s.platform.privacy_loaded {
+                platform_load_sharing(mut s)
+            }
+            let root = s.workspace_root.clone()
+            let dir = s.platform.profile.dir.clone()
+            // Cached per workspace root: later Settings visits reuse it (no CLI probes).
+            settings_agents_refresh(root, dir, mut s.platform.agents)
+        }
+        .AgentConnect(agent) => {
+            if !(agent == "claude" || agent == "codex" || agent == "opencode" || agent == "antigravity") {
+                return
+            }
+            if !s.platform.agents.busy.is_empty() { return }
+            let installed = match settings_agents_find(s, agent.clone()) {
+                .Some(info) => info.installed
+                .None => false
+            }
+            if !installed {
+                s.platform.agents.outcome_agent = agent.clone()
+                s.platform.agents.outcome_ok = false
+                s.platform.agents.outcome_text = tr(s.ko, "Not installed on this computer.", "이 컴퓨터에 설치되어 있지 않아요.")
+                return
+            }
+            if !platform_attached(s) {
+                s.platform.error_text = tr(s.ko, "Open Cutfac from the desktop app to connect agents.", "에이전트를 연결하려면 데스크톱 앱에서 Cutfac을 여세요.")
+                return
+            }
+            s.platform.agents.busy = agent.clone()
+            s.platform.agents.outcome_agent = ""
+            s.platform.agents.outcome_text = ""
+            let root = s.workspace_root.clone()
+            let dir = s.platform.profile.dir.clone()
+            let cli = try {
+                std.sys.Process.self_path()?
+            } catch {
+                err => { let _ = err; "" }
+            }
+            let (ok, detail) = settings_agent_connect(root.clone(), dir.clone(), agent.clone(), cli)
+            // Only the connected agent's readiness is probed again; the other three stay cached.
+            settings_agents_update_agent(root, dir, agent.clone(), mut s.platform.agents)
+            s.platform.agents.outcome_agent = agent.clone()
+            s.platform.agents.outcome_ok = ok
+            s.platform.agents.outcome_text = detail.clone()
+        }
+        .AgentPermissionMenu(agent) => {
+            if !(agent == "claude" || agent == "codex" || agent == "opencode" || agent == "antigravity") {
+                s.platform.agents.perm_open = ""
+                return
+            }
+            if s.platform.agents.perm_open == agent {
+                s.platform.agents.perm_open = ""
+            } else {
+                s.platform.agents.perm_open = agent
+            }
+        }
+        .AgentPermissionSet(agent, mode) => {
+            if !(agent == "claude" || agent == "codex" || agent == "opencode" || agent == "antigravity") {
+                return
+            }
+            s.platform.agents.perm_open = ""
+            s.platform.agents.perm_error = ""
+            let err = settings_agent_set_permission(s.platform.profile.dir.clone(), agent.clone(), mode)
+            if !err.is_empty() {
+                s.platform.agents.perm_error = err
+                return
+            }
+            let next = settings_agent_mode(s.platform.profile.dir.clone(), agent.clone())
+            let i: u64 = 0
+            while i < s.platform.agents.items.len() {
+                if s.platform.agents.items[i].agent == agent {
+                    s.platform.agents.items[i].mode = next.clone()
+                }
+                i += 1u64
+            }
+        }
         .RefreshProfile => {
             if !platform_attached(s) {
                 s.platform.error_text = tr(s.ko, "Desktop profile is not attached.", "데스크톱 프로필이 연결되어 있지 않습니다.")
@@ -871,7 +1004,7 @@ pub fn pump_platform(
         return false
     }
     if s.platform.practice.pending {
-        if s.platform.section != .Setup || s.workspace_root != ws.root || !s.platform.switch_to.is_empty() {
+        if s.workspace_root != ws.root || !s.platform.switch_to.is_empty() {
             s.platform.practice = PracticePicker {}
         } else if s.chat.draft_conflict {
             s.platform.practice.pending = false
@@ -882,6 +1015,12 @@ pub fn pump_platform(
         return true
     }
     let redraw = false
+    if s.platform.section == .Feedback && s.platform.feedback.via == "board" &&
+        !s.platform.feedback.logs_loaded {
+        s.platform.feedback.preview = platform_recent_logs()
+        s.platform.feedback.logs_loaded = true
+        redraw = true
+    }
     if s.platform.queued == "renew_id" {
         s.platform.queued = ""
         platform_renew_id(mut s)
@@ -937,4 +1076,14 @@ pub fn close_platform(mut s: StudioState) needs { cutfac.desktop.DesktopHost } {
     s.platform.queued = ""
     s.platform.license_input = ""
     s.platform.renewal_url = ""
+}
+
+/// Palette/shell entry that opens the Privacy & sharing dialog.
+pub fn platform_open_privacy_msg() -> StudioMsg {
+    StudioMsg.Platform(.Section(PlatformSection.index(.Privacy).to_u8()))
+}
+
+/// Palette/shell entry that opens the practice ("Try a sample") picker dialog.
+pub fn platform_open_practice_msg() -> StudioMsg {
+    StudioMsg.Platform(.Practice(.Browse))
 }

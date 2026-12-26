@@ -9,6 +9,8 @@ struct PracticePicker {
     selected: str = ""
     pending: bool = false
     error_text: str = ""
+    /// Opened as its own modal from the palette (close returns to the page, not a dialog).
+    solo: bool = false
 }
 
 enum PracticeMsg {
@@ -46,7 +48,8 @@ priv fn practice_unavailable(ko: bool) -> str {
 
 priv fn practice_browse(mut picker: PracticePicker, ko: bool) needs { std.sys.Fs, cutfac.desktop.DesktopHost } {
     let lang = if ko { "ko" } else { "en" }
-    picker = PracticePicker { open: true, lang: lang.clone() }
+    let solo = picker.solo
+    picker = PracticePicker { open: true, lang: lang.clone(), solo }
     picker.samples = try {
         cutfac.core.list_samples_at(practice_executable()?, lang)?
     } catch {
@@ -204,8 +207,8 @@ priv fn draw_practice<Msg>(
         platform_setup_button(mut v, "practice-browse", tr(ko, "Try a sample", "샘플로 연습하기"), send(.Browse), false)
         return
     }
-    let heading = v.style(ui.Style { font: ui.Font.sized(17.0, ui.FACE_SEMIBOLD), color: .Some(studio_ink()) })
-    let body = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(studio_muted()) })
+    let heading = v.style(ui.Style { font: th_font(17.0, 600u16), color: .Some(th_fg()) })
+    let body = v.style(ui.Style { font: th_font(13.0, 400u16), color: .Some(th_muted_fg()) })
     v.text("practice-heading", tr(ko, "Choose a practice video", "연습할 영상을 선택하세요"), heading)
     if skip_setup {
         v.text("practice-skip", tr(ko,
@@ -218,7 +221,7 @@ priv fn draw_practice<Msg>(
         "이 Mac에서 처음 만드는 연습용 복사본은 무료입니다. 다음 복사본부터는 새 영상으로 집계됩니다.",
     ), body)
     if !picker.error_text.is_empty() {
-        let danger = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(studio_danger()) })
+        let danger = v.style(ui.Style { font: th_font(13.0, 500u16), color: .Some(th_destructive()) })
         v.text("practice-error", picker.error_text, danger)
         platform_setup_button(mut v, "practice-retry", tr(ko, "Reload samples", "샘플 다시 불러오기"), send(.Browse), false)
     }

@@ -1,0 +1,1071 @@
+namespace cutfac.ui
+
+// Settings → "Your agents": real readiness of the four agent CLIs on this Mac, whether this
+// workspace is registered with their own chat, and the permission mode Cutfac runs them under.
+// Detection runs only on an explicit PlatformMsg.RefreshAgents / AgentConnect in platform.blood.
+
+pub struct AgentInfo {
+    pub agent: str = ""
+    pub state: str = "missing"
+    pub version: str = ""
+    pub installed: bool = false
+    pub connected: bool = false
+    pub mode: str = "follow"
+}
+
+pub struct AgentsState {
+    pub loaded: bool = false
+    pub error: str = ""
+    /// Workspace root the cached items/readiness belong to (readiness is cached per session).
+    pub root: str = ""
+    pub readiness: Vec<cutfac.core.AgentReadiness> = []
+    pub items: Vec<AgentInfo> = []
+    pub busy: str = ""
+    pub outcome_agent: str = ""
+    pub outcome_ok: bool = false
+    pub outcome_text: str = ""
+    pub perm_error: str = ""
+    /// Agent whose permission dropdown is open ("" when closed).
+    pub perm_open: str = ""
+}
+
+pub fn settings_agent_ids() -> Vec<str> {
+    ["claude", "codex", "opencode", "antigravity"]
+}
+
+pub fn settings_agent_name(ko: bool, id: str) -> str {
+    match id {
+        "claude" => "Claude Code"
+        "codex" => "Codex"
+        "opencode" => "OpenCode"
+        "antigravity" => "Antigravity"
+        _ => id.clone()
+    }
+}
+
+fn settings_agent_binary(agent: str) -> str {
+    match agent {
+        "claude" => "claude"
+        "codex" => "codex"
+        "opencode" => "opencode"
+        "antigravity" => "agy"
+        _ => ""
+    }
+}
+
+fn settings_agent_minimum(agent: str) -> str {
+    match agent {
+        "claude" => "2.1.257"
+        "codex" => "0.128.0"
+        "opencode" => "2.4.5"
+        "antigravity" => "1.6.0"
+        _ => ""
+    }
+}
+
+priv fn sa_executable(path: str) -> bool needs { std.sys.Fs } {
+    let ok: bool = try {
+        let st = std.sys.Fs.stat(path)?
+        (st.kind is .File || st.kind is .Symlink) && (st.mode == 0 || (st.mode & 73) != 0)
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    ok
+}
+
+/// Where an agent's CLI usually lives on this Mac, most specific first. Never searches PATH.
+pub fn settings_agent_candidates(agent: str, home: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bin = settings_agent_binary(agent)
+    if bin.is_empty() { return out }
+    if home.starts_with("/") && home.len() > 1 && !home.contains("..") {
+        out.push("$home/.local/bin/$bin")
+        out.push("$home/.bun/bin/$bin")
+        out.push("$home/.opencode/bin/$bin")
+        out.push("$home/.antigravity/bin/$bin")
+        out.push("$home/.claude/local/$bin")
+    }
+    out.push("/opt/homebrew/bin/$bin")
+    out.push("/usr/local/bin/$bin")
+    out.push("/usr/bin/$bin")
+    out
+}
+
+/// Trusted path of the agent's CLI, or `""` when it is not installed in a known folder.
+pub fn settings_agent_program(agent: str) -> str needs { std.sys.Fs, cutfac.desktop.DesktopHost } {
+    let home = cutfac.desktop.account_home()
+    for path in settings_agent_candidates(agent, home) {
+        if sa_executable(path.clone()) { return path.clone() }
+    }
+    ""
+}
+
+/// The resolved spelling of a workspace root (symlinks and aliases folded), falling back to the
+/// given text when it cannot be resolved.
+pub fn settings_agent_canonical_root(root: str) -> str needs { std.sys.Fs } {
+    if root.is_empty() || !root.starts_with("/") { return root.clone() }
+    let resolved = try {
+        std.sys.Fs.resolve(root.clone())?
+    } catch {
+        err => { let _ = err; return root.clone() }
+    }
+    if resolved.starts_with("/") { resolved } else { root.clone() }
+}
+
+/// Whether `text` registers exactly `root`: the quoted token `"$root"` / `'$root'` (JSON arrays and
+/// TOML strings) or the exact `--workspace <root>` / `--workspace=<root>` argument followed by a
+/// delimiter. A path that merely starts with `root` (such as `/x/brand-2` for `/x/brand`) never
+/// matches.
+pub fn settings_agent_has_root_token(text: str, root: str) -> bool {
+    if root.is_empty() || text.is_empty() { return false }
+    if text.contains("\"$root\"") || text.contains("'$root'") { return true }
+    let needles: Vec<str> = ["--workspace $root", "--workspace=$root"]
+    let ni = 0u64
+    while ni < needles.len() {
+        let needle = needles[ni].clone()
+        ni += 1u64
+        let nlen = needle.len()
+        if nlen == 0u64 || text.len() < nlen { continue }
+        let last = text.len() - nlen + 1u64
+        let at = 0u64
+        while at < last {
+            let found = try {
+                std.text.find(text[at..text.len()], needle)?
+            } catch {
+                NotFound { .. } => text.len() + 1u64
+            }
+            if found > text.len() { break }
+            let pos = at + found + nlen
+            if pos >= text.len() { return true }
+            let b = text.byte(pos)
+            // Whitespace, quote, comma, bracket or closing brace ends the argument/token.
+            if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 34u8 || b == 39u8 ||
+                b == 44u8 || b == 93u8 || b == 125u8 {
+                return true
+            }
+            at = at + found + 1u64
+        }
+    }
+    false
+}
+
+/// Whether the workspace at `root` is registered with the agent's own chat. Compares resolved
+/// roots so a symlinked/aliased root does not look unconnected on every launch, and matches the
+/// exact registered root token (never a path prefix).
+pub fn settings_agent_connected(root: str, agent: str) -> bool
+    needs { std.sys.Fs, cutfac.desktop.DesktopHost } {
+    if root.is_empty() || !root.starts_with("/") { return false }
+    let canonical = settings_agent_canonical_root(root)
+    if !cutfac.core.is_workspace_root(canonical.clone()) { return false }
+    let ws = try {
+        cutfac.core.open_workspace(canonical.clone())?
+    } catch {
+        err => { let _ = err; return false }
+    }
+    let ws_canonical = settings_agent_canonical_root(ws.root.clone())
+    if ws_canonical != canonical { return false }
+    if agent == "codex" {
+        let home = cutfac.desktop.account_home()
+        if !home.starts_with("/") || home.is_empty() { return false }
+        let text = try {
+            std.sys.Fs.read_text("$home/.codex/config.toml")?
+        } catch {
+            err => { let _ = err; return false }
+        }
+        return text.contains("cutfac") &&
+            (settings_agent_has_root_token(text.clone(), canonical.clone()) ||
+             settings_agent_has_root_token(text, root))
+    }
+    let file = match agent {
+        "claude" => ".mcp.json"
+        "opencode" => "opencode.json"
+        "antigravity" => ".agents/mcp_config.json"
+        _ => return false
+    }
+    let text = try {
+        ws.read_text(file)?
+    } catch {
+        err => { let _ = err; return false }
+    }
+    text.contains("cutfac") && text.contains("--workspace") &&
+        (settings_agent_has_root_token(text.clone(), canonical) ||
+         settings_agent_has_root_token(text, root))
+}
+
+fn settings_ws(profile_dir: str) -> cutfac.core.Workspace {
+    cutfac.core.Workspace {
+        root: "$profile_dir/settings"
+        config: cutfac.core.WorkspaceConfig { name: "Cutfac" }
+    }
+}
+
+priv fn settings_ws_ready(profile_dir: str) -> Option<cutfac.core.Workspace> needs { std.sys.Fs } {
+    if profile_dir.is_empty() || !profile_dir.starts_with("/") { return .None }
+    let home = cutfac.core.Workspace {
+        root: profile_dir.clone()
+        config: cutfac.core.WorkspaceConfig { name: "Cutfac" }
+    }
+    let ok: bool = try {
+        if !home.exists("settings")? {
+            home.mkdir("settings")?
+        }
+        true
+    } catch {
+        err => { let _ = err; false }
+    }
+    if !ok { return .None }
+    .Some(settings_ws(profile_dir))
+}
+
+pub fn settings_agent_default_mode(agent: str) -> str {
+    if agent == "opencode" { "edit" } else { "follow" }
+}
+
+/// Readiness of one agent CLI, from the trusted program path and a single `--version` probe.
+pub fn settings_agent_readiness_one(agent: str) -> cutfac.core.AgentReadiness
+    needs { std.sys.Fs, std.sys.Process, cutfac.desktop.DesktopHost } {
+    let .Some(an) = cutfac.core.parse_agent_name(agent.clone()) else {
+        return cutfac.core.AgentReadiness { agent: agent.clone(), state: "missing", version: "", fix: "" }
+    }
+    let program = settings_agent_program(agent.clone())
+    if program.is_empty() {
+        return cutfac.core.AgentReadiness { agent: agent.clone(), state: "missing", version: "", fix: "" }
+    }
+    cutfac.core.check_agent_program(an, program)
+}
+
+/// Readiness of the four agent CLIs, without any workspace (the onboarding agent step).
+pub fn settings_agents_readiness() -> Vec<cutfac.core.AgentReadiness>
+    needs { std.sys.Fs, std.sys.Process, cutfac.desktop.DesktopHost } {
+    let out: Vec<cutfac.core.AgentReadiness> = []
+    for id in settings_agent_ids() {
+        out.push(settings_agent_readiness_one(id.clone()))
+    }
+    out
+}
+
+/// The stored permission mode for `agent`, read without creating any folder.
+pub fn settings_agent_mode(profile_dir: str, agent: str) -> str needs { std.sys.Fs } {
+    if profile_dir.is_empty() || !profile_dir.starts_with("/") {
+        return settings_agent_default_mode(agent)
+    }
+    let .Some(an) = cutfac.core.parse_agent_name(agent.clone()) else {
+        return settings_agent_default_mode(agent)
+    }
+    let mode = try {
+        cutfac.core.agent_permission(settings_ws(profile_dir), an)?
+    } catch {
+        err => { let _ = err; return settings_agent_default_mode(agent) }
+    }
+    mode
+}
+
+/// The modes the agent offers, in the order the picker cycles through them.
+pub fn settings_agent_modes(agent: str) -> Vec<str> {
+    match agent {
+        "opencode" => ["edit", "full"]
+        "antigravity" => ["follow", "edit", "auto"]
+        _ => ["follow", "edit", "auto", "full"]
+    }
+}
+
+pub fn settings_agent_mode_label(ko: bool, mode: str) -> str {
+    match mode {
+        "follow" => tr(ko, "Follow my settings", "설정 따르기")
+        "edit" => "Cutfac · Standard"
+        "auto" => "Cutfac · Auto"
+        _ => tr(ko, "Cutfac · Full access", "Cutfac · 전체 권한")
+    }
+}
+
+/// The sentence under the permission picker, as the original app's permission card explains it.
+pub fn settings_agent_permission_hint(ko: bool, agent: str, mode: str) -> str {
+    let name = settings_agent_name(ko, agent.clone())
+    if agent == "antigravity" {
+        let scope = tr(
+            ko,
+            "Cutfac doesn’t sandbox Antigravity. Its own settings and permission rules still apply, and native tools, plugins, hooks and MCP servers can run with your account’s access.",
+            "컷팩은 Antigravity를 샌드박스하지 않아요. 자체 설정과 권한 규칙이 그대로 적용되고 네이티브 도구, 플러그인, 훅, MCP 서버가 계정 권한으로 실행될 수 있어요.",
+        )
+        return match mode {
+            "follow" => tr(
+                ko,
+                "Runs follow your Antigravity settings. Cutfac cannot read what Antigravity is set to. $scope",
+                "실행은 Antigravity 설정을 따릅니다. 컷팩은 Antigravity 설정을 읽을 수 없어요. $scope",
+            )
+            "edit" => tr(
+                ko,
+                "Cutfac asks Antigravity to accept file edits without prompting. Other actions may still need your approval. $scope",
+                "컷팩은 Antigravity에 파일 편집을 묻지 않고 허용해 달라고 요청해요. 다른 작업은 승인이 필요할 수 있어요. $scope",
+            )
+            _ => tr(
+                ko,
+                "Antigravity can approve actions automatically, even outside this workspace. It may still ask you to confirm some actions. $scope",
+                "Antigravity가 이 작업공간 밖의 작업도 자동으로 승인할 수 있어요. 일부 작업은 확인을 물을 수 있어요. $scope",
+            )
+        }
+    }
+    match mode {
+        "follow" => tr(
+            ko,
+            "Following your $name settings. Runs edit files in this workspace. For anything more, $name reviews on its own right now, so it won't ask you here.",
+            "$name 설정을 따릅니다. 이 작업공간의 파일을 편집하고, 그 밖의 일은 지금은 $name가 스스로 검토하며 여기서 묻지 않습니다.",
+        )
+        "edit" => tr(
+            ko,
+            "Runs edit files in this workspace and use Cutfac's tools, and ask you here before anything more.",
+            "이 작업공간의 파일을 편집하고 컷팩의 도구를 쓰며, 그 밖의 일은 여기서 먼저 물어봅니다.",
+        )
+        "auto" => tr(
+            ko,
+            "Runs edit files in this workspace. For anything more, $name reviews on its own right now, so it won't ask you here.",
+            "이 작업공간의 파일을 편집하고, 그 밖의 일은 지금은 $name가 스스로 검토하며 여기서 묻지 않습니다.",
+        )
+        _ => tr(
+            ko,
+            "Runs can do anything on this computer without asking, such as run any command or change any file.",
+            "실행은 묻지 않고 이 컴퓨터의 무엇이든 할 수 있어요. 명령 실행이나 파일 변경도 포함됩니다.",
+        ),
+    }
+}
+
+fn settings_agent_status_line(ko: bool, agent: str, info: AgentInfo) -> str {
+    if info.connected {
+        return tr(
+            ko,
+            "Connected. Its own chat can use Cutfac's tools too.",
+            "연결됐어요. 에이전트 자체 채팅에서도 컷팩의 도구를 쓸 수 있어요.",
+        )
+    }
+    if info.installed {
+        return tr(
+            ko,
+            "Found on this computer. Connect it to use Cutfac from its own chat too.",
+            "이 컴퓨터에서 찾았어요. 연결하면 에이전트 자체 채팅에서도 컷팩을 쓸 수 있어요.",
+        )
+    }
+    let _ = agent
+    tr(ko, "Not installed on this computer.", "이 컴퓨터에 설치되어 있지 않아요.")
+}
+
+priv fn settings_agent_outdated_line(ko: bool, agent: str, version: str) -> str {
+    let name = settings_agent_name(ko, agent.clone())
+    let minimum = settings_agent_minimum(agent)
+    tr(
+        ko,
+        "You have $name $version. Cutfac supports $minimum or later.",
+        "$name $version 버전이 설치되어 있어요. 컷팩은 $minimum 이상을 지원해요.",
+    )
+}
+
+pub fn settings_agent_copy(it: AgentInfo) -> AgentInfo {
+    AgentInfo {
+        agent: it.agent.clone()
+        state: it.state.clone()
+        version: it.version.clone()
+        installed: it.installed
+        connected: it.connected
+        mode: it.mode.clone()
+    }
+}
+
+pub fn settings_agents_find(s: StudioState, agent: str) -> Option<AgentInfo> {
+    let i: u64 = 0
+    while i < s.platform.agents.items.len() {
+        if s.platform.agents.items[i].agent == agent {
+            return .Some(settings_agent_copy(s.platform.agents.items[i]))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Load the agents state from an already-probed readiness list (avoids probing twice).
+pub fn settings_agents_reload_with(
+    ws_root: str,
+    profile_dir: str,
+    readiness: Vec<cutfac.core.AgentReadiness>,
+    mut st: AgentsState,
+) needs { std.sys.Fs, cutfac.desktop.DesktopHost } {
+    let items: Vec<AgentInfo> = []
+    for r in readiness {
+        let agent = r.agent.clone()
+        let info = AgentInfo {
+            agent: agent.clone()
+            state: r.state.clone()
+            version: r.version.clone()
+            installed: r.state != "missing"
+            connected: r.state != "missing" && settings_agent_connected(ws_root, agent.clone())
+            mode: settings_agent_mode(profile_dir, agent.clone())
+        }
+        items.push(move info)
+    }
+    st.items = move items
+    st.loaded = true
+    st.root = ws_root.clone()
+    st.readiness = readiness.clone()
+    st.error = ""
+    st.busy = ""
+    st.perm_error = ""
+    st.perm_open = ""
+}
+
+/// Probe all four agents and load their permission modes into `st`.
+pub fn settings_agents_reload(ws_root: str, profile_dir: str, mut st: AgentsState)
+    needs { std.sys.Fs, std.sys.Process, cutfac.desktop.DesktopHost } {
+    let readiness = settings_agents_readiness()
+    settings_agents_reload_with(ws_root, profile_dir, readiness, mut st)
+}
+
+/// Re-evaluate cached readiness: an agent cached as "missing" whose candidate program now exists
+/// (`programs[i]` non-empty) is probed with `--version`, so agents installed mid-session show up.
+/// Every other cached entry is kept as is and nothing is spawned when no candidate exists.
+pub fn settings_agents_refresh_readiness(
+    cached: Vec<cutfac.core.AgentReadiness>,
+    programs: Vec<str>,
+) -> Vec<cutfac.core.AgentReadiness> needs { std.sys.Process } {
+    let out: Vec<cutfac.core.AgentReadiness> = []
+    let i = 0u64
+    while i < cached.len() {
+        let r = cached[i].clone()
+        let prog = if i < programs.len() { programs[i].clone() } else { "" }
+        if r.state == "missing" && !prog.is_empty() {
+            let .Some(an) = cutfac.core.parse_agent_name(r.agent.clone()) else {
+                out.push(r)
+                i += 1u64
+                continue
+            }
+            out.push(cutfac.core.check_agent_program(an, prog))
+        } else {
+            out.push(r)
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Refresh for Settings: probes the four CLIs only when nothing is cached for this workspace;
+/// otherwise reuses the cached readiness, re-checking only agents cached as missing whose
+/// candidate program now exists (candidate-path stat first, `--version` only when it does). It
+/// also re-reads connected flags and permissions.
+pub fn settings_agents_refresh(ws_root: str, profile_dir: str, mut st: AgentsState)
+    needs { std.sys.Fs, std.sys.Process, cutfac.desktop.DesktopHost } {
+    if st.loaded && st.root == ws_root && st.readiness.len() == 4u64 {
+        let cached = st.readiness.clone()
+        let programs: Vec<str> = []
+        for r in cached {
+            if r.state == "missing" {
+                // Cheap candidate-path existence check only (no process spawned here).
+                programs.push(settings_agent_program(r.agent.clone()))
+            } else {
+                programs.push("")
+            }
+        }
+        let readiness = settings_agents_refresh_readiness(cached.clone(), programs)
+        settings_agents_reload_with(ws_root, profile_dir, readiness, mut st)
+    } else {
+        settings_agents_reload(ws_root, profile_dir, mut st)
+    }
+}
+
+/// Re-probe only `agent` (after a Connect) and keep the other three cached readiness entries.
+pub fn settings_agents_update_agent(ws_root: str, profile_dir: str, agent: str, mut st: AgentsState)
+    needs { std.sys.Fs, std.sys.Process, cutfac.desktop.DesktopHost } {
+    let one = settings_agent_readiness_one(agent.clone())
+    let readiness: Vec<cutfac.core.AgentReadiness> = []
+    let replaced = false
+    if st.loaded && st.root == ws_root && st.readiness.len() == 4u64 {
+        for r in st.readiness {
+            if r.agent == agent {
+                readiness.push(one.clone())
+                replaced = true
+            } else {
+                readiness.push(r.clone())
+            }
+        }
+    }
+    if !replaced { readiness.push(one) }
+    settings_agents_reload_with(ws_root, profile_dir, readiness, mut st)
+}
+
+/// Connect the workspace to `agent`'s own chat. Returns `(ok, detail)`.
+pub fn settings_agent_connect(ws_root: str, profile_dir: str, agent: str, cli_bin: str) -> (bool, str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopHost } {
+    if ws_root.is_empty() || !ws_root.starts_with("/") {
+        return (false, "No workspace is open.")
+    }
+    // The workspace must be this exact root: never let open_workspace search upward into a parent
+    // workspace and write the agent config there.
+    if !cutfac.core.is_workspace_root(ws_root.clone()) {
+        return (false, "Not a workspace root.")
+    }
+    let ws = try {
+        cutfac.core.open_workspace(ws_root.clone())?
+    } catch {
+        err => { let _ = err; return (false, "Could not open this workspace.") }
+    }
+    if settings_agent_canonical_root(ws.root.clone()) != settings_agent_canonical_root(ws_root.clone()) {
+        return (false, "Not a workspace root.")
+    }
+    let .Some(an) = cutfac.core.parse_agent_name(agent.clone()) else {
+        return (false, "Unknown agent.")
+    }
+    let bin = if cli_bin.is_empty() { "cutfac" } else { cli_bin.clone() }
+    if agent == "codex" {
+        let .Some(settings) = settings_ws_ready(profile_dir.clone()) else {
+            return (false, "The desktop settings folder is not available.")
+        }
+        let program = settings_agent_program(agent.clone())
+        if program.is_empty() { return (false, "codex CLI not found") }
+        let r = try {
+            cutfac.core.connect_codex(ws, bin, program, settings)?
+        } catch {
+            err => { let _ = err; return (false, "Could not change Codex's config.") }
+        }
+        return (r.ok, r.detail.clone())
+    }
+    let r = try {
+        cutfac.core.connect_workspace_agent(ws, bin, an)?
+    } catch {
+        err => { let _ = err; return (false, "Could not change the agent's config.") }
+    }
+    (r.ok, r.detail.clone())
+}
+
+/// Store the explicitly chosen permission `mode` for `agent`. Returns `""` on success.
+pub fn settings_agent_set_permission(profile_dir: str, agent: str, mode: str) -> str
+    needs { std.sys.Fs } {
+    let .Some(an) = cutfac.core.parse_agent_name(agent.clone()) else {
+        return "Unknown agent."
+    }
+    let modes = settings_agent_modes(agent.clone())
+    if !modes.contains(mode.clone()) {
+        return "Unknown permission mode."
+    }
+    let .Some(settings) = settings_ws_ready(profile_dir.clone()) else {
+        return "The desktop settings folder is not available."
+    }
+    let stored = if agent == "antigravity" && mode == "auto" { "full" } else { mode.clone() }
+    let failed: bool = try {
+        cutfac.core.set_agent_permission(settings, an, stored)?
+        false
+    } catch {
+        err => { let _ = err; true }
+    }
+    if failed { "Could not save the permission choice." } else { "" }
+}
+
+// ---------------------------------------------------------------------------
+// Wrapped text and card drawing (ref 12)
+// ---------------------------------------------------------------------------
+
+/// Split `text` into lines that fit `max_w` under `font`, one word at a time.
+pub fn settings_wrap_lines<Msg>(mut v: ui.View<Msg>, text: str, font: ui.Font, max_w: f32) -> Vec<str> {
+    let out: Vec<str> = []
+    if text.is_empty() { return out }
+    let words = text.split(" ")
+    let line = ""
+    let i: u64 = 0
+    while i < words.len() {
+        let w = words[i].clone()
+        i += 1u64
+        if w.is_empty() { continue }
+        if line.is_empty() {
+            line = w.clone()
+        } else {
+            let cand = "$line $w"
+            if v.measure_text(cand.clone(), font) <= max_w {
+                line = move cand
+            } else {
+                out.push(line.clone())
+                line = w.clone()
+            }
+        }
+    }
+    if !line.is_empty() { out.push(line.clone()) }
+    out
+}
+
+priv fn sa_lines(mut v: ui.View<StudioMsg>, key: str, text: str, size: f32, weight: u16, pitch: f32, color: ui.Color, max_w: f32) -> f32 {
+    let font = th_font(size, weight)
+    let lines = settings_wrap_lines(mut v, text, font, max_w)
+    let st = v.style(ui.Style { font, color: .Some(color) })
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 0.0 }, |mut v| {
+        for ln in lines {
+            v.text_box("line", ln.clone(), .Fill, .Fixed { pt: pitch }, st)
+        }
+    })
+    let n = if lines.len() == 0u64 { 1u64 } else { lines.len() }
+    n.to_f32() * pitch
+}
+
+priv fn sa_card_style(mut v: ui.View<StudioMsg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(th_card())
+        border_w: 1.0
+        border: .Some(th_over(th_card(), 0xFAFAFA, 0.10))
+        radius: 10.0
+        pad: ui.Insets { left: 16.0, top: 4.0, right: 16.0, bottom: 4.0 }
+        shadow_blur: 2.0
+        shadow_dy: 1.0
+        shadow_alpha: 0.10
+    })
+}
+
+priv fn th_popover_muted() -> ui.Color {
+    th_muted()
+}
+
+priv fn sa_rule(mut v: ui.View<StudioMsg>, key: str) {
+    let st = v.style(ui.Style { bg: .Some(th_over(th_card(), 0xFFFFFF, 0.08)) })
+    v.col("$key-wrap", ui.Box {
+        w: .Fill, h: .Fixed { pt: 1.0 }, gap: 0.0,
+        pad: ui.Insets { left: 1.0, top: 0.0, right: 1.0, bottom: 0.0 }
+    }, |mut v| {
+        v.rect(key, ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st })
+    })
+    v.decorative()
+}
+
+priv fn sa_badge(mut v: ui.View<StudioMsg>, key: str, label: str, connected: bool) {
+    let bg = if connected { th_muted() } else { th_over(th_card(), 0xFAFAFA, 0.0) }
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        border_w: 1.0
+        border: .Some(if connected { ui.Color.clear() } else { th_over(th_card(), 0xFFFFFF, 0.08) })
+        radius: 8.0
+        pad: ui.Insets { left: 9.0, top: 3.0, right: 9.0, bottom: 3.0 }
+    })
+    let ink = if connected { th_fg() } else { th_muted_fg() }
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 20.0 }, gap: 4.0, align: .Center, style: st }, |mut v| {
+        if connected {
+            th_icon(mut v, "check", "check", 12.0, ink)
+        }
+        th_text(mut v, "label", label.clone(), 12.0, 500u16, ink)
+    })
+}
+
+priv fn sa_perm_select(
+    s: StudioState,
+    mut v: ui.View<StudioMsg>,
+    key: str,
+    agent: str,
+    value: str,
+    current: str,
+) {
+    let ko = s.ko
+    let font = th_font(13.0, 400u16)
+    let text_w = ui.nonneg_f32(v.measure_text(value.clone(), font))
+    let w = text_w + 51.0
+    let open = s.platform.agents.perm_open == agent
+    let modes = settings_agent_modes(agent.clone())
+    // Menu is at least the trigger width and wide enough for its longest label + check column.
+    let menu_w = w
+    let mi = 0u64
+    while mi < modes.len() {
+        let mw = ui.nonneg_f32(v.measure_text(settings_agent_mode_label(ko, modes[mi].clone()), font)) + 56.0
+        if mw > menu_w { menu_w = mw }
+        mi += 1u64
+    }
+    let trigger_st = v.style(ui.Style {
+        bg: .Some(th_over(th_card(), 0xFFFFFF, 0.06))
+        hover_bg: .Some(th_over(th_card(), 0xFFFFFF, 0.10))
+        border_w: 1.0
+        border: .Some(ui.Color.clear())
+        radius: 8.0
+        pad: ui.Insets { left: 12.0, top: 0.0, right: 8.0, bottom: 0.0 }
+        focus_for: v.scope_id().child(key)
+    })
+    let value_st = v.style(ui.Style { font, color: .Some(th_fg()) })
+    v.col(key, ui.Box { w: .Fixed { pt: menu_w }, h: .Hug, gap: 4.0, align: .End }, |mut v| {
+        v.row("trigger", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 28.0 }, gap: 4.0, align: .Center, style: trigger_st }, |mut v| {
+            v.text_box("value", value.clone(), .Fixed { pt: text_w }, .Fixed { pt: 18.0 }, value_st)
+            th_icon(mut v, "chev", "chevron-down", 16.0, th_muted_fg())
+        })
+        v.on_click(StudioMsg.Platform(.AgentPermissionMenu(agent.clone())))
+        let desc = tr(ko, "Permissions: $value", "권한: $value")
+        if open {
+            v.describe(ui.EXPANDED | ui.SELECTABLE, desc)
+        } else {
+            v.describe(ui.SELECTABLE, desc)
+        }
+        if open {
+            let menu_st = v.style(ui.Style {
+                bg: .Some(th_popover())
+                border_w: 1.0
+                border: .Some(th_over(th_popover(), 0xFAFAFA, 0.10))
+                radius: 8.0
+                pad: ui.Insets.all(4.0)
+                shadow_blur: 2.0
+                shadow_dy: 1.0
+                shadow_alpha: 0.10
+            })
+            v.col("menu", ui.Box { w: .Fixed { pt: menu_w }, h: .Hug, gap: 2.0, style: menu_st }, |mut v| {
+                let i = 0u64
+                while i < modes.len() {
+                    let mode = modes[i].clone()
+                    let label = settings_agent_mode_label(ko, mode.clone())
+                    let is_sel = mode == current
+                    let key_ix = i
+                    let id = v.scope_id().child("opt-$key_ix")
+                    let rs = v.style(ui.Style {
+                        bg: .Some(th_over(th_popover(), 0x2A2A2A, 0.0))
+                        hover_bg: .Some(th_popover_muted())
+                        radius: 6.0
+                        pad: ui.Insets { left: 8.0, top: 6.0, right: 8.0, bottom: 6.0 }
+                        focus_for: id
+                    })
+                    v.row("opt-$key_ix", ui.Box {
+                        w: .Fill, h: .Fixed { pt: 30.0 }, gap: 8.0, align: .Center,
+                        justify: .SpaceBetween, style: rs
+                    }, |mut v| {
+                        th_text(mut v, "label", label.clone(), 13.0, 400u16, th_fg())
+                        if is_sel {
+                            th_icon(mut v, "check", "check", 16.0, th_fg())
+                        }
+                    })
+                    v.on_click(StudioMsg.Platform(.AgentPermissionSet(agent.clone(), mode.clone())))
+                    if is_sel {
+                        v.describe(ui.SELECTABLE | ui.SELECTED, label)
+                    } else {
+                        v.describe(ui.SELECTABLE, label)
+                    }
+                    i += 1u64
+                }
+            })
+        }
+    })
+}
+
+priv fn sa_agent_item(s: StudioState, mut v: ui.View<StudioMsg>, info: AgentInfo, content_w: f32) {
+    let ko = s.ko
+    let agent = info.agent.clone()
+    let name = settings_agent_name(ko, agent.clone())
+    let cfg_ko = ko
+    let cfg_name = name.clone()
+    let key = "settings-agent-$agent"
+    v.col(key, ui.Box {
+        w: .Fill, h: .Hug, gap: 14.0,
+        pad: ui.Insets { left: 1.0, top: 14.0, right: 1.0, bottom: 14.0 }
+    }, |mut v| {
+        v.row("top", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Start, justify: .SpaceBetween }, |mut v| {
+            let text_w = if content_w > 200.0 { content_w - 110.0 } else { content_w }
+            v.col("content", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
+                th_text(mut v, "title", cfg_name.clone(), 13.0, 500u16, th_fg())
+                let status = settings_agent_status_line(cfg_ko, agent.clone(), info)
+                let status_h = sa_lines(mut v, "description", status, 13.0, 400u16, 18.0, th_muted_fg(), text_w)
+                let _ = status_h
+                if info.state == "outdated" && !info.version.is_empty() {
+                    let outdated = settings_agent_outdated_line(cfg_ko, agent.clone(), info.version.clone())
+                    let _ = sa_lines(mut v, "outdated", outdated, 12.0, 400u16, 16.0, th_muted_fg(), text_w)
+                }
+                if s.platform.agents.outcome_agent == agent {
+                    let ok = s.platform.agents.outcome_ok
+                    let msg = if ok {
+                        s.platform.agents.outcome_text.clone()
+                    } else {
+                        tr(cfg_ko, "Could not connect $cfg_name: ${s.platform.agents.outcome_text}", "$cfg_name에 연결하지 못했어요: ${s.platform.agents.outcome_text}")
+                    }
+                    let color = if ok { th_muted_fg() } else { th_destructive() }
+                    let _ = sa_lines(mut v, "outcome", msg, 12.0, 400u16, 16.0, color, text_w)
+                }
+            })
+            v.col("actions", ui.Box { w: .Hug, h: .Fixed { pt: 32.0 }, justify: .Center }, |mut v| {
+                if info.connected {
+                    v.col("badge-pad", ui.Box { w: .Hug, h: .Hug }, |mut v| {
+                        sa_badge(mut v, "connected", tr(cfg_ko, "Connected", "연결됨"), true)
+                    })
+                } else if info.installed {
+                    let busy = s.platform.agents.busy == agent
+                    let label = if busy {
+                        tr(cfg_ko, "Connecting…", "연결하는 중…")
+                    } else {
+                        tr(cfg_ko, "Connect", "연결")
+                    }
+                    th_button_on(
+                        mut v, "connect", label, "", .Primary, .Md, false, !busy,
+                        StudioMsg.Platform(.AgentConnect(agent.clone())), th_card(),
+                    )
+                } else {
+                    sa_badge(mut v, "missing", tr(cfg_ko, "Not installed", "설치 안 됨"), false)
+                }
+            })
+        })
+        if info.installed {
+            v.col("footer", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+                v.row("perm-row", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, gap: 12.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+                    th_text(mut v, "label", tr(cfg_ko, "Permissions", "권한"), 13.0, 500u16, th_fg())
+                    let value = settings_agent_mode_label(cfg_ko, info.mode.clone())
+                    sa_perm_select(s, mut v, "permissions", agent.clone(), value, info.mode.clone())
+                })
+                let hint = settings_agent_permission_hint(cfg_ko, agent.clone(), info.mode.clone())
+                let _ = sa_lines(mut v, "hint", hint, 12.0, 400u16, 16.0, th_muted_fg(), content_w)
+                if !s.platform.agents.perm_error.is_empty() {
+                    let _ = sa_lines(mut v, "perm-error", s.platform.agents.perm_error.clone(), 12.0, 400u16, 16.0, th_destructive(), content_w)
+                }
+            })
+        }
+    })
+}
+
+/// "Your agents" card of the Settings page: per-agent readiness, connect/update actions and
+/// permission selection. `width` is the card's outer width in points (624 in ref 12).
+pub fn draw_settings_agents(s: StudioState, mut v: ui.View<StudioMsg>, width: f32) {
+    let card_w = if width > 80.0 { width } else { 80.0 }
+    let content_w = if card_w > 34.0 { card_w - 34.0 } else { 4.0 }
+    let card_st = sa_card_style(mut v)
+    if !s.platform.agents.loaded {
+        v.col("settings-agents-card", ui.Box { w: .Fixed { pt: card_w }, h: .Hug, gap: 8.0, style: card_st }, |mut v| {
+            v.spacer("skel-top", .Fill, .Fixed { pt: 12.0 })
+            let skel_st = v.style(ui.Style { bg: .Some(th_muted()), radius: 8.0 })
+            v.rect("skeleton-1", ui.Box { w: .Fill, h: .Fixed { pt: 64.0 }, style: skel_st })
+            v.rect("skeleton-2", ui.Box { w: .Fill, h: .Fixed { pt: 64.0 }, style: skel_st })
+            v.spacer("skel-bottom", .Fill, .Fixed { pt: 12.0 })
+        })
+        v.describe(0u8, tr(s.ko, "Checking your agents…", "에이전트를 확인하는 중…"))
+        return
+    }
+    v.col("settings-agents-card", ui.Box { w: .Fixed { pt: card_w }, h: .Hug, gap: 0.0, style: card_st }, |mut v| {
+        if !s.platform.agents.error.is_empty() {
+            let _ = sa_lines(mut v, "agents-error", s.platform.agents.error.clone(), 13.0, 400u16, 18.0, th_destructive(), content_w)
+        }
+        let i: u64 = 0
+        while i < s.platform.agents.items.len() {
+            if i == 0u64 {
+                v.spacer("sep-top", .Fill, .Fixed { pt: 0.0 })
+            } else {
+                sa_rule(mut v, "agent-sep-$i")
+            }
+            let info = settings_agent_copy(s.platform.agents.items[i])
+            sa_agent_item(s, mut v, info, content_w)
+            i += 1u64
+        }
+    })
+}
+
+/// Opens a workspace the way the original desktop app does: when no agent is connected to it yet,
+/// connect each installed, ready agent whose registration lives in the workspace itself (Claude,
+/// OpenCode, Antigravity) — never the global Codex config. No-op when any agent is already connected.
+pub fn platform_auto_connect_agents(
+    ws: cutfac.core.Workspace,
+    mut s: StudioState,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopHost } {
+    let dir = s.platform.profile.dir.clone()
+    if dir.is_empty() || !dir.starts_with("/") || ws.root.is_empty() { return }
+    // Cheap file check first: when any agent is already connected there is nothing to do and no
+    // CLI is probed at all.
+    for id in settings_agent_ids() {
+        if settings_agent_connected(ws.root, id) { return }
+    }
+    let cli = try {
+        std.sys.Process.self_path()?
+    } catch {
+        err => { let _ = err; "" }
+    }
+    // Reuse the readiness cached by an earlier Settings visit for this same workspace, so launch
+    // with Settings restored probes only once; otherwise probe once here.
+    let readiness = if s.platform.agents.loaded && s.platform.agents.root == ws.root &&
+        s.platform.agents.readiness.len() == 4u64 {
+        s.platform.agents.readiness.clone()
+    } else {
+        settings_agents_readiness()
+    }
+    let _ = settings_agents_auto_connect_with(ws.root, dir, readiness, cli)
+    settings_agents_reload_with(ws.root, s.platform.profile.dir, readiness, mut s.platform.agents)
+}
+
+/// The auto-connect decision with the readiness list injected (so tests can use fake agents).
+/// Returns the agents it connected, in order. No-op when ANY agent is already connected to the
+/// workspace; never connects Codex because its registration is the user's global config.
+pub fn settings_agents_auto_connect_with(
+    ws_root: str,
+    profile_dir: str,
+    readiness: Vec<cutfac.core.AgentReadiness>,
+    cli_bin: str,
+) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopHost } {
+    let done: Vec<str> = []
+    if ws_root.is_empty() || profile_dir.is_empty() { return done }
+    for id in settings_agent_ids() {
+        if settings_agent_connected(ws_root, id) { return done }
+    }
+    for r in readiness {
+        if r.state == "ready" && r.agent != "codex" {
+            let (ok, _detail) = settings_agent_connect(ws_root, profile_dir, r.agent.clone(), cli_bin)
+            if ok { done.push(r.agent.clone()) }
+        }
+    }
+    done
+}
+
+// ---------------------------------------------------------------------------
+// Settings → "Sharing with the Cutfac team" (error reports card, original error-reports.tsx)
+// ---------------------------------------------------------------------------
+
+priv fn sa_switch(mut v: ui.View<StudioMsg>, key: str, checked: bool, move msg: StudioMsg) {
+    let id = v.scope_id().child(key)
+    let track_st = v.style(ui.Style {
+        bg: .Some(if checked { th_brand() } else { th_over(th_card(), 0xFAFAFA, 0.16) })
+        hover_bg: .Some(if checked { th_brand_hover() } else { th_over(th_card(), 0xFAFAFA, 0.24) })
+        corners: ui.CornerShape.Capsule
+        pad: ui.Insets.all(2.0)
+        focus_for: id
+    })
+    v.row(key, ui.Box {
+        w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 18.0 }, gap: 0.0, align: .Center,
+        justify: if checked { .End } else { .Start }, style: track_st
+    }, |mut v| {
+        let knob_st = v.style(ui.Style {
+            bg: .Some(if checked { th_fg() } else { th_muted_fg() })
+            corners: ui.CornerShape.Circle
+        })
+        v.rect("knob", ui.Box { w: .Fixed { pt: 14.0 }, h: .Fixed { pt: 14.0 }, style: knob_st })
+        v.decorative()
+    })
+    v.on_click(move msg)
+    v.describe_switch(checked)
+}
+
+priv fn sa_privacy_switch_row(
+    mut v: ui.View<StudioMsg>,
+    key: str,
+    title: str,
+    desc: str,
+    checked: bool,
+    text_w: f32,
+    move msg: StudioMsg,
+) {
+    v.col(key, ui.Box {
+        w: .Fill, h: .Hug, gap: 0.0,
+        pad: ui.Insets { left: 1.0, top: 14.0, right: 1.0, bottom: 14.0 }
+    }, |mut v| {
+        v.row("row", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+            v.col("content", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
+                th_text(mut v, "title", title, 13.0, 500u16, th_fg())
+                let _ = sa_lines(mut v, "description", desc, 13.0, 400u16, 18.0, th_muted_fg(), text_w)
+            })
+            sa_switch(mut v, "switch", checked, msg)
+        })
+    })
+}
+
+/// "Privacy & sharing" section of the Settings page: heading + card with the two sharing switches,
+/// the installation ID and its renewal, matching the original error-reports card.
+pub fn draw_settings_privacy(s: StudioState, mut v: ui.View<StudioMsg>, width: f32) {
+    if !s.platform.privacy_loaded || !s.platform.sharing.available { return }
+    let ko = s.ko
+    let card_w = if width > 80.0 { width } else { 80.0 }
+    let content_w = if card_w > 34.0 { card_w - 34.0 } else { 4.0 }
+    let text_w = if content_w > 44.0 { content_w - 44.0 } else { 4.0 }
+    let card_st = sa_card_style(mut v)
+    let dirty = s.platform.share_errors != s.platform.sharing.error_reports ||
+        s.platform.share_stats != s.platform.sharing.usage_stats
+    v.col("settings-privacy-section", ui.Box { w: .Fixed { pt: card_w }, h: .Hug, gap: 0.0 }, |mut v| {
+        v.col("settings-privacy-head", ui.Box {
+            w: .Fill, h: .Hug, gap: 2.0,
+            pad: ui.Insets { left: 4.0, top: 0.0, right: 4.0, bottom: 0.0 }
+        }, |mut v| {
+            th_text(
+                mut v, "title",
+                tr(ko, "Sharing with the Cutfac team", "컷팩 팀과 공유"),
+                13.0, 500u16, th_fg(),
+            )
+            let _ = sa_lines(
+                mut v, "description",
+                tr(
+                    ko,
+                    "Never a video, a prompt, a chat, a file's contents, a path or a key. Each goes only while it is on.",
+                    "영상, 프롬프트, 대화, 파일 내용, 경로, 키는 보내지 않아요. 켜 둔 것만 보내요.",
+                ),
+                13.0, 400u16, 18.0, th_muted_fg(), if card_w > 8.0 { card_w - 8.0 } else { 4.0 },
+            )
+        })
+        v.spacer("settings-privacy-head-gap", .Fill, .Fixed { pt: 8.0 })
+        v.col("settings-privacy-card", ui.Box { w: .Fixed { pt: card_w }, h: .Hug, gap: 0.0, style: card_st }, |mut v| {
+            let errors_on = s.platform.share_errors is .Some(true)
+            sa_privacy_switch_row(
+                mut v, "privacy-error-reports",
+                tr(ko, "Send error reports", "오류 보고 보내기"),
+                tr(ko, "What failed and where, as it happens.", "무엇이 어디서 실패했는지 그때그때 보내요."),
+                errors_on, text_w, StudioMsg.Platform(.ShareErrors(!errors_on)),
+            )
+            let stats_on = s.platform.share_stats is .Some(true)
+            sa_rule(mut v, "privacy-sep-stats")
+            sa_privacy_switch_row(
+                mut v, "privacy-usage-stats",
+                tr(ko, "Send usage statistics", "사용 통계 보내기"),
+                tr(ko, "Which parts get used, such as videos made, edits asked for and versions kept.", "만든 영상, 요청한 수정, 고른 버전처럼 어떤 기능을 몇 번 쓰는지만 보내요."),
+                stats_on, text_w, StudioMsg.Platform(.ShareStats(!stats_on)),
+            )
+            if s.platform.sharing.install_id is .Some(install_id) {
+                sa_rule(mut v, "privacy-sep-install")
+                v.col("privacy-install-id", ui.Box {
+                    w: .Fill, h: .Hug, gap: 0.0,
+                    pad: ui.Insets { left: 1.0, top: 14.0, right: 1.0, bottom: 14.0 }
+                }, |mut v| {
+                    v.row("row", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+                        v.col("content", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
+                            th_text(mut v, "title", tr(ko, "Install ID", "설치 ID"), 13.0, 500u16, th_fg())
+                            let mono = ui.Font.sized(12.0, ui.FACE_MONO)
+                            let lines = settings_wrap_lines(mut v, install_id.clone(), mono, text_w)
+                            let id_st = v.style(ui.Style { font: mono, color: .Some(th_muted_fg()) })
+                            v.col("value", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }, |mut v| {
+                                for ln in lines {
+                                    v.text_box("line", ln.clone(), .Fill, .Fixed { pt: 16.0 }, id_st)
+                                }
+                            })
+                            let _ = sa_lines(
+                                mut v, "description",
+                                tr(
+                                    ko,
+                                    "Matches your reports with feedback you send. A new one leaves earlier reports unmatched.",
+                                    "보내 주신 피드백과 오류 보고를 이어 보는 데 써요. 새로 만들면 이전 보고와는 이어지지 않아요.",
+                                ),
+                                13.0, 400u16, 18.0, th_muted_fg(), text_w,
+                            )
+                        })
+                        th_button_on(
+                            mut v, "privacy-new-id", tr(ko, "New ID", "새로 만들기"), "", .Outline, .Sm, false, true,
+                            StudioMsg.Platform(.RenewInstallId), th_card(),
+                        )
+                    })
+                })
+            }
+            if dirty {
+                sa_rule(mut v, "privacy-sep-save")
+                v.row("privacy-save-row", ui.Box {
+                    w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .End,
+                    pad: ui.Insets { left: 1.0, top: 12.0, right: 1.0, bottom: 12.0 }
+                }, |mut v| {
+                    th_button_on(
+                        mut v, "privacy-save", tr(ko, "Save choices", "선택 저장"), "", .Primary, .Sm, false, true,
+                        StudioMsg.Platform(.SaveSharing), th_card(),
+                    )
+                })
+            }
+        })
+        if !s.platform.error_text.is_empty() {
+            v.spacer("privacy-error-gap", .Fill, .Fixed { pt: 8.0 })
+            let _ = sa_lines(mut v, "privacy-error", s.platform.error_text.clone(), 13.0, 400u16, 18.0, th_destructive(), card_w)
+        }
+        if !s.platform.notice.is_empty() {
+            v.spacer("privacy-notice-gap", .Fill, .Fixed { pt: 8.0 })
+            let _ = sa_lines(mut v, "privacy-notice", s.platform.notice.clone(), 13.0, 400u16, 18.0, th_muted_fg(), card_w)
+        }
+        if s.platform.confirm == "renew_id" {
+            v.spacer("privacy-confirm-gap", .Fill, .Fixed { pt: 8.0 })
+            let confirm_st = v.style(ui.Style {
+                bg: .Some(th_over(th_card(), 0x2A2A2A, 0.50))
+                radius: 8.0
+                pad: ui.Insets.all(13.0)
+            })
+            v.col("privacy-confirm", ui.Box { w: .Fill, h: .Hug, gap: 12.0, style: confirm_st }, |mut v| {
+                let _ = sa_lines(mut v, "privacy-confirm-text", platform_confirm_text(s), 13.0, 400u16, 18.0, th_fg(), card_w - 28.0)
+                v.row("privacy-confirm-actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .End }, |mut v| {
+                    th_button_on(mut v, "privacy-confirm-cancel", tr(ko, "Cancel", "취소"), "", .Outline, .Sm, false, true, StudioMsg.Platform(.Cancel), th_card())
+                    th_button_on(mut v, "privacy-confirm-yes", tr(ko, "Confirm", "확인"), "", .Primary, .Sm, false, true, StudioMsg.Platform(.Confirm), th_card())
+                })
+            })
+        }
+    })
+}

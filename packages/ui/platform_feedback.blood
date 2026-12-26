@@ -7,7 +7,10 @@ pub struct StudioFeedback {
     pub message: str = ""
     pub email: str = ""
     pub logs: bool = false
+    message_focus: bool = false
     preview: str = ""
+    logs_loaded: bool = false
+    show_preview: bool = false
     serial: u64 = 0
     review: Option<DesktopJob> = .None
 }
@@ -25,6 +28,25 @@ pub fn open_studio_feedback(mut s: StudioState, via: str, message: str) {
     s.platform.feedback = StudioFeedback { via: via.clone(), message: message.clone() }
 }
 
+/// Fallback reader for isolated non-release runs (`--user-data-dir` makes `account_home()` empty,
+/// so the standard log folder is unreachable): only `<data>/Logs`, never the data root itself.
+/// Release builds never read this fallback.
+pub fn platform_recent_logs_in(data: str, home: str, now_ms: u64) -> str
+    needs { std.sys.Fs, cutfac.desktop.DesktopHost } {
+    if cutfac.desktop.is_release() { return "" }
+    if data.is_empty() || !data.starts_with("/") || data == "/dev/null/cutfac" { return "" }
+    cutfac.desktop.logs_recent_in("$data/Logs", home, now_ms)
+}
+
+/// The recent log the feedback dialog offers, read through the same canonical, bounded reader as
+/// the desktop's own.
+priv fn platform_recent_logs() -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopHost } {
+    let text = cutfac.desktop.recent_logs()
+    if !text.is_empty() { return text }
+    platform_recent_logs_in(cutfac.desktop.desktop_data(), cutfac.desktop.account_home(), cutfac.desktop.logs_now_ms())
+}
+
 priv fn platform_edit_feedback(mut s: StudioState) -> bool {
     if !s.platform.open || s.platform.section != .Feedback || s.platform.feedback.serial != 0 { return false }
     platform_clear_messages(mut s)
@@ -36,16 +58,14 @@ priv fn platform_edit_feedback(mut s: StudioState) -> bool {
 priv fn platform_feedback_logs(mut s: StudioState)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopHost } {
     if !platform_attached(s) || s.platform.feedback.via != "board" || !platform_edit_feedback(mut s) { return }
-    if s.platform.feedback.logs {
-        s.platform.feedback.logs = false
-        s.platform.feedback.preview = ""
-        return
+    if !s.platform.feedback.logs_loaded {
+        s.platform.feedback.preview = platform_recent_logs()
+        s.platform.feedback.logs_loaded = true
     }
-    if cutfac.desktop.is_release() {
-        s.platform.feedback.preview = cutfac.desktop.recent_logs()
-    }
-    s.platform.feedback.logs = !s.platform.feedback.preview.is_empty()
-    if !s.platform.feedback.logs {
+    // "See what's sent" only shows the log preview; it never attaches it.
+    s.platform.feedback.show_preview = !s.platform.feedback.show_preview
+    if s.platform.feedback.show_preview && s.platform.feedback.preview.is_empty() {
+        s.platform.feedback.show_preview = false
         s.platform.error_text = tr(s.ko, "There are no recent logs to attach.", "첨부할 최근 로그가 없습니다.")
     }
 }
@@ -75,61 +95,375 @@ priv fn platform_review_feedback(mut s: StudioState) {
     platform_arm(mut s, "feedback")
 }
 
-priv fn draw_studio_feedback(s: StudioState, mut v: ui.View<StudioMsg>) {
+// ---------------------------------------------------------------------------
+// Send feedback dialog (ref 09): #222222 radius 10 box over a black 40% veil
+// ---------------------------------------------------------------------------
+
+priv fn fb_label(mut v: ui.View<StudioMsg>, key: str, text: str) {
+    th_text(mut v, key, text, 13.0, 500u16, th_fg())
+}
+
+priv fn fb_desc_lines(mut v: ui.View<StudioMsg>, key: str, text: str, width: f32, color: ui.Color, pitch: f32) -> f32 {
+    let font = th_font(13.0, 400u16)
+    let lines = settings_wrap_lines(mut v, text, font, width)
+    let st = v.style(ui.Style { font, color: .Some(color) })
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 0.0 }, |mut v| {
+        for ln in lines {
+            v.text_box("line", ln.clone(), .Fill, .Fixed { pt: pitch }, st)
+        }
+    })
+    let n = if lines.len() == 0u64 { 1u64 } else { lines.len() }
+    n.to_f32() * pitch
+}
+
+/// Small textarea with wrapped display and the native single-line field while focused (R2-2).
+priv fn fb_textarea(
+    s: StudioState,
+    mut v: ui.View<StudioMsg>,
+    key: str,
+    placeholder: str,
+    value: str,
+    width: f32,
+) {
+    let focused = s.platform.feedback.message_focus
+    let font = th_font(13.0, 400u16)
+    let h = 64.0
+    let inner_w = if width > 22.0 { width - 22.0 } else { 1.0 }
+    let box_st = v.style(ui.Style {
+        font
+        bg: .Some(th_over(th_popover(), 0xFFFFFF, 0.06))
+        color: .Some(th_fg())
+        border_w: 1.0
+        border: .Some(ui.Color.clear())
+        radius: 8.0
+        clip_children: true
+    })
+    v.stack("$key-box", ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: h } }, |mut v| {
+        v.col("$key-static", ui.Box {
+            w: .Fill
+            h: .Fixed { pt: h }
+            gap: 0.0
+            pad: ui.Insets { left: 11.0, top: 9.0, right: 11.0, bottom: 9.0 }
+            style: box_st
+        }, |mut v| {
+            if !focused {
+                let empty = value.trim().is_empty()
+                let raw = if empty { placeholder.clone() } else { value.clone() }
+                let lines = settings_wrap_lines(mut v, raw, font, inner_w)
+                let color = if empty { th_muted_fg() } else { th_fg() }
+                let st = v.style(ui.Style { font, color: .Some(color) })
+                let li = 0u64
+                while li < lines.len() && li < 3u64 {
+                    v.text_box("line-$li", lines[li].clone(), .Fill, .Fixed { pt: 18.0 }, st)
+                    li += 1u64
+                }
+            }
+        })
+        let fg = if focused { th_fg() } else { ui.Color.clear() }
+        let field_st = v.style(ui.Style {
+            font
+            bg: .Some(ui.Color.clear())
+            color: .Some(fg)
+            border_w: 0.0
+            radius: 0.0
+            pad: ui.Insets { left: 11.0, top: 9.0, right: 11.0, bottom: 9.0 }
+        })
+        let spec = ui.FieldSpec {
+            w: .Fill
+            h: .Fixed { pt: h }
+            font: .Some(font)
+            style: field_st
+        }
+        v.field(key, placeholder.clone(), value.clone(), spec, |move val: str| StudioMsg.Platform(.FeedbackMessage(move val)))
+        v.on_input(|move ev: ui.InputEvent| -> ui.Reply<StudioMsg> {
+            match ev.kind {
+                .Focus => .Send(StudioMsg.Platform(.FeedbackFocus(true))),
+                .Blur => .Send(StudioMsg.Platform(.FeedbackFocus(false))),
+                _ => .Pass
+            }
+        })
+    })
+}
+
+/// Outlined dialog button (bg #FAFAFA@0.06 over the dialog, disabled = opacity 0.5).
+priv fn fb_button(
+    mut v: ui.View<StudioMsg>,
+    key: str,
+    label: str,
+    variant: ThVariant,
+    enabled: bool,
+    fixed_w: f32,
+    move msg: StudioMsg,
+) {
+    let surface = th_popover()
+    let (bg, hover, fg) = match variant {
+        .Outline => (
+            if enabled { th_over(surface, 0xFAFAFA, 0.06) } else { th_over(surface, 0xFAFAFA, 0.06) },
+            th_over(surface, 0xFAFAFA, 0.10),
+            th_fg(),
+        )
+        .Ghost => (ui.Color.clear(), th_over(surface, 0x2A2A2A, 0.50), th_fg()),
+        _ => (
+            if enabled { th_brand() } else { th_muted() },
+            if enabled { th_brand_hover() } else { th_muted() },
+            if enabled { th_brand_fg() } else { th_muted_fg() },
+        )
+    }
+    let id = v.scope_id().child(key)
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(hover)
+        border_w: 1.0
+        border: .Some(ui.Color.clear())
+        radius: 8.0
+        pad: ui.Insets { left: 13.0, top: 0.0, right: 13.0, bottom: 0.0 }
+        opacity: if enabled || variant is ThVariant.Primary { 1.0 } else { 0.5 }
+        focus_for: id
+    })
+    let font = th_font(13.0, 500u16)
+    let tw = ui.nonneg_f32(v.measure_text(label.clone(), font)) + 2.0
+    let label_st = v.style(ui.Style { font, color: .Some(fg) })
+    v.row(key, ui.Box {
+        w: if fixed_w > 0.0 { .Fixed { pt: fixed_w } } else { .Hug }
+        h: .Fixed { pt: 32.0 }
+        gap: 6.0
+        align: .Center
+        justify: .Center
+        style: st
+    }, |mut v| {
+        v.text_box("label", label.clone(), .Fixed { pt: tw }, .Fixed { pt: 18.0 }, label_st)
+    })
+    if enabled {
+        v.on_click(move msg)
+    }
+    v.describe(if enabled { 0u8 } else { ui.DISABLED }, label)
+}
+
+/// Link-style small button used by "See what's sent".
+priv fn fb_link_button(mut v: ui.View<StudioMsg>, key: str, label: str, move msg: StudioMsg) {
+    let id = v.scope_id().child(key)
+    let st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(th_over(th_popover(), 0xFAFAFA, 0.06))
+        border_w: 1.0
+        border: .Some(ui.Color.clear())
+        radius: 8.0
+        pad: ui.Insets { left: 11.0, top: 0.0, right: 11.0, bottom: 0.0 }
+        focus_for: id
+    })
+    let font = th_font(12.0, 500u16)
+    let tw = ui.nonneg_f32(v.measure_text(label.clone(), font)) + 2.0
+    let label_st = v.style(ui.Style { font, color: .Some(th_primary()) })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 24.0 }, gap: 0.0, align: .Center, style: st }, |mut v| {
+        v.text_box("label", label.clone(), .Fixed { pt: tw }, .Fixed { pt: 16.0 }, label_st)
+    })
+    v.on_click(move msg)
+    v.describe(ui.SELECTABLE, label)
+}
+
+pub fn draw_feedback_dialog(s: StudioState, mut v: ui.View<StudioMsg>, vw: f32, vh: f32) {
+    let _ = vh
+    let ko = s.ko
     let f = s.platform.feedback
-    studio_heading(mut v, "feedback-title", tr(s.ko, "Feedback for the Cutfac team", "Cutfac 팀에 의견 보내기"))
-    studio_text(mut v, "feedback-privacy", tr(s.ko,
-        "Send your message and optional email to cutfac.com along with the app version, platform, language and agent name. This is not an edit request.",
-        "의견과 이메일(선택)을 앱 버전, 플랫폼, 언어, 에이전트 이름과 함께 cutfac.com으로 보냅니다. 영상 편집 요청이 아닙니다.",
-    ), true)
-    if f.serial != 0 || s.platform.queued == "feedback" {
-        studio_text(mut v, "feedback-sending", tr(s.ko, "Sending feedback…", "의견을 보내는 중…"), false)
-        return
-    }
-    if s.platform.confirm == "feedback" && f.review is .Some(job) {
-        studio_text(mut v, "feedback-review-message", job.text, false)
-        if !job.email.is_empty() { studio_text(mut v, "feedback-review-email", job.email, false) }
-        if !job.agent.is_empty() { studio_text(mut v, "feedback-review-agent", job.agent, true) }
-        if job.via == "board" && job.logs {
-            studio_text(mut v, "feedback-review-logs", tr(s.ko,
-                "Attach recent logs. With error reporting enabled they may include your installation ID.",
-                "최근 로그를 첨부합니다. 오류 보고를 켠 경우 설치 ID가 포함될 수 있습니다.",
-            ), false)
-            v.scroll("feedback-confirm-log", ui.Box { w: .Fill, h: .Fixed { pt: 100.0 } }) { mut v =>
-                studio_text(mut v, "preview", f.preview, true)
-            }
-        } else {
-            studio_text(mut v, "feedback-review-no-logs", tr(s.ko, "No logs attached.", "로그를 첨부하지 않습니다."), true)
-        }
-        v.row("feedback-actions", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
-            studio_button(mut v, "feedback-send", tr(s.ko, "Send feedback", "의견 보내기"), StudioMsg.Platform(.Confirm), true)
-            studio_button(mut v, "feedback-edit", tr(s.ko, "Edit", "수정"), StudioMsg.Platform(.Cancel), false)
-            studio_button(mut v, "feedback-cancel", tr(s.ko, "Cancel", "취소"), StudioMsg.Platform(.Close), false)
-        }
-        return
-    }
-    let message = tr(s.ko, "Message", "의견")
-    let email = tr(s.ko, "Email for a reply (optional)", "답변을 받을 이메일 (선택)")
-    studio_text(mut v, "feedback-message-label", message, false)
-    let spec = studio_field_style(mut v)
-    v.field("feedback-message", message, f.message.clone(), spec, |move value| StudioMsg.Platform(.FeedbackMessage(value)))
-    studio_text(mut v, "feedback-email-label", email, false)
-    let email_spec = studio_field_style(mut v)
-    v.field("feedback-email", email, f.email.clone(), email_spec, |move value| StudioMsg.Platform(.FeedbackEmail(value)))
-    if f.via == "board" {
-        studio_text(mut v, "feedback-logs-help", tr(s.ko,
-            "Optional diagnostics include recent operation logs and may include the installation ID if error reporting is on. Preview them before sending.",
-            "선택 사항인 진단 정보에는 최근 작업 로그가 포함되며 오류 보고를 켠 경우 설치 ID도 포함될 수 있습니다. 보내기 전에 확인하세요.",
-        ), true)
-        let choice = if f.logs { tr(s.ko, "✓ Attach logs", "✓ 로그 첨부") } else { tr(s.ko, "Preview and attach logs", "로그 확인 후 첨부") }
-        studio_button(mut v, "feedback-logs", choice, StudioMsg.Platform(.FeedbackLogs), false)
-        if f.logs {
-            v.scroll("feedback-log-body", ui.Box { w: .Fill, h: .Fixed { pt: 100.0 } }) { mut v =>
-                studio_text(mut v, "feedback-preview", f.preview, true)
-            }
-        }
-    } else {
-        studio_text(mut v, "feedback-no-logs", tr(s.ko, "No logs are attached to /feedback.", "/feedback에는 로그가 첨부되지 않습니다."), true)
-    }
-    studio_button(mut v, "feedback-review", tr(s.ko, "Review before sending", "보내기 전에 확인"), StudioMsg.Platform(.ReviewFeedback), true)
+    let surface = th_popover()
+    let dlg_w = if vw - 32.0 < 448.0 { vw - 32.0 } else { 448.0 }
+    let inner_w = if dlg_w > 48.0 { dlg_w - 48.0 } else { 20.0 }
+    let veil = plat_veil_st(mut v)
+    let dlg_st = v.style(ui.Style {
+        bg: .Some(surface)
+        border_w: 1.0
+        border: .Some(th_over(surface, 0xFAFAFA, 0.10))
+        radius: 10.0
+        shadow_blur: 2.0
+        shadow_dy: 1.0
+        shadow_alpha: 0.10
+    })
+    v.col("platform-overlay", ui.Box {
+        w: .Fill, h: .Fill, gap: 0.0, align: .Center, justify: .Center, style: veil
+    }, |mut v| {
+        v.key(ui.KeyIn.Escape, ui.Mods {}, StudioMsg.Platform(.Close))
+        v.stack("feedback-dialog", ui.Box { w: .Fixed { pt: dlg_w }, h: .Hug, gap: 0.0, style: dlg_st }, |mut v| {
+            v.col("feedback-content", ui.Box {
+                w: .Fill, h: .Hug, gap: 24.0,
+                pad: ui.Insets.all(24.0)
+            }, |mut v| {
+                v.col("feedback-header", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+                    let title_st = v.style(ui.Style { font: th_font(16.0, 500u16), color: .Some(th_fg()) })
+                    v.text_box("feedback-title", tr(ko, "Send feedback", "피드백 보내기"), .Fill, .Fixed { pt: 16.0 }, title_st)
+                    let nm = f.message.trim() != ""
+                    let desc = tr(
+                        ko,
+                        "Tell the people who make Cutfac about a bug, a confusing step, or something you wish it did. We read every message.",
+                        "버그, 헷갈렸던 부분, 있었으면 하는 기능을 컷팩 팀에 알려주세요. 모든 메시지를 직접 읽어요.",
+                    )
+                    let _ = fb_desc_lines(mut v, "feedback-desc", desc, inner_w, th_muted_fg(), 18.0)
+                    let _ = nm
+                })
+                if !s.platform.error_text.is_empty() {
+                    let _ = fb_desc_lines(mut v, "feedback-error", s.platform.error_text.clone(), inner_w, th_destructive(), 18.0)
+                }
+                if !s.platform.notice.is_empty() {
+                    let _ = fb_desc_lines(mut v, "feedback-notice", s.platform.notice.clone(), inner_w, th_muted_fg(), 18.0)
+                }
+                if f.serial != 0 || s.platform.queued == "feedback" {
+                    th_text(mut v, "feedback-sending", tr(ko, "Sending feedback…", "의견을 보내는 중…"), 13.0, 400u16, th_muted_fg())
+                    return
+                }
+                if s.platform.confirm == "feedback" && f.review is .Some(job) {
+                    v.col("feedback-group", ui.Box { w: .Fill, h: .Hug, gap: 24.0 }, |mut v| {
+                        v.col("feedback-review-message", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }, |mut v| {
+                            fb_label(mut v, "review-message-label", tr(ko, "Message", "내용"))
+                            let box_st = v.style(ui.Style {
+                                bg: .Some(th_over(surface, 0xFFFFFF, 0.06))
+                                radius: 8.0
+                                pad: ui.Insets { left: 13.0, top: 9.0, right: 13.0, bottom: 9.0 }
+                            })
+                            v.col("review-message-box", ui.Box { w: .Fill, h: .Hug, style: box_st }, |mut v| {
+                                let _ = fb_desc_lines(mut v, "review-message", job.text.clone(), inner_w - 4.0, th_fg(), 18.0)
+                            })
+                        })
+                        if !job.email.is_empty() {
+                            v.col("feedback-review-email", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }, |mut v| {
+                                fb_label(mut v, "review-email-label", tr(ko, "Email for a reply", "답장 받을 이메일"))
+                                let _ = fb_desc_lines(mut v, "review-email", job.email.clone(), inner_w, th_fg(), 18.0)
+                            })
+                        }
+                        if !job.agent.is_empty() {
+                            let agent_label = settings_agent_name(ko, job.agent.clone())
+                            let _ = fb_desc_lines(mut v, "feedback-review-agent", tr(ko, "Sent as $agent_label", "$agent_label로 보냄"), inner_w, th_muted_fg(), 18.0)
+                        }
+                        if job.via == "board" && job.logs {
+                            let _ = fb_desc_lines(
+                                mut v, "feedback-review-logs",
+                                tr(ko,
+                                    "Attach recent logs. With error reporting enabled they may include your installation ID.",
+                                    "최근 로그를 첨부합니다. 오류 보고를 켠 경우 설치 ID가 포함될 수 있습니다."),
+                                inner_w, th_muted_fg(), 18.0,
+                            )
+                            let log_st = v.style(ui.Style {
+                                bg: .Some(th_over(surface, 0x2A2A2A, 0.60))
+                                radius: 8.0
+                                pad: ui.Insets.all(13.0)
+                            })
+                            v.scroll("feedback-confirm-log", ui.Box { w: .Fill, h: .Fixed { pt: 100.0 }, style: log_st }) { mut v =>
+                                th_text(mut v, "preview", f.preview.clone(), 12.0, 400u16, th_muted_fg())
+                            }
+                        } else {
+                            let _ = fb_desc_lines(mut v, "feedback-review-no-logs", tr(ko, "No logs attached.", "로그를 첨부하지 않습니다."), inner_w, th_muted_fg(), 18.0)
+                        }
+                        v.row("feedback-review-actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .End }, |mut v| {
+                            fb_button(mut v, "feedback-edit", tr(ko, "Edit", "수정"), .Outline, true, 0.0, StudioMsg.Platform(.Cancel))
+                            fb_button(mut v, "feedback-send", tr(ko, "Send feedback", "의견 보내기"), .Primary, true, 0.0, StudioMsg.Platform(.Confirm))
+                        })
+                    })
+                    return
+                }
+                let noted = f.message.trim() != ""
+                let has_logs = f.via == "board" && (!f.preview.is_empty() || f.logs)
+                v.col("feedback-fields", ui.Box { w: .Fill, h: .Hug, gap: 24.0 }, |mut v| {
+                    v.col("feedback-message-field", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }, |mut v| {
+                        fb_label(mut v, "feedback-message-label", tr(ko, "Message", "내용"))
+                        fb_textarea(
+                            s, mut v, "feedback-message",
+                            tr(ko, "What happened, or what would help?", "무슨 일이 있었는지, 무엇이 있으면 좋을지 적어주세요"),
+                            f.message.clone(), inner_w,
+                        )
+                    })
+                    v.col("feedback-email-field", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }, |mut v| {
+                        fb_label(mut v, "feedback-email-label", tr(ko, "Email for a reply", "답장 받을 이메일"))
+                        let font = th_font(13.0, 400u16)
+                        let email_st = v.style(ui.Style {
+                            font
+                            bg: .Some(th_over(surface, 0xFFFFFF, 0.06))
+                            color: .Some(th_fg())
+                            border_w: 1.0
+                            border: .Some(ui.Color.clear())
+                            radius: 8.0
+                            pad: ui.Insets { left: 11.0, top: 5.0, right: 11.0, bottom: 5.0 }
+                        })
+                        let spec = ui.FieldSpec {
+                            w: .Fill
+                            h: .Fixed { pt: 32.0 }
+                            font: .Some(font)
+                            style: email_st
+                        }
+                        v.field("feedback-email", "", f.email.clone(), spec, |move value| StudioMsg.Platform(.FeedbackEmail(value)))
+                        let _ = fb_desc_lines(
+                            mut v, "feedback-email-hint",
+                            tr(ko, "Optional. Leave it empty to stay anonymous.", "선택이에요. 비워두면 익명으로 보내져요."),
+                            inner_w, th_muted_fg(), 19.5,
+                        )
+                    })
+                    if has_logs {
+                        v.col("feedback-logs-field", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }, |mut v| {
+                            let errors = cutfac.desktop.logs_error_count(f.preview.clone())
+                            if errors > 0u64 {
+                                let recent = if errors == 1u64 {
+                                    tr(
+                                        ko,
+                                        "The app hit an error lately. Sending the log with it helps us find the cause much faster.",
+                                        "최근에 오류가 1번 있었어요. 로그를 함께 보내면 원인을 훨씬 빨리 찾을 수 있어요.",
+                                    )
+                                } else {
+                                    tr(
+                                        ko,
+                                        "The app hit $errors errors lately. Sending the log with it helps us find the cause much faster.",
+                                        "최근에 오류가 $errors번 있었어요. 로그를 함께 보내면 원인을 훨씬 빨리 찾을 수 있어요.",
+                                    )
+                                }
+                                let _ = fb_desc_lines(mut v, "feedback-logs-errors", recent, inner_w, th_muted_fg(), 19.5)
+                                v.spacer("feedback-logs-errors-gap", .Fill, .Fixed { pt: 12.0 })
+                            }
+                            let hint = tr(
+                                ko,
+                                "The log is what the app did lately and any errors, which helps us find the cause. Never a video, a prompt, a chat or a key.",
+                                "로그에는 앱이 최근에 한 일과 오류가 담겨 원인을 찾는 데 도움이 돼요. 영상, 프롬프트, 대화, 키는 들어가지 않아요.",
+                            )
+                            let _ = fb_desc_lines(mut v, "feedback-logs-hint", hint, inner_w, th_muted_fg(), 19.5)
+                            v.row("feedback-logs-row", ui.Box { w: .Fill, h: .Hug, gap: 0.0, align: .Center }, |mut v| {
+                                fb_link_button(mut v, "feedback-logs", tr(ko, "See what's sent", "보내는 내용 보기"), StudioMsg.Platform(.FeedbackLogs))
+                            })
+                            if f.show_preview && !f.preview.is_empty() {
+                                let log_st = v.style(ui.Style {
+                                    bg: .Some(th_over(surface, 0x2A2A2A, 0.60))
+                                    radius: 8.0
+                                    pad: ui.Insets.all(13.0)
+                                })
+                                v.scroll("feedback-log-body", ui.Box { w: .Fill, h: .Fixed { pt: 110.0 }, style: log_st }) { mut v =>
+                                    th_text(mut v, "feedback-preview", f.preview.clone(), 12.0, 400u16, th_muted_fg())
+                                }
+                            }
+                        })
+                    }
+                })
+                v.row("feedback-footer", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .End }, |mut v| {
+                    if has_logs {
+                        fb_button(
+                            mut v, "feedback-send-without-log", tr(ko, "Send without log", "로그 없이 보내기"),
+                            .Outline, noted, if ko { 0.0 } else { 130.2 }, StudioMsg.Platform(.FeedbackReview(false)),
+                        )
+                        fb_button(
+                            mut v, "feedback-send-with-log", tr(ko, "Send with log", "로그와 함께 보내기"),
+                            .Primary, noted, if ko { 0.0 } else { 110.0 }, StudioMsg.Platform(.FeedbackReview(true)),
+                        )
+                    } else {
+                        fb_button(mut v, "feedback-cancel", tr(ko, "Cancel", "취소"), .Outline, true, 0.0, StudioMsg.Platform(.Close))
+                        fb_button(
+                            mut v, "feedback-send", tr(ko, "Send", "보내기"),
+                            .Primary, noted, 0.0, StudioMsg.Platform(.ReviewFeedback),
+                        )
+                    }
+                })
+            })
+            v.col("feedback-close-layer", ui.Box {
+                w: .Fill, h: .Hug, gap: 0.0, align: .End,
+                pad: ui.Insets { left: 0.0, top: 16.0, right: 16.0, bottom: 0.0 }
+            }, |mut v| {
+                th_icon_button_on(
+                    mut v, "feedback-close", "x", .Secondary, 28.0, 16.0, false, true,
+                    StudioMsg.Platform(.Close), surface,
+                )
+            })
+        })
+    })
 }

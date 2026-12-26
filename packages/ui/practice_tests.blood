@@ -9,7 +9,7 @@ priv fn practice_activate(
     let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw_setup)
     let .Some(r) = scene.rect_of(key) else { assert false; return }
     assert r.w > 0.0 && r.h > 0.0
-    assert r.x >= 0.0 && r.x + r.w <= 620.0 && r.y >= 35.0 && r.y + r.h <= 420.0
+    assert r.x >= 0.0 && r.x + r.w <= 1280.0 && r.y >= 0.0 && r.y + r.h <= 800.0
     let sent: Option<PlatformSetupMsg> = .None
     scene.input_with(mut sent, ui.Input.Activate { id: key }, |_, mut v| draw_setup(s, mut v), |mut out, move msg, move cmds| {
         assert out.is_none()
@@ -35,18 +35,19 @@ test "onboarding practice opens the chosen localized copy only after confirmatio
             let s = PlatformSetupState {
                 profile: cutfac.desktop.Profile { dir: "$root/profile", library: "$root/library", locale: "en" }
             }
-            let scene = ui.Scene.open<PlatformSetupMsg>(256, 620.0, 420.0)
+            let scene = ui.Scene.open<PlatformSetupMsg>(256, 1280.0, 800.0)
             defer scene.close()
             let window = ui.Window.headless(.Dark)
             let content = ui.key("setup-root").child("setup-content")
-            let welcome = content.child("setup-body-welcome").child("setup-welcome-actions")
-            let picker = content.child("setup-practice")
-            practice_activate(mut scene, mut window, mut s, welcome.child("practice-browse"))
-            assert s.practice.error_text == ""
-            practice_activate(mut scene, mut window, mut s, picker.child("practice-playful"))
-            let lang = content.child("setup-header").child("setup-header-actions")
-            practice_activate(mut scene, mut window, mut s, lang.child("setup-lang-ko"))
+            let picker = content.child("setup-main").child("setup-practice")
+            let header_actions = content.child("setup-header").child("setup-header-actions")
+            // The onboarding window itself has no sample link (the original offers samples only on
+            // the empty board); the Setup dialog's "Try a sample" sends this message.
             let cmds = ui.Cmds.new<PlatformSetupMsg>()
+            on_setup(mut s, .Practice(.Browse), mut cmds)
+            assert s.practice.open && s.practice.error_text == ""
+            practice_activate(mut scene, mut window, mut s, picker.child("practice-playful"))
+            practice_activate(mut scene, mut window, mut s, header_actions.child("setup-lang-ko"))
             // An old English control must not authorize a Korean copy after reloading.
             on_setup(mut s, .Practice(.Create("playful", "en")), mut cmds)
             on_setup(mut s, .PracticeTick, mut cmds)

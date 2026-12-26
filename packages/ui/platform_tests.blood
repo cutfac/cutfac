@@ -605,7 +605,7 @@ test "setup window renders every onboarding step headlessly" {
     s.profile.draft.purpose = "own"
 
     let steps = ["welcome", "agent", "make", "access", "folder", "empty"]
-    let w = ui.Scene.open<PlatformSetupMsg>(256, 780.0, 640.0)
+    let w = ui.Scene.open<PlatformSetupMsg>(256, 1280.0, 800.0)
     let sh = ui.Window.headless(.Dark)
     let i: u64 = 0
     while i < steps.len() {
@@ -618,8 +618,516 @@ test "setup window renders every onboarding step headlessly" {
     }
     let header = ui.key("setup-root").child("setup-content").child("setup-header")
     let bounds = w.rect_of(header) ?? ui.Rect.zero()
-    assert bounds.y >= 35.0 && bounds.bottom() <= 640.0
+    assert bounds.y == 0.0 && bounds.h == 42.0
     w.close()
+}
+
+
+priv fn setup_draw_at(
+    mut w: ui.Scene<PlatformSetupMsg>,
+    mut sh: ui.Window,
+    s: PlatformSetupState,
+) {
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_setup)
+}
+
+priv fn near1(a: f32, b: f32) -> bool {
+    (a - b).abs() <= 1.0 || (b - a).abs() <= 1.0
+}
+
+priv fn check_near(tag: u64, a: f32, b: f32, tol: f32) -> u64 {
+    let d = (a - b).abs()
+    if d <= tol || (b - a).abs() <= tol { return 0u64 }
+    tag * 1000000u64 + (d * 100.0).to_u64() % 1000000u64
+}
+
+test "onboarding step layouts match the original at 1280x800" {
+    let w = ui.Scene.open<PlatformSetupMsg>(256, 1280.0, 800.0)
+    let sh = ui.Window.headless(.Dark)
+    let base = ui.key("setup-root").child("setup-content").child("setup-main")
+
+    // ---- Welcome (ref 40): exact, no wrapped paragraphs.
+    let s = PlatformSetupState {
+        profile: cutfac.desktop.Profile { dir: "/p", library: "/l", locale: "en", step: "welcome" }
+    }
+    setup_draw_at(mut w, mut sh, s)
+    let body = base.child("setup-body-welcome")
+    let icon = w.rect_of(body.child("setup-welcome-icon").child("setup-icon")) ?? ui.Rect.zero()
+    assert check_near(1u64, icon.x, 589.6, 1.0) == 0u64; assert check_near(2u64, icon.y, 225.6, 1.0) == 0u64
+    assert check_near(3u64, icon.w, 100.8, 1.0) == 0u64; assert check_near(4u64, icon.h, 100.8, 1.0) == 0u64
+    let wtitle = w.rect_of(body.child("setup-welcome-header").child("setup-welcome-title")) ?? ui.Rect.zero()
+    assert check_near(5u64, wtitle.x, 404.8, 1.0) == 0u64; assert check_near(6u64, wtitle.y, 360.0, 1.0) == 0u64
+    assert check_near(7u64, wtitle.w, 470.4, 1.0) == 0u64; assert check_near(8u64, wtitle.h, 37.8, 1.0) == 0u64
+    let lower = body.child("setup-welcome-lower")
+    let gs = w.rect_of(lower.child("setup-welcome-actions").child("setup-get-started")) ?? ui.Rect.zero()
+    assert check_near(9u64, gs.x, 505.6, 1.0) == 0u64; assert check_near(10u64, gs.y, 488.3, 1.0) == 0u64
+    assert check_near(11u64, gs.w, 268.8, 1.0) == 0u64; assert check_near(12u64, gs.h, 37.8, 1.0) == 0u64
+    let sk = w.rect_of(lower.child("setup-welcome-actions").child("setup-skip-welcome")) ?? ui.Rect.zero()
+    assert check_near(13u64, sk.x, 505.6, 1.0) == 0u64; assert check_near(14u64, sk.y, 532.4, 1.0) == 0u64
+    assert check_near(15u64, sk.w, 268.8, 1.0) == 0u64; assert check_near(16u64, sk.h, 37.8, 1.0) == 0u64
+    let lang = lower.child("setup-welcome-lang-wrap")
+    let en = w.rect_of(lang.child("setup-welcome-lang").child("setup-welcome-toggle").child("setup-lang-en")) ?? ui.Rect.zero()
+    let ko = w.rect_of(lang.child("setup-welcome-lang").child("setup-welcome-toggle").child("setup-lang-ko")) ?? ui.Rect.zero()
+    assert check_near(17u64, en.x, 573.7, 1.0) == 0u64; assert check_near(18u64, en.y, 587.0, 1.0) == 0u64; assert check_near(19u64, en.w, 67.8, 1.0) == 0u64; assert check_near(20u64, en.h, 29.4, 1.0) == 0u64
+    assert check_near(21u64, ko.x, 649.9, 1.0) == 0u64; assert check_near(22u64, ko.w, 56.4, 1.0) == 0u64
+    let lang_icon = w.rect_of(lang.child("setup-welcome-lang-icon").child("icon")) ?? ui.Rect.zero()
+    assert check_near(23u64, lang_icon.x, 552.7, 1.0) == 0u64; assert check_near(24u64, lang_icon.y, 594.4, 1.0) == 0u64
+    assert check_near(25u64, lang_icon.w, 14.7, 1.0) == 0u64
+    // No progress dots on welcome; header strip is 42 tall.
+    assert w.rect_of(base.child("setup-dots")).is_none()
+    let strip = w.rect_of(ui.key("setup-root").child("setup-content").child("setup-header")) ?? ui.Rect.zero()
+    assert check_near(26u64, strip.h, 42.0, 0.5) == 0u64
+
+    // ---- Agent (ref 41): column shifts by the 11pt scrollbar; cards 86*1.05 tall with 16.8 gap.
+    s.profile.step = "agent"
+    setup_draw_at(mut w, mut sh, s)
+    let ab = base.child("setup-body-agent")
+    let a_title = w.rect_of(ab.child("setup-agent-head").child("setup-agent-title")) ?? ui.Rect.zero()
+    let a_body = w.rect_of(ab.child("setup-agent-head").child("setup-agent-body")) ?? ui.Rect.zero()
+    let a_card0 = w.rect_of(ab.child("setup-agent-cards").child("setup-agent-0")) ?? ui.Rect.zero()
+    let a_card1 = w.rect_of(ab.child("setup-agent-cards").child("setup-agent-1")) ?? ui.Rect.zero()
+    let a_card3 = w.rect_of(ab.child("setup-agent-cards").child("setup-agent-3")) ?? ui.Rect.zero()
+    assert check_near(27u64, a_title.x, 399.3, 1.0) == 0u64; assert check_near(28u64, a_title.w, 470.4, 1.0) == 0u64; assert check_near(29u64, a_title.h, 33.6, 1.0) == 0u64
+    assert check_near(30u64, a_body.y, a_title.y + 33.6 + 8.4, 1.0) == 0u64
+    assert check_near(31u64, a_body.x, 399.3, 1.0) == 0u64; assert check_near(32u64, a_body.w, 470.4, 1.0) == 0u64
+    assert check_near(33u64, a_card0.x, 399.3, 1.0) == 0u64; assert check_near(34u64, a_card0.w, 470.4, 1.0) == 0u64; assert check_near(35u64, a_card0.h, 90.2, 1.0) == 0u64
+    assert check_near(36u64, a_card0.y, a_body.y + a_body.h + 33.6, 1.0) == 0u64
+    assert check_near(37u64, a_card1.y - a_card0.y, 90.2 + 16.8, 1.0) == 0u64
+    assert check_near(38u64, a_card3.y - a_card0.y, 3.0 * (90.2 + 16.8), 1.0) == 0u64
+    let a_actions = w.rect_of(ab.child("setup-agent-actions")) ?? ui.Rect.zero()
+    assert check_near(39u64, a_actions.x, 399.3, 1.0) == 0u64; assert check_near(40u64, a_actions.w, 470.4, 1.0) == 0u64
+    assert a_actions.y > 600.0 && a_actions.y + a_actions.h < 800.0 // overflowing column ends at the scroll viewport edge? clipped when taller
+    let a_next = w.rect_of(ab.child("setup-agent-actions").child("setup-next")) ?? ui.Rect.zero()
+    assert check_near(42u64, a_next.w, 84.5, 1.0) == 0u64; assert check_near(43u64, a_next.h, 37.8, 1.0) == 0u64
+    assert check_near(44u64, a_next.x, 399.3 + 470.4 - 84.5, 1.0) == 0u64
+    let a_back = w.rect_of(ab.child("setup-agent-actions").child("setup-back")) ?? ui.Rect.zero()
+    assert check_near(45u64, a_back.w, 67.4, 1.0) == 0u64
+
+    // ---- What do you do (ref 42, wide 537.6): 2x2 cards 264.6x65.1, 8.4 gaps, Next 82.6x37.8.
+    s.profile.step = "make"
+    s.make_part = "purpose"
+    setup_draw_at(mut w, mut sh, s)
+    let mb = base.child("setup-body-make")
+    let m_title = w.rect_of(mb.child("setup-make-head").child("setup-make-title")) ?? ui.Rect.zero()
+    let m_body = w.rect_of(mb.child("setup-make-head").child("setup-make-body")) ?? ui.Rect.zero()
+    let grid = mb.child("setup-purpose-grid")
+    let p_promote = w.rect_of(grid.child("setup-purpose-row-0").child("setup-purpose-promote")) ?? ui.Rect.zero()
+    let p_tips = w.rect_of(grid.child("setup-purpose-row-0").child("setup-purpose-tips")) ?? ui.Rect.zero()
+    let p_brand = w.rect_of(grid.child("setup-purpose-row-1").child("setup-purpose-brand")) ?? ui.Rect.zero()
+    assert check_near(46u64, m_title.x, 371.2, 1.0) == 0u64; assert check_near(47u64, m_title.w, 537.6, 1.0) == 0u64; assert check_near(48u64, m_title.h, 33.6, 1.0) == 0u64
+    assert check_near(49u64, m_body.y, m_title.y + 33.6 + 8.4, 1.0) == 0u64
+    assert check_near(50u64, p_promote.x, 371.2, 1.0) == 0u64; assert check_near(51u64, p_promote.w, 264.6, 1.0) == 0u64; assert check_near(52u64, p_promote.h, 65.1, 1.0) == 0u64
+    assert check_near(53u64, p_promote.y, m_body.y + m_body.h + 33.6, 1.0) == 0u64
+    assert check_near(54u64, p_tips.x, 644.2, 1.0) == 0u64
+    assert check_near(55u64, p_brand.x, 371.2, 1.0) == 0u64; assert check_near(56u64, p_brand.y, p_promote.y + 65.1 + 8.4, 1.0) == 0u64
+    let m_actions = mb.child("setup-make-actions")
+    let m_next = w.rect_of(m_actions.child("setup-make-next")) ?? ui.Rect.zero()
+    let m_back = w.rect_of(m_actions.child("setup-make-back")) ?? ui.Rect.zero()
+    assert check_near(57u64, m_back.x, 371.2, 1.0) == 0u64; assert check_near(58u64, m_back.w, 67.4, 1.0) == 0u64; assert check_near(59u64, m_back.h, 37.8, 1.0) == 0u64
+    assert check_near(60u64, m_next.x, 826.2, 1.0) == 0u64; assert check_near(61u64, m_next.w, 82.6, 1.0) == 0u64; assert check_near(62u64, m_next.h, 37.8, 1.0) == 0u64
+    assert check_near(63u64, m_next.y, p_brand.y + 65.1 + 33.6, 1.0) == 0u64
+
+    // ---- Website (ref 43): input group 44*1.05 tall, Next x=826.2 w=82.6 when a link is typed.
+    s.make_part = "website"
+    s.source_input = "cutfac.com"
+    setup_draw_at(mut w, mut sh, s)
+    let wgrp = w.rect_of(mb.child("setup-website-group")) ?? ui.Rect.zero()
+    let w_body = w.rect_of(mb.child("setup-make-head").child("setup-make-body")) ?? ui.Rect.zero()
+    assert check_near(64u64, wgrp.x, 371.2, 1.0) == 0u64; assert check_near(65u64, wgrp.w, 537.6, 1.0) == 0u64; assert check_near(66u64, wgrp.h, 46.2, 1.0) == 0u64
+    assert check_near(67u64, wgrp.y, w_body.y + w_body.h + 33.6, 1.0) == 0u64
+    let w_next = w.rect_of(mb.child("setup-make-actions").child("setup-make-next")) ?? ui.Rect.zero()
+    assert check_near(68u64, w_next.y, wgrp.y + 46.2 + 33.6, 1.0) == 0u64
+    assert check_near(69u64, w_next.x + w_next.w, 371.2 + 537.6, 1.0) == 0u64
+    assert check_near(70u64, w_next.w, 84.5, 1.0) == 0u64
+
+    // ---- Folder (ref 44): outline picker 537.6x46.2.
+    s.make_part = "folder"
+    s.source_input = ""
+    s.profile.draft.sources = []
+    setup_draw_at(mut w, mut sh, s)
+    let f_body = w.rect_of(mb.child("setup-make-head").child("setup-make-body")) ?? ui.Rect.zero()
+    let pick = w.rect_of(mb.child("setup-folder-pick")) ?? ui.Rect.zero()
+    assert check_near(71u64, pick.x, 371.2, 1.0) == 0u64; assert check_near(72u64, pick.w, 537.6, 1.0) == 0u64; assert check_near(73u64, pick.h, 46.2, 1.0) == 0u64
+    assert check_near(74u64, pick.y, f_body.y + f_body.h + 33.6, 1.0) == 0u64
+
+    // ---- Platforms (ref 45): toggle 83.9x37.8, brand tint when chosen.
+    s.make_part = "platforms"
+    setup_draw_at(mut w, mut sh, s)
+    let pl_body = w.rect_of(mb.child("setup-make-head").child("setup-make-body")) ?? ui.Rect.zero()
+    let prow = mb.child("setup-platform-rows").child("setup-platform-row-0")
+    let plat0 = w.rect_of(prow.child("setup-platform-0")) ?? ui.Rect.zero()
+    let plat1 = w.rect_of(prow.child("setup-platform-1")) ?? ui.Rect.zero()
+    let plat3 = w.rect_of(prow.child("setup-platform-3")) ?? ui.Rect.zero()
+    assert check_near(75u64, plat0.x, 371.2, 1.0) == 0u64; assert check_near(76u64, plat0.y, pl_body.y + pl_body.h + 33.6, 1.0) == 0u64
+    assert check_near(77u64, plat0.w, 83.9, 1.5) == 0u64; assert check_near(78u64, plat0.h, 37.8, 1.0) == 0u64
+    assert check_near(79u64, plat1.x, 463.5, 1.5) == 0u64; assert check_near(80u64, plat1.w, 143.2, 1.5) == 0u64
+    assert check_near(81u64, plat3.x, 769.0, 1.5) == 0u64; assert check_near(82u64, plat3.w, 78.8, 1.5) == 0u64
+
+    // ---- Details (ref 46): textarea 537.6x168.
+    s.make_part = "details"
+    setup_draw_at(mut w, mut sh, s)
+    let dbg = w.rect_of(mb.child("setup-body-box")) ?? ui.Rect.zero()
+    let d_body = w.rect_of(mb.child("setup-make-head").child("setup-make-body")) ?? ui.Rect.zero()
+    assert check_near(83u64, dbg.x, 371.2, 1.0) == 0u64; assert check_near(84u64, dbg.w, 537.6, 1.0) == 0u64; assert check_near(85u64, dbg.h, 176.4, 1.0) == 0u64
+    assert check_near(86u64, dbg.y, d_body.y + d_body.h + 33.6, 1.0) == 0u64
+
+    // ---- Access (ref 47): card 470.4x113.4, two 32*1.05 rows, Next 84.5 wide when both granted.
+    s.profile.step = "access"
+    s.permission_screen = "authorized"
+    s.permission_accessibility = "authorized"
+    setup_draw_at(mut w, mut sh, s)
+    let ac = base.child("setup-body-access")
+    let a_t = w.rect_of(ac.child("setup-access-head").child("setup-access-title")) ?? ui.Rect.zero()
+    assert check_near(87u64, a_t.x, 404.8, 1.0) == 0u64; assert check_near(88u64, a_t.w, 470.4, 1.0) == 0u64; assert check_near(89u64, a_t.h, 33.6, 1.0) == 0u64
+    let card = w.rect_of(ac.child("setup-access-card")) ?? ui.Rect.zero()
+    let a_b = w.rect_of(ac.child("setup-access-head").child("setup-access-body")) ?? ui.Rect.zero()
+    assert check_near(90u64, card.x, 404.8, 1.0) == 0u64; assert check_near(91u64, card.w, 470.4, 1.0) == 0u64; assert check_near(92u64, card.h, 113.4, 1.0) == 0u64
+    assert check_near(93u64, card.y, a_b.y + a_b.h + 33.6, 1.0) == 0u64
+    let row0 = w.rect_of(ac.child("setup-access-card").child("setup-access-screen")) ?? ui.Rect.zero()
+    let row1 = w.rect_of(ac.child("setup-access-card").child("setup-access-accessibility")) ?? ui.Rect.zero()
+    assert check_near(94u64, row0.h, 33.6, 1.0) == 0u64; assert check_near(95u64, row1.y - row0.y, 46.1, 1.0) == 0u64
+    let a_act = w.rect_of(ac.child("setup-access-actions")) ?? ui.Rect.zero()
+    assert check_near(96u64, a_act.y, card.y + card.h + 33.6, 1.0) == 0u64
+    let a_next = w.rect_of(ac.child("setup-access-actions").child("setup-access-next")) ?? ui.Rect.zero()
+    assert check_near(97u64, a_next.x, 790.7, 1.0) == 0u64; assert check_near(98u64, a_next.w, 84.5, 1.0) == 0u64; assert check_near(99u64, a_next.h, 37.8, 1.0) == 0u64
+
+    // ---- Ready (ref 48): saved card 470.4x58.8, Start making 137x37.8 at x=738.2, last dot 21 wide.
+    s.profile.step = "folder"
+    s.sharing_available = false
+    s.workspace_root = "/library/workspaces/demo"
+    setup_draw_at(mut w, mut sh, s)
+    let rb = base.child("setup-body-folder")
+    let r_t = w.rect_of(rb.child("setup-ready-head").child("setup-ready-title")) ?? ui.Rect.zero()
+    let r_b = w.rect_of(rb.child("setup-ready-head").child("setup-ready-body")) ?? ui.Rect.zero()
+    let saved = w.rect_of(rb.child("setup-ready-saved")) ?? ui.Rect.zero()
+    assert check_near(100u64, r_t.x, 404.8, 1.0) == 0u64; assert check_near(101u64, r_t.w, 470.4, 1.0) == 0u64; assert check_near(102u64, r_t.h, 33.6, 1.0) == 0u64
+    assert check_near(103u64, saved.x, 404.8, 1.0) == 0u64; assert check_near(104u64, saved.w, 470.4, 1.0) == 0u64; assert check_near(105u64, saved.h, 58.8, 1.0) == 0u64
+    assert check_near(106u64, saved.y, r_b.y + r_b.h + 33.6, 1.0) == 0u64
+    let r_act = rb.child("setup-ready-actions")
+    let start = w.rect_of(r_act.child("setup-start")) ?? ui.Rect.zero()
+    let r_back = w.rect_of(r_act.child("setup-back")) ?? ui.Rect.zero()
+    assert check_near(107u64, start.x, 738.2, 1.0) == 0u64; assert check_near(108u64, start.w, 137.0, 1.0) == 0u64; assert check_near(109u64, start.h, 37.8, 1.0) == 0u64
+    assert check_near(110u64, start.x + start.w, 404.8 + 470.4, 1.0) == 0u64
+    assert check_near(111u64, start.y, saved.y + saved.h + 33.6, 1.0) == 0u64
+    assert check_near(112u64, r_back.x, 404.8, 1.0) == 0u64; assert check_near(113u64, r_back.w, 67.4, 1.0) == 0u64
+
+    let dots = ui.key("setup-root").child("setup-content").child("setup-dots")
+    let d0 = w.rect_of(dots.child("dot-0")) ?? ui.Rect.zero()
+    let d3 = w.rect_of(dots.child("dot-3")) ?? ui.Rect.zero()
+    assert check_near(114u64, d0.x, 610.6, 1.0) == 0u64; assert check_near(115u64, d0.y, 760.1, 1.0) == 0u64; assert check_near(116u64, d0.w, 6.3, 1.0) == 0u64; assert check_near(117u64, d0.h, 6.3, 1.0) == 0u64
+    assert check_near(118u64, d3.x, 648.4, 1.0) == 0u64; assert check_near(119u64, d3.y, 760.1, 1.0) == 0u64; assert check_near(120u64, d3.w, 21.0, 1.0) == 0u64; assert check_near(121u64, d3.h, 6.3, 1.0) == 0u64
+
+    // ---- Access step buttons: Turn on (primary for the next one) when not granted.
+    s.profile.step = "access"
+    s.permission_screen = "undetermined"
+    s.permission_accessibility = "authorized"
+    setup_draw_at(mut w, mut sh, s)
+    let screen_row = ac.child("setup-access-card").child("setup-access-screen")
+    let turn_on = w.rect_of(screen_row.child("turn-on")) ?? ui.Rect.zero()
+    assert turn_on.w > 40.0 && turn_on.h > 20.0 && near1(turn_on.h, 29.4)
+    let acc_row = ac.child("setup-access-card").child("setup-access-accessibility")
+    assert w.rect_of(acc_row.child("check-again")).is_none()
+
+    w.close()
+
+    // ---- Make: picking a purpose moves on; Next on website records the link; Back stays in make.
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let s2 = PlatformSetupState {
+                profile: cutfac.desktop.Profile { dir: "/p", library: "/l", locale: "en", step: "make" }
+            }
+            let cmds = ui.Cmds.new<PlatformSetupMsg>()
+            on_setup(mut s2, .PickPurpose("promote"), mut cmds)
+            assert s2.make_part == "website"
+            on_setup(mut s2, .SourceChanged("https://example.com"), mut cmds)
+            on_setup(mut s2, .MakeNext, mut cmds)
+            assert s2.profile.draft.sources.len() == 1 && s2.source_input.is_empty()
+            assert s2.make_part == "folder"
+            on_setup(mut s2, .MakePart("platforms"), mut cmds)
+            on_setup(mut s2, .TogglePlatform("tiktok"), mut cmds)
+            on_setup(mut s2, .MakeNext, mut cmds)
+            assert s2.make_part == "details"
+            on_setup(mut s2, .MakePart("purpose"), mut cmds)
+            assert s2.make_part == "purpose"
+            on_setup(mut s2, .Back, mut cmds)
+            assert s2.profile.step == "agent"
+        }
+    }
+}
+
+priv fn overlay_test_draw(s: StudioState, mut v: ui.View<StudioMsg>) {
+    draw_platform_overlay(s, mut v, 1280.0, 800.0)
+}
+
+test "platform overlay renders every desktop dialog as a centered modal" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+    let _ = cutfac.core.init_workspace("/studio", "Studio", "claude")?
+    let ws = cutfac.core.open_workspace("/studio")?
+    let s = platform_test_state()
+    s.platform.open = true
+    s.platform.profile.dir = "/profile"
+    s.platform.profile.library = "/library"
+    s.platform.profile.locale = "en"
+    s.platform.profile.workspace = "/studio"
+    s.platform.profile.step = "empty"
+    s.platform.entries = [
+        cutfac.desktop.LibraryEntry { name: "Studio", path: "/studio" },
+        cutfac.desktop.LibraryEntry { name: "Other", path: "/library/workspaces/other" },
+    ]
+    let w = ui.Scene.open<StudioMsg>(256, 1280.0, 800.0)
+    let sh = ui.Window.headless(.Dark)
+    let ix: u8 = 0
+    while ix < PLATFORM_SECTION_COUNT {
+        s.platform.section = PlatformSection.from_index(ix)
+        w.invalidate()
+        let k = w.step_with(s, mut sh, ui.OutlineText {}, overlay_test_draw)
+        assert !(k is .Idle)
+        if ix != 6u8 {
+            let dlg = w.rect_of(ui.key("platform-overlay").child("platform-dialog")) ?? ui.Rect.zero()
+            assert (dlg.w - 448.0).abs() < 0.5
+            assert (dlg.x - 416.0).abs() < 0.5
+            assert dlg.h > 120.0
+            let close = w.rect_of(ui.key("platform-overlay").child("platform-dialog").child("platform-close-layer").child("platform-close")) ?? ui.Rect.zero()
+            assert (close.w - 28.0).abs() < 0.5 && (close.h - 28.0).abs() < 0.5
+            assert (close.x + close.w - (416.0 + 448.0 - 16.0)).abs() < 1.5
+            assert (close.y - (dlg.y + 16.0)).abs() < 1.5
+            // Title starts at the 24pt content inset, 16pt/500 line.
+            let title = w.rect_of(ui.key("platform-overlay").child("platform-dialog").child("platform-dialog-content").child("platform-dialog-head").child("platform-title")) ?? ui.Rect.zero()
+            assert (title.x - 440.0).abs() < 1.0 && (title.h - 16.0).abs() < 0.5
+            assert (title.y - (dlg.y + 24.0)).abs() < 1.5
+        }
+        // The content panel under the dialogs draws the board page, not a panel.
+        w.invalidate()
+        let kb = w.step_with(s, mut sh, ui.OutlineText {}, |st, mut v| draw_platform(st, mut v, 1050.0, 746.0))
+        assert !(kb is .Idle)
+        ix += 1u8
+    }
+    // Inside a dialog, the confirmation card replaces the section body when armed.
+    s.platform.section = .Update
+    s.platform.confirm = "check_updates"
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, overlay_test_draw)
+    let confirm = w.rect_of(ui.key("platform-overlay").child("platform-dialog").child("platform-dialog-content").child("platform-confirm-card")) ?? ui.Rect.zero()
+    assert confirm.w > 380.0 && confirm.h > 40.0
+    w.close()
+    let _ = ws
+    }
+    }
+}
+
+test "feedback dialog matches ref 09 geometry and keeps the review step" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+    let _ = cutfac.core.init_workspace("/studio", "Studio", "claude")?
+    let ws = cutfac.core.open_workspace("/studio")?
+    let s = platform_test_state()
+    s.platform.open = true
+    s.platform.profile.dir = "/profile"
+    s.platform.profile.locale = "en"
+    s.platform.section = .Feedback
+    s.platform.feedback = StudioFeedback { via: "board", message: "", email: "" }
+    let w = ui.Scene.open<StudioMsg>(256, 1280.0, 800.0)
+    let sh = ui.Window.headless(.Dark)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, overlay_test_draw)
+    let over = ui.key("platform-overlay").child("feedback-dialog")
+    let dlg = w.rect_of(over) ?? ui.Rect.zero()
+    assert (dlg.w - 448.0).abs() < 0.5 && (dlg.x - 416.0).abs() < 0.5
+    let close = w.rect_of(over.child("feedback-close-layer").child("feedback-close")) ?? ui.Rect.zero()
+    assert (close.w - 28.0).abs() < 0.5 && (close.h - 28.0).abs() < 0.5
+    assert (close.x - 820.0).abs() < 1.5 && (close.y - (dlg.y + 16.0)).abs() < 1.5
+    let content = over.child("feedback-content")
+    let title = w.rect_of(content.child("feedback-header").child("feedback-title")) ?? ui.Rect.zero()
+    assert (title.x - 440.0).abs() < 1.0 && (title.h - 16.0).abs() < 0.5
+    assert (title.y - (dlg.y + 24.0)).abs() < 1.5
+    let msg = w.rect_of(content.child("feedback-fields").child("feedback-message-field").child("feedback-message-box")) ?? ui.Rect.zero()
+    assert (msg.x - 440.0).abs() < 1.0 && (msg.w - 400.0).abs() < 1.0 && (msg.h - 64.0).abs() < 0.5
+    let email = w.rect_of(content.child("feedback-fields").child("feedback-email-field").child("feedback-email")) ?? ui.Rect.zero()
+    assert (email.x - 440.0).abs() < 1.0 && (email.w - 400.0).abs() < 1.0 && (email.h - 32.0).abs() < 0.5
+    // No logs: Cancel + Send at the right, disabled until a message is typed.
+    let footer = content.child("feedback-footer")
+    assert w.rect_of(footer.child("feedback-send-with-log")).is_none()
+    let send = w.rect_of(footer.child("feedback-send")) ?? ui.Rect.zero()
+    let cancel = w.rect_of(footer.child("feedback-cancel")) ?? ui.Rect.zero()
+    assert (send.h - 32.0).abs() < 0.5 && send.w > 50.0
+    assert (send.x + send.w - 840.0).abs() < 1.5
+    assert (cancel.x + cancel.w + 8.0 - send.x).abs() < 1.5
+    assert (dlg.y + dlg.h - (send.y + send.h) - 24.0).abs() < 1.5
+
+    // With logs available, the two original buttons show; a typed message enables review.
+    s.platform.feedback.preview = "line one"
+    s.platform.feedback.logs = false
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, overlay_test_draw)
+    let footer2 = content.child("feedback-footer")
+    let without = w.rect_of(footer2.child("feedback-send-without-log")) ?? ui.Rect.zero()
+    let withl = w.rect_of(footer2.child("feedback-send-with-log")) ?? ui.Rect.zero()
+    assert without.w > 80.0 && (without.h - 32.0).abs() < 0.5
+    assert withl.w > 80.0 && (withl.h - 32.0).abs() < 0.5
+    assert (withl.x + withl.w - 840.0).abs() < 1.5
+    assert (without.x + without.w + 8.0 - withl.x).abs() < 1.5
+    // "See what's sent" link-button is 24pt tall.
+    let logs_btn = w.rect_of(content.child("feedback-fields").child("feedback-logs-field").child("feedback-logs-row").child("feedback-logs")) ?? ui.Rect.zero()
+    assert (logs_btn.h - 24.0).abs() < 0.5 && logs_btn.x == 440.0
+
+    // Review step: Send without log arms the confirmation; the message stays reviewed first.
+    s.platform.feedback.message = "Something broke"
+    let cmds = ui.Cmds.new<StudioMsg>()
+    update_studio(ws, mut s, .Platform(.FeedbackReview(false)))
+    assert s.platform.confirm == "feedback"
+    assert s.platform.feedback.logs == false
+    // Send with log arms only when a log preview is available; here the preview exists.
+    update_studio(ws, mut s, .Platform(.Cancel))
+    update_studio(ws, mut s, .Platform(.FeedbackReview(true)))
+    assert s.platform.confirm == "feedback"
+    assert s.platform.feedback.logs == true
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, overlay_test_draw)
+    let review_actions = content.child("feedback-group").child("feedback-review-actions")
+    let rs = w.rect_of(review_actions.child("feedback-send")) ?? ui.Rect.zero()
+    let re = w.rect_of(review_actions.child("feedback-edit")) ?? ui.Rect.zero()
+    assert rs.w > 80.0 && (rs.h - 32.0).abs() < 0.5 && (rs.x + rs.w - 840.0).abs() < 1.5
+    assert re.w > 40.0 && (re.x + re.w + 8.0 - rs.x).abs() < 1.5
+    let _ = cmds
+    w.close()
+    }
+    }
+}
+
+test "onboarding agent step pre-selects the first ready agent and keeps buttons on one line" {
+    let w = ui.Scene.open<PlatformSetupMsg>(256, 1280.0, 800.0)
+    let sh = ui.Window.headless(.Dark)
+    let s = PlatformSetupState {
+        profile: cutfac.desktop.Profile { dir: "/p", library: "/l", locale: "en", step: "agent" }
+    }
+    s.agents = [
+        cutfac.core.AgentReadiness { agent: "claude", state: "ready", version: "2.1.358", fix: "" },
+        cutfac.core.AgentReadiness { agent: "codex", state: "ready", version: "0.130.0", fix: "" },
+        cutfac.core.AgentReadiness { agent: "opencode", state: "missing", version: "", fix: "" },
+        cutfac.core.AgentReadiness { agent: "antigravity", state: "ready", version: "1.7.0", fix: "" },
+    ]
+    setup_draw_at(mut w, mut sh, s)
+    let base = ui.key("setup-root").child("setup-content")
+    // No sample link on the onboarding welcome/header.
+    assert w.rect_of(base.child("setup-header").child("setup-header-actions").child("practice-browse")).is_none()
+    let cards = base.child("setup-main").child("setup-body-agent").child("setup-agent-cards")
+    // First ready agent (Claude Code) is shown as picked; the next ready one is not.
+    let picked0 = w.rect_of(cards.child("setup-agent-0").child("picked")) ?? ui.Rect.zero()
+    assert picked0.w > 50.0 && (picked0.h - 16.8).abs() < 1.0
+    assert w.rect_of(cards.child("setup-agent-1").child("picked")).is_none()
+    // Skipped setup copy in the header; Back / Next labels stay single-line at 18.9pt.
+    let actions = base.child("setup-main").child("setup-body-agent").child("setup-agent-actions")
+    let back = w.rect_of(actions.child("setup-back")) ?? ui.Rect.zero()
+    let next = w.rect_of(actions.child("setup-next")) ?? ui.Rect.zero()
+    assert (back.w - 67.4).abs() < 1.0 && (back.h - 37.8).abs() < 1.0
+    assert (next.w - 84.5).abs() < 1.0 && (next.h - 37.8).abs() < 1.0
+    let blabel = w.rect_of(actions.child("setup-back").child("label")) ?? ui.Rect.zero()
+    let nlabel = w.rect_of(actions.child("setup-next").child("label")) ?? ui.Rect.zero()
+    assert (blabel.h - 18.9).abs() < 1.0 && (nlabel.h - 18.9).abs() < 1.0
+    assert (blabel.x - (back.x + back.w / 2.0 - blabel.w / 2.0)).abs() < 1.5
+    // The header language trigger and its arrow icon also stay single-line.
+    let skip = w.rect_of(base.child("setup-header").child("setup-header-actions").child("setup-skip-top")) ?? ui.Rect.zero()
+    assert (skip.w - 112.2).abs() < 1.0 && (skip.h - 29.4).abs() < 1.0
+    w.close()
+
+    // Moving on from the agent step keeps the shown default as the chosen agent.
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let s2 = PlatformSetupState {
+                profile: cutfac.desktop.Profile { dir: "/p", library: "/l", locale: "en", step: "agent" }
+            }
+            s2.agents = [
+                cutfac.core.AgentReadiness { agent: "claude", state: "missing", version: "", fix: "" },
+                cutfac.core.AgentReadiness { agent: "codex", state: "ready", version: "0.130.0", fix: "" },
+                cutfac.core.AgentReadiness { agent: "opencode", state: "missing", version: "", fix: "" },
+                cutfac.core.AgentReadiness { agent: "antigravity", state: "missing", version: "", fix: "" },
+            ]
+            let cmds = ui.Cmds.new<PlatformSetupMsg>()
+            on_setup(mut s2, .Next, mut cmds)
+            assert s2.profile.step == "make"
+            assert s2.profile.draft.agent == "codex"
+        }
+    }
+}
+
+test "onboarding access rows show the granted On state like ref 47" {
+    let w = ui.Scene.open<PlatformSetupMsg>(256, 1280.0, 800.0)
+    let sh = ui.Window.headless(.Dark)
+    let s = PlatformSetupState {
+        profile: cutfac.desktop.Profile { dir: "/p", library: "/l", locale: "en", step: "access" }
+    }
+    s.permission_screen = "authorized"
+    s.permission_accessibility = "authorized"
+    setup_draw_at(mut w, mut sh, s)
+    let card = ui.key("setup-root").child("setup-content").child("setup-main").child("setup-body-access").child("setup-access-card")
+    let on0 = w.rect_of(card.child("setup-access-screen").child("on-state")) ?? ui.Rect.zero()
+    let on1 = w.rect_of(card.child("setup-access-accessibility").child("on-state")) ?? ui.Rect.zero()
+    assert on0.w > 20.0 && (on0.h - 16.8).abs() < 1.0
+    assert on1.w > 20.0 && (on1.h - 16.8).abs() < 1.0
+    assert (on1.y - on0.y - 46.2).abs() < 1.0
+    assert w.rect_of(card.child("setup-access-screen").child("turn-on")).is_none()
+    // Right-aligned in the row: card right edge minus 16*1.05 pad.
+    let card_r = w.rect_of(card) ?? ui.Rect.zero()
+    assert (on0.x + on0.w - (card_r.x + card_r.w - 16.8 - 1.0)).abs() < 1.5
+    w.close()
+}
+
+test "feedback dialog shows the log variant with error count and log preview toggle" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let _ = cutfac.core.init_workspace("/studio", "Studio", "claude")?
+            let ws = cutfac.core.open_workspace("/studio")?
+            let s = platform_test_state()
+            s.platform.open = true
+            s.platform.profile.dir = "/profile"
+            s.platform.profile.locale = "en"
+            s.platform.section = .Feedback
+            s.platform.feedback = StudioFeedback { via: "board", message: "Something broke", email: "" }
+            s.platform.feedback.preview = "{\"level\":\"ERROR\",\"msg\":\"a\"}\n{\"level\":\"INFO\",\"msg\":\"b\"}\n{\"level\":\"FATAL\",\"msg\":\"c\"}"
+            s.platform.feedback.logs_loaded = true
+            let w = ui.Scene.open<StudioMsg>(256, 1280.0, 800.0)
+            let sh = ui.Window.headless(.Dark)
+            w.invalidate()
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, overlay_test_draw)
+            let content = ui.key("platform-overlay").child("feedback-dialog").child("feedback-content")
+            let logs_field = content.child("feedback-fields").child("feedback-logs-field")
+            // The error count line shows when the log holds ERROR/FATAL lines.
+            let errs = w.rect_of(logs_field.child("feedback-logs-errors")) ?? ui.Rect.zero()
+            assert errs.w > 300.0 && errs.h > 30.0
+            let hint = w.rect_of(logs_field.child("feedback-logs-hint")) ?? ui.Rect.zero()
+            assert (hint.y - (errs.y + errs.h + 12.0)).abs() < 1.5
+            let see = w.rect_of(logs_field.child("feedback-logs-row").child("feedback-logs")) ?? ui.Rect.zero()
+            assert (see.h - 24.0).abs() < 0.5
+            assert (see.y - (hint.y + hint.h)).abs() < 1.5
+            assert w.rect_of(logs_field.child("feedback-log-body")).is_none()
+            let footer = content.child("feedback-footer")
+            let without = w.rect_of(footer.child("feedback-send-without-log")) ?? ui.Rect.zero()
+            let withl = w.rect_of(footer.child("feedback-send-with-log")) ?? ui.Rect.zero()
+            assert (without.w - 130.2).abs() < 1.0 && (without.h - 32.0).abs() < 0.5
+            assert (withl.w - 110.0).abs() < 1.0 && (withl.h - 32.0).abs() < 0.5
+            assert (withl.x + withl.w - 840.0).abs() < 1.5
+            assert (without.x + without.w + 8.0 - withl.x).abs() < 1.5
+            // "See what's sent" only toggles the preview; it never attaches the log by itself.
+            update_studio(ws, mut s, .Platform(.FeedbackLogs))
+            assert s.platform.feedback.show_preview && !s.platform.feedback.logs
+            assert s.platform.feedback.preview.len() > 0
+            w.invalidate()
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, overlay_test_draw)
+            let preview = w.rect_of(logs_field.child("feedback-log-body")) ?? ui.Rect.zero()
+            assert preview.w > 380.0 && preview.h > 50.0
+            // Review with log attaches logs only after it exists; without a preview it is refused.
+            update_studio(ws, mut s, .Platform(.FeedbackReview(true)))
+            assert s.platform.confirm == "feedback" && s.platform.feedback.logs
+            update_studio(ws, mut s, .Platform(.Cancel))
+            s.platform.feedback.preview = ""
+            s.platform.feedback.logs_loaded = true
+            update_studio(ws, mut s, .Platform(.FeedbackReview(true)))
+            assert s.platform.confirm.is_empty() && !s.platform.error_text.is_empty()
+            w.close()
+        }
+    }
 }
 
 test "error window renders headlessly" {
@@ -628,5 +1136,46 @@ test "error window renders headlessly" {
     let sh = ui.Window.headless(.Dark)
     let kind = w.step_with(s, mut sh, ui.OutlineText {}, draw_setup_error)
     assert !(kind is .Idle)
+    let quit = w.rect_of(ui.key("setup-error-root").child("setup-error-quit")) ?? ui.Rect.zero()
+    assert quit.w > 30.0 && quit.h > 20.0
     w.close()
+}
+
+test "practice picker opens as a modal from anywhere and privacy opens from the palette" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        let _ = cutfac.core.init_workspace("/studio", "Studio", "claude")?
+        let ws = cutfac.core.open_workspace("/studio")?
+        let s = platform_test_state()
+        s.platform.profile.dir = "/profile"
+        s.platform.profile.locale = "en"
+        // From a closed panel: the palette message opens the picker as its own modal.
+        update_studio(ws, mut s, platform_open_practice_msg())
+        assert s.platform.open && s.platform.practice.open && s.platform.practice.solo
+        let w = ui.Scene.open<StudioMsg>(256, 1280.0, 800.0)
+        let sh = ui.Window.headless(.Dark)
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, overlay_test_draw)
+        let dlg = w.rect_of(ui.key("platform-overlay").child("practice-dialog")) ?? ui.Rect.zero()
+        assert (dlg.w - 448.0).abs() < 0.5 && (dlg.x - 416.0).abs() < 0.5
+        let close = w.rect_of(ui.key("platform-overlay").child("practice-dialog").child("practice-close-layer").child("practice-close")) ?? ui.Rect.zero()
+        assert (close.w - 28.0).abs() < 0.5 && (close.x - 820.0).abs() < 1.5
+        // Closing it leaves no section dialog behind.
+        on_platform(ws, mut s, .Practice(.Back))
+        assert !s.platform.open && !s.platform.practice.open
+        // From another section: the picker works there too and closing returns to that dialog.
+        on_platform(ws, mut s, .Section(4u8))
+        assert s.platform.open && s.platform.section == .Plan
+        on_platform(ws, mut s, .Practice(.Browse))
+        assert s.platform.practice.open && !s.platform.practice.solo
+        on_platform(ws, mut s, .Practice(.Back))
+        assert s.platform.open && !s.platform.practice.open && s.platform.section == .Plan
+        // Palette privacy entry opens the Privacy section dialog from a closed panel.
+        on_platform(ws, mut s, .Close)
+        assert !s.platform.open
+        update_studio(ws, mut s, platform_open_privacy_msg())
+        assert s.platform.open && s.platform.section == .Privacy
+        w.close()
+    }
+    }
 }
