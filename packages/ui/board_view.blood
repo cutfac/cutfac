@@ -982,6 +982,12 @@ priv fn board_paint_dashed_border(mut c: ui.canvas.Ctx, w: f32, h: f32, ink: ui.
     c.arc(ui.canvas.Pt.new(x0 + r, y0 + r), r, half_pi * 3.0, half_pi * 4.0, st)
 }
 
+priv fn new_video_footage_leaf(path: str) -> str {
+    let parts = path.split("/")
+    if parts.len() == 0 { return "" }
+    parts[parts.len() - 1].clone()
+}
+
 priv fn draw_new_video_page(s: StudioState, mut v: ui.View<StudioMsg>, w: f32, h: f32) {
     let stack_w = if w >= 768.0 { 728.0f32 } else { ui.nonneg_f32(w - 40.0) }
     let narrow = stack_w < 728.0
@@ -1034,14 +1040,13 @@ priv fn draw_new_video_page(s: StudioState, mut v: ui.View<StudioMsg>, w: f32, h
                 "Suggest three videos we can make now and explain which one to start with.",
                 "지금 만들 수 있는 영상 아이디어 세 가지와 그중 하나를 먼저 추천하는 이유를 알려 줘.",
             )
-            let blank_prompt = tr(s.ko, "Start from a blank canvas", "빈 캔버스에서 시작")
             let ref_prompt = tr(s.ko, "Use a reference", "참고 자료로 시작")
             let idea_prompt = tr(s.ko, "Develop an idea", "아이디어 구체화")
             let script_prompt = tr(s.ko, "I have a script", "대본이 있어요")
             let now_prompt = tr(s.ko, "Make it now", "바로 만들기")
             v.row("sugg-row-1", ui.Box { w: .Hug, h: .Fixed { pt: 32.0 }, gap: 8.0, align: .Center }, |mut v| {
                 board_btn(mut v, "suggest-ideas", tr(s.ko, "Suggest ideas", "아이디어 추천받기"), "lightbulb", .Primary, .Md, true, .NewVideoText(suggest_prompt.clone()))
-                board_btn(mut v, "start-blank", tr(s.ko, "Start from blank canvas", "빈 캔버스에서 시작"), "panels-top-left", .Secondary, .Md, true, .NewVideoText(blank_prompt.clone()))
+                board_btn(mut v, "start-blank", tr(s.ko, "Start from blank canvas", "빈 캔버스에서 시작"), "panels-top-left", .Secondary, .Md, true, .StartBlank)
                 board_btn(mut v, "use-reference", tr(s.ko, "Use a reference", "참고 자료로 시작"), "link", .Outline, .Md, true, .NewVideoText(ref_prompt.clone()))
                 board_btn(mut v, "develop-idea", tr(s.ko, "Develop an idea", "아이디어 구체화"), "sparkles", .Outline, .Md, true, .NewVideoText(idea_prompt.clone()))
             })
@@ -1059,20 +1064,48 @@ priv fn draw_new_video_page(s: StudioState, mut v: ui.View<StudioMsg>, w: f32, h
                     board_paint_dashed_border(mut c, stack_w, 62.0, dash_ink)
                 })
                 v.decorative()
-                v.row("new-video-dropzone-content", ui.Box {
-                    w: .Fixed { pt: stack_w }, h: .Fixed { pt: 62.0 },
-                    gap: 12.0, align: .Center, justify: .Center
-                }, |mut v| {
-                    board_btn(mut v, "edit-clip", tr(s.ko, "Edit a clip", "클립 편집"), "film", .Ghost, .Sm, true, .NewVideoText(tr(s.ko, "Edit a clip: ", "클립 편집: ")))
-                    th_text(
-                        mut v,
-                        "drop-hint",
-                        tr(s.ko, "Drop a video or picture to edit it. Attach multiple files as references.", "편집할 영상이나 이미지를 여기에 놓으세요. 여러 파일은 참고 자료로 붙어요."),
-                        12.0,
-                        400u16,
-                        th_muted_fg(),
-                    )
-                })
+                if !s.board.footage.is_empty() {
+                    let leaf = new_video_footage_leaf(s.board.footage.clone())
+                    let name_font = th_font(13.0, 500u16)
+                    let name_st = v.style(ui.Style { font: name_font, color: .Some(th_fg()) })
+                    let name_w = ui.nonneg_f32(stack_w - 96.0)
+                    let shown = board_one_line(mut v, leaf.clone(), name_font, name_w)
+                    v.row("held-footage", ui.Box {
+                        w: .Fixed { pt: stack_w }, h: .Fixed { pt: 62.0 },
+                        gap: 8.0, align: .Center, justify: .Center
+                    }, |mut v| {
+                        th_icon(mut v, "held-footage-icon", "film", 14.0, th_muted_fg())
+                        v.text_box("held-footage-name", shown, .Fixed { pt: name_w }, .Fixed { pt: 20.0 }, name_st)
+                        v.describe(0u8, leaf)
+                        board_icon_btn_on(
+                            mut v,
+                            "held-footage-remove",
+                            "x",
+                            .Ghost,
+                            28.0,
+                            14.0,
+                            true,
+                            true,
+                            StudioMsg.Board(.ClearFootage),
+                            th_bg(),
+                        )
+                    })
+                } else {
+                    v.row("new-video-dropzone-content", ui.Box {
+                        w: .Fixed { pt: stack_w }, h: .Fixed { pt: 62.0 },
+                        gap: 12.0, align: .Center, justify: .Center
+                    }, |mut v| {
+                        board_btn(mut v, "edit-clip", tr(s.ko, "Edit a clip", "클립 편집"), "film", .Ghost, .Sm, true, .EditClip)
+                        th_text(
+                            mut v,
+                            "drop-hint",
+                            tr(s.ko, "Drop a video or picture to edit it. Attach multiple files as references.", "편집할 영상이나 이미지를 여기에 놓으세요. 여러 파일은 참고 자료로 붙어요."),
+                            12.0,
+                            400u16,
+                            th_muted_fg(),
+                        )
+                    })
+                }
             })
             v.spacer("footer-gap", .Fill, .Fixed { pt: 32.0 })
             let footer_font = th_font(12.0, 400u16)

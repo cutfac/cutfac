@@ -1,0 +1,198 @@
+namespace cutfac.core
+
+// Local clip import regression tests. Everything runs in an isolated MemFs with a fixed clock
+// and the process test layer, so no real media tool or file outside the test tree is touched.
+
+priv fn imi_test_ws() -> Workspace needs { std.sys.Fs } fails { WorkspaceError } {
+    let _ = init_workspace("/studio", "Import Media", "claude")?
+    open_workspace("/studio")?
+}
+
+priv fn imi_test_source(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = std.path.parent(path.clone()) ?? ""
+    if !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    std.sys.Fs.write(path, std.bytes.of_str(content))?
+    ()
+}
+
+priv fn imi_test_rejected(ws: Workspace, id: str, source: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    try {
+        let _ = import_item_media(ws, id.clone(), source)?
+        false
+    } catch {
+        WorkspaceError.NotFound { .. } | WorkspaceError.PathEscape { .. } |
+        WorkspaceError.InvalidConfig { .. } | WorkspaceError.Io { .. } => true
+    }
+}
+
+test "media_aspect_tag matches the upload server aspect table and tolerance" {
+    assert media_aspect_tag(1080, 1920) == .Some("9x16")
+    assert media_aspect_tag(1080, 1350) == .Some("4x5")
+    assert media_aspect_tag(1080, 1440) == .Some("3x4")
+    assert media_aspect_tag(1080, 1080) == .Some("1x1")
+    assert media_aspect_tag(1920, 1080) == .Some("16x9")
+    assert media_aspect_tag(0, 1920) == .None
+    assert media_aspect_tag(1920, 0) == .None
+    assert media_aspect_tag(0, 0) == .None
+    // Tolerance is two percent: 1080/1885 is within it, 1080/1878 is outside it.
+    assert media_aspect_tag(1080, 1885) == .Some("9x16")
+    assert media_aspect_tag(1080, 1878) == .None
+    // A ratio between table entries matches none.
+    assert media_aspect_tag(650, 1000) == .None
+}
+
+test "import copies a chosen clip with upload naming and never overwrites" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        let ws = imi_test_ws()?
+        let (id, _) = create_item(ws, "Clip item", "", "", "")?
+        imi_test_source("/media/morning-coffee.mp4", "first bytes")?
+        let rel = import_item_media(ws, id.clone(), "/media/morning-coffee.mp4")?
+        assert rel == "items/$id/morning-coffee.mp4"
+        assert ws.read_text(rel.clone())? == "first bytes"
+
+        // An aspect tag on the source name is stripped; without a probe result no tag is added.
+        imi_test_source("/media/[9x16] second.webm", "second bytes")?
+        let tagged = import_item_media(ws, id.clone(), "/media/[9x16] second.webm")?
+        assert tagged == "items/$id/second.webm"
+        assert ws.read_text(tagged.clone())? == "second bytes"
+
+        // A second clip with an existing name gets -2, and the first file keeps its bytes.
+        imi_test_source("/other/morning-coffee.mp4", "other bytes")?
+        let second = import_item_media(ws, id.clone(), "/other/morning-coffee.mp4")?
+        assert second == "items/$id/morning-coffee-2.mp4"
+        assert ws.read_text("items/$id/morning-coffee.mp4")? == "first bytes"
+        assert ws.read_text(second.clone())? == "other bytes"
+
+        imi_test_source("/third/morning-coffee.mp4", "third bytes")?
+        let third = import_item_media(ws, id.clone(), "/third/morning-coffee.mp4")?
+        assert third == "items/$id/morning-coffee-3.mp4"
+        assert ws.read_text(third.clone())? == "third bytes"
+        assert ws.read_text("items/$id/morning-coffee.mp4")? == "first bytes"
+
+        // Extensions are normalized to lowercase.
+        imi_test_source("/media/Upper.MOV", "upper bytes")?
+        let upper = import_item_media(ws, id.clone(), "/media/Upper.MOV")?
+        assert upper == "items/$id/Upper.mov"
+    }
+}
+
+test "import rejects invalid sources, names, sizes and missing items" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        let ws = imi_test_ws()?
+        let (id, _) = create_item(ws, "Clip item", "", "", "")?
+        imi_test_source("/media/clip.mp4", "bytes")?
+        imi_test_source("/media/notes.txt", "text")?
+        imi_test_source("/media/empty.mp4", "")?
+        imi_test_source("/media/.clip.mp4", "bytes")?
+
+        assert imi_test_rejected(ws, id.clone(), "media/clip.mp4")
+        assert imi_test_rejected(ws, id.clone(), "/media/missing.mp4")
+        assert imi_test_rejected(ws, id.clone(), "/media/empty.mp4")
+        assert imi_test_rejected(ws, id.clone(), "/media/notes.txt")
+        assert imi_test_rejected(ws, id.clone(), "/media/.clip.mp4")
+
+        let long = std.bytes.Bytes.new()
+        let i: u64 = 0
+        while i < 240 {
+            long.push_byte(97)
+            i += 1
+        }
+        long.push_str(".mp4")
+        let long_name = long.to_str() ?? "x.mp4"
+        imi_test_source("/media/$long_name", "bytes")?
+        assert imi_test_rejected(ws, id.clone(), "/media/$long_name")
+
+        // Missing items report the same NotFound message as other item reads.
+        let missing_item = try {
+            let _ = import_item_media(ws, "missing-item", "/media/clip.mp4")?
+            ""
+        } catch {
+            WorkspaceError.NotFound { message } => message.clone()
+            WorkspaceError.PathEscape { .. } | WorkspaceError.InvalidConfig { .. } |
+            WorkspaceError.Io { .. } => "wrong error"
+        }
+        assert missing_item == "Item not found: missing-item"
+
+        // Nothing from the rejections landed in the item folder.
+        assert !(ws.exists("items/$id/clip.mp4")?)
+        assert !(ws.exists("items/$id/notes.txt")?)
+        assert !(ws.exists("items/$id/.clip.mp4")?)
+        assert !(ws.exists("items/$id/$long_name")?)
+        assert ws.list_dir("items/$id")?.len() == 2
+    }
+}
+
+test "import resolves a symlinked source to the real file" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        let ws = imi_test_ws()?
+        let (id, _) = create_item(ws, "Linked clip", "", "", "")?
+        imi_test_source("/real/clip.mp4", "real bytes")?
+        std.sys.Fs.make_dir_all("/media")?
+        std.sys.Fs.symlink("/real/clip.mp4", "/media/link.mp4")?
+        let rel = import_item_media(ws, id.clone(), "/media/link.mp4")?
+        assert rel == "items/$id/link.mp4"
+        assert ws.read_text(rel)? == "real bytes"
+        // A dangling symlink is rejected like a missing source.
+        std.sys.Fs.symlink("/real/missing.mp4", "/media/dangling.mp4")?
+        assert imi_test_rejected(ws, id.clone(), "/media/dangling.mp4")
+    }
+}
+
+priv fn imi_test_chflags(path: str, lock: bool) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("chflags")
+    std.sys.arg(mut cmd, if lock { "uchg" } else { "nouchg" })
+    std.sys.arg(mut cmd, path)
+    try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+        std.sys.Nonzero { .. } => false
+    }
+}
+
+test "import streams a locked source without copying its flags or leaving a staged file" {
+    provide { std.sys.Host } {
+        if !std.os.macos() { return }
+        let t = std.test.TempDir.with_prefix("cutfac-import-locked-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let base = std.test.TempDir.path(t)
+        let root = "$base/studio"
+        let _ = init_workspace(root, "Locked", "queue")?
+        let ws = open_workspace(root)?
+        let (id, _) = create_item(ws, "Locked clip", "", "", "")?
+        let source = "$base/locked.mp4"
+        std.sys.Fs.write(source.clone(), std.bytes.of_str("locked bytes payload"))?
+        assert imi_test_chflags(source.clone(), true)
+        defer {
+            let _ = imi_test_chflags(source.clone(), false)
+        }
+        let rel = import_item_media(ws, id.clone(), source.clone())?
+        assert rel == "items/$id/locked.mp4"
+        assert ws.read_text(rel.clone())? == "locked bytes payload"
+        let entries = ws.list_dir("items/$id")?
+        let staged = false
+        let copied = 0u64
+        for entry in entries {
+            if entry.name.starts_with(".staged-import-") {
+                staged = true
+            }
+            if entry.name == "locked.mp4" {
+                copied += 1u64
+            }
+        }
+        assert !staged && copied == 1u64
+        // The copied file must not inherit the source's locked flag.
+        let dst_abs = ws.checked_path(rel.clone())?
+        let removed = try {
+            std.sys.Fs.remove(dst_abs)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        assert removed
+        assert !(ws.exists(rel)?)
+    }
+}

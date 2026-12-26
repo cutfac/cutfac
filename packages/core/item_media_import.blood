@@ -1,0 +1,333 @@
+namespace cutfac.core
+
+/// Maximum bytes allowed for a media name: stem + extension + room for a 15-byte suffix,
+/// matching the upload server's naming budget.
+priv const IMP_MAX_NAME_BYTES: u64 = 255
+
+/// Upper bound for the `-2`, `-3`, ... conflict suffix search.
+priv const IMP_MAX_SUFFIX: u64 = 9999
+
+/// Aspect tag for a probed frame size, using the upload server's table and tolerance.
+pub fn media_aspect_tag(width: u64, height: u64) -> Option<str> {
+    if width == 0 || height == 0 {
+        return .None
+    }
+    let ratio = width.to_f64() / height.to_f64()
+    let aspects: Vec<(str, f64)> = [
+        ("9x16", 0.5625),
+        ("4x5", 0.8),
+        ("3x4", 0.75),
+        ("1x1", 1.0),
+        ("16x9", 1.7777777777777777),
+    ]
+    let i: u64 = 0
+    while i < aspects.len() {
+        let target = aspects[i].1
+        if (ratio / target - 1.0).abs() < 0.02 {
+            return .Some(aspects[i].0.clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn imp_has_nul(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == 0 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn imp_basename(raw: str) -> str {
+    let normalized = raw.replace("\\", "/")
+    let parts = normalized.split("/")
+    if parts.len() == 0 {
+        return ""
+    }
+    parts[parts.len() - 1].clone()
+}
+
+priv fn imp_extension(name: str) -> str {
+    let dot: Option<u64> = .None
+    let i: u64 = name.len()
+    while i > 0 {
+        i -= 1
+        if name.byte(i) == 46 {
+            dot = .Some(i)
+            break
+        }
+    }
+    match dot {
+        .Some(at) => std.text.lower(name[(at + 1)..name.len()].clone()),
+        .None => "",
+    }
+}
+
+priv fn imp_is_media_ext(ext: str) -> bool {
+    ext == "mp4" || ext == "mov" || ext == "webm" || ext == "m4v" ||
+        ext == "jpg" || ext == "jpeg" || ext == "png" || ext == "webp" || ext == "gif"
+}
+
+/// Remove a leading `[9x16] `-style aspect tag from a media name.
+priv fn imp_strip_aspect_tag(name: str) -> str {
+    let n = name.len()
+    if n >= 5 && name.byte(0) == 91 {
+        let i: u64 = 1
+        while i < n && name.byte(i) >= 48 && name.byte(i) <= 57 {
+            i += 1
+        }
+        if i > 1 && i + 2 < n && (name.byte(i) == 120 || name.byte(i) == 88) {
+            let j = i + 1
+            while j < n && name.byte(j) >= 48 && name.byte(j) <= 57 {
+                j += 1
+            }
+            if j > i + 1 && j < n && name.byte(j) == 93 {
+                let k = j + 1
+                while k < n && (name.byte(k) == 32 || name.byte(k) == 9) {
+                    k += 1
+                }
+                if k < n {
+                    return name[k..n].clone()
+                }
+            }
+        }
+    }
+    name.clone()
+}
+
+/// Chunk size for bounded-memory media copies.
+priv const IMP_COPY_CHUNK_BYTES: u64 = 1_048_576
+priv const IMP_STAGE_ATTEMPTS: u64 = 64
+
+/// Create a fresh hidden staging file inside the item folder.
+priv fn imp_create_stage(ws: Workspace, item_rel: str) -> (str, str, std.os.Fd) needs { std.sys.Fs } fails { WorkspaceError } {
+    let attempt: u64 = 0
+    while attempt < IMP_STAGE_ATTEMPTS {
+        let rel = "$item_rel/.staged-import-$attempt"
+        let abs = ws.checked_path(rel.clone())?
+        let opened: Option<std.os.Fd> = try {
+            .Some(std.sys.Fs.open_mode_os(
+                std.path.OsPath.from_str(abs.clone()),
+                std.sys.OpenHow.ReadWriteCreateNew,
+                384u32,
+            )?)
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == std.sys.IoKind.Exists {
+                    .None
+                } else {
+                    fail .Io { message: "Could not stage the clip" }
+                }
+            }
+        }
+        match opened {
+            .Some(fd) => return (rel, abs, fd)
+            .None => attempt += 1
+        }
+    }
+    fail .Io { message: "Could not stage the clip" }
+}
+
+/// Remove only our own staged regular file.
+priv fn imp_remove_staged(abs: str) needs { std.sys.Fs } {
+    let kind: Option<std.sys.FileKind> = try {
+        .Some(std.sys.Fs.lstat(abs.clone())?.kind)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    match kind {
+        .Some(.File) => {
+            let _ = std.sys.Fs.remove(abs.clone()) ?? ()
+        }
+        _ => ()
+    }
+}
+
+/// Copy exactly `expected_len` bytes in bounded chunks; stop on short read or changed source.
+priv fn imp_stream_copy(src_fd: std.os.Fd, dst_fd: std.os.Fd, expected_len: u64) -> bool needs { std.sys.Fs } {
+    let chunk = std.bytes.Bytes.with_capacity(IMP_COPY_CHUNK_BYTES)
+    let total: u64 = 0
+    while total < expected_len {
+        chunk.clear()
+        chunk.reserve(IMP_COPY_CHUNK_BYTES)
+        let remaining = expected_len - total
+        let want = if remaining < IMP_COPY_CHUNK_BYTES { remaining } else { IMP_COPY_CHUNK_BYTES }
+        let got = try {
+            std.sys.Fs.read_some_max(src_fd, mut chunk, want)?
+        } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if got == 0u64 {
+            return false
+        }
+        let wrote = try {
+            std.sys.Fs.write_all(dst_fd, chunk.view_of())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !wrote {
+            return false
+        }
+        total += got
+    }
+    let after = try {
+        std.sys.Fs.stat_fd(src_fd)?
+    } catch {
+        std.sys.IoError { .. } => return false
+    }
+    after.kind == .File && after.len == expected_len
+}
+
+/// Stream the source into a new staged file with default (unlocked) attributes.
+priv fn imp_write_stage(ws: Workspace, item_rel: str, real_source: str, expected_len: u64) -> Option<str> needs { std.sys.Fs } fails { WorkspaceError } {
+    let (stage_rel, stage_abs, dst_fd) = imp_create_stage(ws, item_rel)?
+    let src_fd_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Fs.open(real_source.clone(), std.sys.OpenHow.Read)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(src_fd) = src_fd_opt else {
+        std.sys.Fs.close_quiet(move dst_fd)
+        imp_remove_staged(stage_abs)
+        return .None
+    }
+    let src_ok = try {
+        let s = std.sys.Fs.stat_fd(src_fd)?
+        s.kind == .File && s.len == expected_len
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let copied = src_ok && imp_stream_copy(src_fd, dst_fd, expected_len)
+    std.sys.Fs.close_quiet(move src_fd)
+    std.sys.Fs.close_quiet(move dst_fd)
+    if !copied {
+        imp_remove_staged(stage_abs)
+        return .None
+    }
+    let _ = stage_rel
+    .Some(stage_abs)
+}
+
+/// Copy a local video or image file into an item folder and return its workspace-relative path.
+/// The name follows the upload server: an aspect tag from the probe, the source's cleaned stem
+/// and extension, and `-2`, `-3`, ... when that name is taken.
+pub fn import_item_media(
+    ws: Workspace,
+    id: str,
+    source: str,
+) -> str needs { std.sys.Fs, std.sys.Process } fails { WorkspaceError } {
+    let item_rel = item_dir(ws, id.clone())?
+    let _doc = get_item(ws, id.clone())?
+
+    if !source.starts_with("/") {
+        fail .InvalidConfig { message: "Clip path must be absolute: $source" }
+    }
+    let base_name = imp_basename(source.clone()).trim().clone()
+    let clean = imp_strip_aspect_tag(base_name.clone()).trim().clone()
+    if clean.is_empty() || clean.starts_with(".") || imp_has_nul(clean.clone()) {
+        fail .InvalidConfig { message: "Not a video or image file: $base_name" }
+    }
+    let ext = imp_extension(clean.clone())
+    if ext.is_empty() || !imp_is_media_ext(ext.clone()) {
+        fail .InvalidConfig { message: "Not a video or image file: $base_name" }
+    }
+    let stem = clean[0..(clean.len() - ext.len() - 1)].clone()
+    if stem.len() + ext.len() + 16 > IMP_MAX_NAME_BYTES {
+        fail .InvalidConfig { message: "File name is too long" }
+    }
+
+    // Follow a symlinked source to the real file before stat/probe/copy.
+    let real_source = try {
+        std.sys.Fs.resolve(source.clone())?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.NotFound {
+                fail .NotFound { message: "No such file: $base_name" }
+            }
+            fail .Io { message: "Could not read $base_name" }
+        }
+    }
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat(real_source.clone())?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.NotFound {
+                fail .NotFound { message: "No such file: $base_name" }
+            }
+            fail .Io { message: "Could not read $base_name" }
+        }
+    }
+    if st.kind != .File {
+        fail .InvalidConfig { message: "Not a video or image file: $base_name" }
+    }
+    if st.len == 0 {
+        fail .InvalidConfig { message: "The clip is empty: $base_name" }
+    }
+
+    let probe: Option<MediaProbe> = try {
+        .Some(probe_media(real_source.clone())?)
+    } catch {
+        MediaError.ToolUnavailable { .. } | MediaError.CommandFailed { .. } |
+        MediaError.ParseFailed { .. } => .None
+    }
+    let tag: str = match probe {
+        .Some(p) => match media_aspect_tag(p.width, p.height) {
+            .Some(a) => "[$a] ",
+            .None => "",
+        },
+        .None => "",
+    }
+
+    let lock = ws.lock_edit()?
+    defer unlock_edit(move lock)
+
+    let stage_opt = imp_write_stage(ws, item_rel.clone(), real_source.clone(), st.len)?
+    let .Some(stage_abs) = stage_opt else {
+        fail .Io { message: "Could not copy $base_name" }
+    }
+
+    let chosen = ""
+    let n: u64 = 1
+    while n <= IMP_MAX_SUFFIX && chosen.is_empty() {
+        let suffix = if n == 1 { "" } else { "-$n" }
+        let rel = "$item_rel/$tag$stem$suffix.$ext"
+        let dst = try {
+            ws.checked_path(rel.clone())?
+        } catch {
+            e => {
+                imp_remove_staged(stage_abs)
+                fail e
+            }
+        }
+        let linked = try {
+            std.sys.Fs.link_os(
+                std.path.OsPath.from_str(stage_abs),
+                std.path.OsPath.from_str(dst),
+            )?
+            true
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == std.sys.IoKind.Exists {
+                    false
+                } else {
+                    imp_remove_staged(stage_abs)
+                    fail .Io { message: "Could not copy $base_name" }
+                }
+            }
+        }
+        if linked {
+            chosen = rel
+        }
+        n += 1
+    }
+    imp_remove_staged(stage_abs)
+    if chosen.is_empty() {
+        fail .Io { message: "Could not find a free name for this clip" }
+    }
+    chosen
+}

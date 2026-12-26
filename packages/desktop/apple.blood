@@ -155,6 +155,22 @@ pub fn choose_folder() -> str needs { Apple } {
     apple_read(path)
 }
 
+/// Choose one local video or image file with a native open panel.
+pub fn choose_media() -> str needs { Apple } {
+    let pool = Apple.push()
+    defer Apple.pop(pool)
+    let panel = Apple.panel(Apple.panels())
+    Apple.files(panel, true)
+    Apple.folders(panel, false)
+    Apple.create_folders(panel, false)
+    Apple.multiple(panel, false)
+    if Apple.run(panel) != 1 { return "" }
+    let .Some(url) = Apple.url(panel) else { return "" }
+    if !Apple.local(url) { return "" }
+    let .Some(path) = Apple.path(url) else { return "" }
+    apple_read(path)
+}
+
 // AppKit dispatches GURL on the main thread. The latest valid prompt waits
 // across startup and setup until the board explicitly consumes it.
 priv fn apple_enqueue(event: AppleRef) -> bool needs { Apple } {

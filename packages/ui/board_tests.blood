@@ -651,6 +651,96 @@ test "new video composer maps its text to a drafted title and hook, shows errors
     }
 }
 
+test "new video holds a chosen clip and starts a blank canvas with it" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let ws = board_test_ws()?
+            let s = build_initial_state(ws)
+
+            // Only absolute video or image paths are held; a bad choice keeps the old clip.
+            on_board(ws, mut s, .HoldFootage("/x/notes.txt"))
+            assert s.board.footage == ""
+            assert s.board.error == "Not a video or image file: notes.txt"
+            on_board(ws, mut s, .HoldFootage("relative/clip.mp4"))
+            assert s.board.footage == ""
+            assert s.board.error == "Not a video or image file: clip.mp4"
+            on_board(ws, mut s, .HoldFootage("/in/clip.mp4"))
+            assert s.board.footage == "/in/clip.mp4"
+            assert s.board.error == ""
+
+            // The held row replaces the drop hint while keeping the 62pt dashed row.
+            on_board(ws, mut s, .ToggleCreateForm)
+            let scene = ui.Scene.open<StudioMsg>(1024, 1050.0, 746.0)
+            defer scene.close()
+            let sh = ui.Window.headless(.Dark)
+            scene.invalidate()
+            let _ = scene.step_with(s, mut sh, ui.OutlineText {}, board_full_draw)
+            let dz = ui.key("board-root").child("new-video-page").child("new-video-stack").child("new-video-dropzone")
+            assert scene.rect_of(dz.child("new-video-dropzone-content").child("edit-clip")) is .None
+            let held_rect = scene.rect_of(dz.child("held-footage")) ?? ui.Rect.zero()
+            assert held_rect.h > 61.0 && held_rect.h < 63.0
+            assert (scene.rect_of(dz.child("held-footage").child("held-footage-name")) ?? ui.Rect.zero()).w > 0.0
+            assert (scene.rect_of(dz.child("held-footage").child("held-footage-remove")) ?? ui.Rect.zero()).w > 0.0
+
+            on_board(ws, mut s, .ClearFootage)
+            assert s.board.footage == ""
+
+            // Blank canvas without footage creates "New video" and opens its Storyboard.
+            on_board(ws, mut s, .StartBlank)
+            assert s.board.error == ""
+            assert !s.board.show_create
+            let first = cutfac.core.list_items(ws)?
+            assert first.len() == 1
+            assert first[0].title == "New video"
+            assert cutfac.core.get_item(ws, first[0].id.clone())?.hook == ""
+            assert s.selected_id() == first[0].id
+            assert s.active_tab == .Storyboard
+            assert s.open_tabs.len() == 1 && s.open_tabs[0] == first[0].id
+            assert s.board.hook == "" && s.board.title == "" && s.board.footage == ""
+
+            // Composer text names the item; the hook stays empty as the original's blank canvas does.
+            on_board(ws, mut s, .NewVideoText("  Morning coffee in three shots  "))
+            on_board(ws, mut s, .StartBlank)
+            let second_id = s.selected_id()
+            assert second_id != first[0].id
+            let second_doc = cutfac.core.get_item(ws, second_id.clone())?
+            assert second_doc.title == "Morning coffee in three shots"
+            assert second_doc.hook == ""
+            assert s.board.hook == "" && s.board.title == ""
+            assert s.active_tab == .Storyboard
+
+            // Held footage is copied into the new item folder and clears from the page.
+            std.sys.Fs.make_dir_all("/media")?
+            std.sys.Fs.write("/media/clip.mp4", std.bytes.of_str("clip bytes"))?
+            on_board(ws, mut s, .HoldFootage("/media/clip.mp4"))
+            assert s.board.footage == "/media/clip.mp4"
+            assert s.board.error == ""
+            on_board(ws, mut s, .StartBlank)
+            let clip_id = s.selected_id()
+            assert clip_id != second_id
+            assert s.board.footage == ""
+            assert s.board.error == ""
+            assert s.active_tab == .Storyboard
+            assert ws.exists("items/$clip_id/clip.mp4")?
+            assert ws.read_text("items/$clip_id/clip.mp4")? == "clip bytes"
+            assert cutfac.core.get_item(ws, clip_id.clone())?.title == "New video"
+
+            // A clip that vanished before creation keeps the item and reports the failure.
+            on_board(ws, mut s, .HoldFootage("/media/gone.mp4"))
+            assert s.board.footage == "/media/gone.mp4"
+            on_board(ws, mut s, .StartBlank)
+            let failed_id = s.selected_id()
+            assert failed_id != clip_id
+            assert s.board.error.starts_with("Could not add the clip: ")
+            assert s.status_banner == s.board.error
+            assert s.active_tab == .Storyboard
+            assert cutfac.core.list_items(ws)?.len() == 4
+            assert cutfac.core.get_item(ws, failed_id.clone())?.title == "New video"
+            assert !(ws.exists("items/$failed_id/gone.mp4")?)
+        }
+    }
+}
+
 test "structured brief form toggles purpose and platforms, saves through checked patches and reverts" {
     provide { std.sys.Host, cutfac.desktop.DesktopHost } {
         provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
@@ -865,6 +955,193 @@ test "board item time and hook cache reuses unchanged items and refreshes change
             refresh_studio(ws, mut s, s.selected_id())
             assert s.board.item_cache_reads == loads2
             assert s.board.item_hooks == hooks2
+        }
+    }
+}
+
+test "send and blank canvas import held footage, keep drafts, and retry the same item" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let ws = board_test_ws()?
+            let s = build_initial_state(ws)
+            std.sys.Fs.make_dir_all("/media")?
+            std.sys.Fs.write("/media/clip.mp4", std.bytes.of_str("clip bytes"))?
+            on_board(ws, mut s, .HoldFootage("/media/clip.mp4"))
+            on_board(ws, mut s, .NewVideoText("Cut this to fifteen seconds"))
+            on_board(ws, mut s, .Create)
+            let send_id = s.selected_id()
+            assert !send_id.is_empty()
+            assert s.board.footage == "" && s.board.footage_item == ""
+            assert ws.exists("items/$send_id/clip.mp4")?
+            assert ws.read_text("items/$send_id/clip.mp4")? == "clip bytes"
+            assert s.status_banner.contains("Created")
+
+            // Blank canvas keeps the full composer text as the item's chat draft.
+            let long = "Morning coffee in three shots, close on the pour\nThen a second paragraph with the whole script the user typed"
+            on_board(ws, mut s, .NewVideoText(long.clone()))
+            on_board(ws, mut s, .StartBlank)
+            let draft_id = s.selected_id()
+            assert draft_id != send_id
+            assert cutfac.core.load_chat_draft(ws, draft_id.clone())? == long
+            assert s.chat.draft == long
+            assert cutfac.core.get_item(ws, draft_id.clone())?.hook == ""
+
+            // Failed import keeps the created item and retries into it.
+            on_board(ws, mut s, .HoldFootage("/media/missing.mp4"))
+            on_board(ws, mut s, .StartBlank)
+            let retry_id = s.selected_id()
+            assert retry_id != draft_id
+            assert s.board.footage == "/media/missing.mp4"
+            assert s.board.footage_item == retry_id
+            assert s.board.error.starts_with("Could not add the clip: ")
+            assert cutfac.core.list_items(ws)?.len() == 3
+            std.sys.Fs.write("/media/missing.mp4", std.bytes.of_str("retry bytes"))?
+            on_board(ws, mut s, .StartBlank)
+            assert s.selected_id() == retry_id
+            assert cutfac.core.list_items(ws)?.len() == 3
+            assert s.board.footage == "" && s.board.footage_item == ""
+            assert s.board.error == ""
+            assert ws.read_text("items/$retry_id/missing.mp4")? == "retry bytes"
+
+            // Create retries into the same item too.
+            on_board(ws, mut s, .HoldFootage("/media/late.mp4"))
+            on_board(ws, mut s, .NewVideoText("Retry send"))
+            on_board(ws, mut s, .Create)
+            let late_id = s.selected_id()
+            assert late_id != retry_id
+            assert s.board.footage_item == late_id
+            assert s.board.error.starts_with("Could not add the clip: ")
+            assert cutfac.core.list_items(ws)?.len() == 4
+            std.sys.Fs.write("/media/late.mp4", std.bytes.of_str("late bytes"))?
+            on_board(ws, mut s, .Create)
+            assert s.selected_id() == late_id
+            assert cutfac.core.list_items(ws)?.len() == 4
+            assert s.board.footage == "" && s.board.footage_item == ""
+            assert ws.read_text("items/$late_id/late.mp4")? == "late bytes"
+
+            // Clearing the held clip forgets the failed item.
+            on_board(ws, mut s, .HoldFootage("/media/other-missing.mp4"))
+            on_board(ws, mut s, .StartBlank)
+            let failed_id = s.selected_id()
+            assert s.board.footage_item == failed_id
+            on_board(ws, mut s, .ClearFootage)
+            assert s.board.footage == "" && s.board.footage_item == ""
+
+            // A failed item that no longer exists is forgotten and a new item is made.
+            on_board(ws, mut s, .HoldFootage("/media/gone-item.mp4"))
+            on_board(ws, mut s, .StartBlank)
+            let gone_id = s.selected_id()
+            assert s.board.footage_item == gone_id
+            std.sys.Fs.remove_tree("/board-ws/items/$gone_id")?
+            std.sys.Fs.write("/media/gone-item.mp4", std.bytes.of_str("new bytes"))?
+            on_board(ws, mut s, .StartBlank)
+            let fresh_id = s.selected_id()
+            assert s.board.error == ""
+            assert s.board.footage == "" && s.board.footage_item == ""
+            assert ws.read_text("items/$fresh_id/gone-item.mp4")? == "new bytes"
+        }
+    }
+}
+
+test "retry forgets stale footage items, keeps edited drafts, and avoids archived or replaced items" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let ws = board_test_ws()?
+            let s = build_initial_state(ws)
+            std.sys.Fs.make_dir_all("/media")?
+
+            // Send: first import fails, then NewVideoText changes -> a new item is created and gets the clip.
+            on_board(ws, mut s, .HoldFootage("/media/clip.mp4"))
+            on_board(ws, mut s, .NewVideoText("Coffee ad"))
+            on_board(ws, mut s, .Create)
+            let first = s.selected_id()
+            assert s.board.footage_item == first
+            assert !s.board.footage_item_created.is_empty()
+            std.sys.Fs.write("/media/clip.mp4", std.bytes.of_str("clip bytes"))?
+            on_board(ws, mut s, .NewVideoText("Tea festival recap with crowd shots first"))
+            assert s.board.footage_item == "" && s.board.footage_item_created == ""
+            on_board(ws, mut s, .Create)
+            let second = s.selected_id()
+            assert second != first
+            let second_doc = cutfac.core.get_item(ws, second.clone())?
+            assert second_doc.title.starts_with("Tea festival recap with crowd shots")
+            assert second_doc.hook == "Tea festival recap with crowd shots first"
+            assert cutfac.core.list_items(ws)?.len() == 2
+            assert !(ws.exists("items/$first/clip.mp4")?)
+            assert ws.read_text("items/$second/clip.mp4")? == "clip bytes"
+            assert s.board.error == ""
+            assert s.status_banner.contains("Created")
+
+            // NewHook and NewTitle also forget a failed-item memory when their text changes.
+            on_board(ws, mut s, .HoldFootage("/media/missing-a.mp4"))
+            on_board(ws, mut s, .NewVideoText("Draft A"))
+            on_board(ws, mut s, .StartBlank)
+            let draft_a = s.selected_id()
+            assert s.board.footage_item == draft_a
+            on_board(ws, mut s, .NewHook("Different hook"))
+            assert s.board.footage_item == "" && s.board.footage_item_created == ""
+            on_board(ws, mut s, .StartBlank)
+            let draft_b = s.selected_id()
+            assert s.board.footage_item == draft_b
+            on_board(ws, mut s, .NewTitle("Another title"))
+            assert s.board.footage_item == "" && s.board.footage_item_created == ""
+
+            // Retry reuse preserves a chat draft the user edited after the failed import.
+            let s2 = build_initial_state(ws)
+            on_board(ws, mut s2, .HoldFootage("/media/late.mp4"))
+            on_board(ws, mut s2, .NewVideoText("Coffee ad"))
+            on_board(ws, mut s2, .StartBlank)
+            let draft_id = s2.selected_id()
+            assert s2.board.footage_item == draft_id
+            assert cutfac.core.load_chat_draft(ws, draft_id.clone())? == "Coffee ad"
+            let careful = "Coffee ad, plus a long careful shot list written here"
+            assert replace_chat_draft(ws, mut s2, s2.chat.draft.clone(), careful)
+            std.sys.Fs.write("/media/late.mp4", std.bytes.of_str("late bytes"))?
+            on_board(ws, mut s2, .StartBlank)
+            assert s2.selected_id() == draft_id
+            assert cutfac.core.load_chat_draft(ws, draft_id.clone())? == careful
+            assert s2.chat.draft == careful && !s2.chat.draft_conflict
+            assert ws.read_text("items/$draft_id/late.mp4")? == "late bytes"
+
+            // Archived item memory is forgotten; a fresh item receives the clip.
+            let s3 = build_initial_state(ws)
+            on_board(ws, mut s3, .HoldFootage("/media/archived.mp4"))
+            on_board(ws, mut s3, .StartBlank)
+            let archived_id = s3.selected_id()
+            assert s3.board.footage_item == archived_id
+            let raw = cutfac.core.read_item_raw(ws, archived_id.clone())?
+            let archived_raw = raw.replace("status: drafting", "status: archived")
+            assert archived_raw != raw
+            ws.write_text("items/$archived_id/item.yaml", archived_raw)?
+            refresh_studio(ws, mut s3, archived_id.clone())
+            std.sys.Fs.write("/media/archived.mp4", std.bytes.of_str("archived bytes"))?
+            on_board(ws, mut s3, .StartBlank)
+            let fresh_id = s3.selected_id()
+            assert fresh_id != archived_id
+            assert cutfac.core.get_item(ws, archived_id.clone())?.status == "archived"
+            assert !(ws.exists("items/$archived_id/archived.mp4")?)
+            assert ws.read_text("items/$fresh_id/archived.mp4")? == "archived bytes"
+            assert s3.board.footage == "" && s3.board.footage_item == ""
+            assert s3.board.footage_item_created == ""
+
+            // Replaced item (same id, different created identity) is not reused either.
+            on_board(ws, mut s3, .HoldFootage("/media/replaced.mp4"))
+            on_board(ws, mut s3, .StartBlank)
+            let replaced_id = s3.selected_id()
+            let replaced_created = s3.board.footage_item_created.clone()
+            assert !replaced_created.is_empty()
+            let raw2 = cutfac.core.read_item_raw(ws, replaced_id.clone())?
+            let changed_raw = std.text.replace(raw2, replaced_created, "2000-01-01T00:00:00Z")
+            assert changed_raw != raw2
+            ws.write_text("items/$replaced_id/item.yaml", changed_raw)?
+            refresh_studio(ws, mut s3, replaced_id.clone())
+            std.sys.Fs.write("/media/replaced.mp4", std.bytes.of_str("replaced bytes"))?
+            on_board(ws, mut s3, .StartBlank)
+            let next_id = s3.selected_id()
+            assert next_id != replaced_id
+            assert !(ws.exists("items/$replaced_id/replaced.mp4")?)
+            assert ws.read_text("items/$next_id/replaced.mp4")? == "replaced bytes"
+            assert s3.board.footage == "" && s3.board.footage_item == ""
         }
     }
 }

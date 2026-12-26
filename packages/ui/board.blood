@@ -16,6 +16,11 @@ pub struct BoardState {
     pub format: str = ""
     pub create_format_open: bool = false
     pub hook: str = ""
+    /// Absolute path of the clip held on the New video page until the video is made.
+    pub footage: str = ""
+    /// Item created for the held clip whose import failed, reused on retry.
+    pub footage_item: str = ""
+    pub footage_item_created: str = ""
     pub search: str = ""
     pub format_filter: str = ""
     pub format_filter_open: bool = false
@@ -144,6 +149,10 @@ pub enum BoardMsg {
     DismissLearnHint
     OpenBrief
     NewVideoText(str)
+    EditClip
+    HoldFootage(str)
+    ClearFootage
+    StartBlank
     ToggleBriefPurpose
     PickBriefPurpose(u64)
     ToggleBriefPlatform(str)
@@ -940,6 +949,96 @@ priv fn board_can_switch(mut s: StudioState) -> bool {
     false
 }
 
+priv fn board_path_leaf(path: str) -> str {
+    let parts = path.split("/")
+    if parts.len() == 0 { return "" }
+    parts[parts.len() - 1].clone()
+}
+
+/// The chosen clip must be an absolute path to a supported video or image file.
+priv fn board_footage_path_ok(path: str) -> bool {
+    if !path.starts_with("/") { return false }
+    let leaf = board_path_leaf(path.clone())
+    if leaf.is_empty() || leaf.starts_with(".") { return false }
+    if cutfac.core.fp_is_footage_path(leaf.clone()) || cutfac.core.fp_is_image_path(leaf.clone()) {
+        return true
+    }
+    // GIFs are imported as media even though they are not listed as an image path.
+    if leaf.len() > 4 && std.text.lower(leaf[(leaf.len() - 4)..leaf.len()].clone()) == ".gif" {
+        return true
+    }
+    false
+}
+
+priv fn board_forget_footage_item(mut s: StudioState) {
+    s.board.footage_item = ""
+    s.board.footage_item_created = ""
+}
+
+priv fn board_hold_footage(mut s: StudioState, path: str) {
+    if board_footage_path_ok(path.clone()) {
+        if s.board.footage != path {
+            board_forget_footage_item(mut s)
+        }
+        s.board.footage = path.clone()
+        s.board.error = ""
+    } else {
+        let leaf = board_path_leaf(path.clone())
+        s.board.error = tr(s.ko, "Not a video or image file: $leaf", "영상이나 이미지 파일이 아닙니다: $leaf")
+    }
+}
+
+/// Item already created for the currently held clip, if that exact item still
+/// exists and is not archived.
+priv fn board_live_footage_item(ws: cutfac.core.Workspace, mut s: StudioState) -> str needs { std.sys.Fs } {
+    if s.board.footage_item.is_empty() {
+        return ""
+    }
+    let id = s.board.footage_item.clone()
+    let doc_opt: Option<cutfac.core.ItemDoc> = try {
+        .Some(cutfac.core.get_item(ws, id.clone())?)
+    } catch {
+        cutfac.core.WorkspaceError.NotFound { .. } | cutfac.core.WorkspaceError.PathEscape { .. } |
+        cutfac.core.WorkspaceError.InvalidConfig { .. } | cutfac.core.WorkspaceError.Io { .. } => .None
+    }
+    let .Some(doc) = doc_opt else {
+        board_forget_footage_item(mut s)
+        return ""
+    }
+    if doc.created != s.board.footage_item_created || doc.status == "archived" {
+        board_forget_footage_item(mut s)
+        return ""
+    }
+    id
+}
+
+/// Import the held footage into `id`, clearing the held clip on success. On failure
+/// the clip stays held with `id` and its creation id remembered for retry.
+priv fn board_import_held_footage(ws: cutfac.core.Workspace, mut s: StudioState, id: str, created: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    if s.board.footage.is_empty() {
+        return ""
+    }
+    let source = s.board.footage.clone()
+    let failed: Option<str> = try {
+        let _ = cutfac.core.import_item_media(ws, id.clone(), source)?
+        Option<str>.None
+    } catch {
+        e => Option<str>.Some(describe_workspace_error(e))
+    }
+    match failed {
+        .None => {
+            s.board.footage = ""
+            board_forget_footage_item(mut s)
+            ""
+        }
+        .Some(message) => {
+            s.board.footage_item = id.clone()
+            s.board.footage_item_created = created.clone()
+            message
+        }
+    }
+}
+
 pub fn on_board(ws: cutfac.core.Workspace, mut s: StudioState, move msg: BoardMsg) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, cutfac.desktop.DesktopHost } {
     match move msg {
         .ToggleCreateForm => {
@@ -947,6 +1046,9 @@ pub fn on_board(ws: cutfac.core.Workspace, mut s: StudioState, move msg: BoardMs
             s.board.error = ""
         }
         .NewTitle(text) => {
+            if text != s.board.title {
+                board_forget_footage_item(mut s)
+            }
             s.board.title = text
             s.board.error = ""
         }
@@ -962,6 +1064,9 @@ pub fn on_board(ws: cutfac.core.Workspace, mut s: StudioState, move msg: BoardMs
             }
         }
         .NewHook(text) => {
+            if text != s.board.hook {
+                board_forget_footage_item(mut s)
+            }
             s.board.hook = text
             s.board.error = ""
         }
@@ -981,24 +1086,43 @@ pub fn on_board(ws: cutfac.core.Workspace, mut s: StudioState, move msg: BoardMs
             }
             if !board_can_switch(mut s) { return }
             let hook = s.board.hook.trim().clone()
-            let created: Option<(str, cutfac.core.ItemDoc)> = try {
-                .Some(cutfac.desktop.create_counted_item(ws, title, fmt, hook, "", false)?)
-            } catch {
-                e => {
-                    let message = describe_workspace_error(e)
-                    s.board.error = tr(s.ko, "Could not create the video: $message", "영상을 만들지 못했습니다: $message")
-                    .None
+            let reuse_id = board_live_footage_item(ws, mut s)
+            let created: Option<(str, cutfac.core.ItemDoc)> = if !reuse_id.is_empty() {
+                try {
+                    .Some((reuse_id.clone(), cutfac.core.get_item(ws, reuse_id.clone())?))
+                } catch {
+                    e => {
+                        let message = describe_workspace_error(e)
+                        s.board.error = tr(s.ko, "Could not open the video: $message", "영상을 열지 못했습니다: $message")
+                        .None
+                    }
+                }
+            } else {
+                try {
+                    .Some(cutfac.desktop.create_counted_item(ws, title.clone(), fmt, hook, "", false)?)
+                } catch {
+                    e => {
+                        let message = describe_workspace_error(e)
+                        s.board.error = tr(s.ko, "Could not create the video: $message", "영상을 만들지 못했습니다: $message")
+                        .None
+                    }
                 }
             }
             match created {
-                .Some((new_id, _doc)) => {
-                    s.board.title = ""
-                    s.board.hook = ""
-                    s.board.format = ""
-                    s.board.create_format_open = false
-                    s.board.show_create = false
-                    s.board.error = ""
-                    s.status_banner = tr(s.ko, "Created \"$title\"", "\"$title\"을(를) 만들었습니다")
+                .Some((new_id, doc)) => {
+                    let import_error = board_import_held_footage(ws, mut s, new_id.clone(), doc.created.clone())
+                    if import_error.is_empty() {
+                        s.board.title = ""
+                        s.board.hook = ""
+                        s.board.format = ""
+                        s.board.create_format_open = false
+                        s.board.show_create = false
+                        s.board.error = ""
+                        s.status_banner = tr(s.ko, "Created \"$title\"", "\"$title\"을(를) 만들었습니다")
+                    } else {
+                        s.board.error = tr(s.ko, "Could not add the clip: $import_error", "클립을 추가하지 못했습니다: $import_error")
+                        s.status_banner = s.board.error.clone()
+                    }
                     cutfac.ui.remember_editor(mut s)
                     refresh_studio(ws, mut s, new_id)
                 }
@@ -1655,9 +1779,104 @@ pub fn on_board(ws: cutfac.core.Workspace, mut s: StudioState, move msg: BoardMs
             s.active_tab = .Brief
         }
         .NewVideoText(text) => {
+            if text != s.board.hook {
+                board_forget_footage_item(mut s)
+            }
             s.board.hook = text.clone()
             s.board.title = board_draft_title(text)
             s.board.error = ""
+        }
+        .EditClip => {
+            let path = cutfac.desktop.choose_media()
+            if !path.is_empty() {
+                board_hold_footage(mut s, path)
+            }
+        }
+        .HoldFootage(path) => {
+            board_hold_footage(mut s, path)
+        }
+        .ClearFootage => {
+            s.board.footage = ""
+            board_forget_footage_item(mut s)
+        }
+        .StartBlank => {
+            if !board_can_switch(mut s) { return }
+            let draft = board_draft_title(s.board.hook.clone())
+            let title = if draft.is_empty() { tr(s.ko, "New video", "새 영상") } else { draft.clone() }
+            s.board.error = ""
+            let reuse_id = board_live_footage_item(ws, mut s)
+            let reused = !reuse_id.is_empty()
+            let created: Option<(str, cutfac.core.ItemDoc)> = if reused {
+                try {
+                    .Some((reuse_id.clone(), cutfac.core.get_item(ws, reuse_id.clone())?))
+                } catch {
+                    e => {
+                        let message = describe_workspace_error(e)
+                        s.board.error = tr(s.ko, "Could not open the video: $message", "영상을 열지 못했습니다: $message")
+                        .None
+                    }
+                }
+            } else {
+                try {
+                    .Some(cutfac.desktop.create_counted_item(ws, title.clone(), "", "", "", false)?)
+                } catch {
+                    e => {
+                        let message = describe_workspace_error(e)
+                        s.board.error = tr(s.ko, "Could not create the video: $message", "영상을 만들지 못했습니다: $message")
+                        .None
+                    }
+                }
+            }
+            match created {
+                .Some((new_id, doc)) => {
+                    let full_text = s.board.hook.clone()
+                    let draft_error = ""
+                    if !full_text.is_empty() {
+                        let may_save = if !reused {
+                            true
+                        } else {
+                            let existing = try {
+                                cutfac.core.load_chat_draft(ws, new_id.clone())?
+                            } catch {
+                                e => {
+                                    draft_error = describe_workspace_error(e)
+                                    ""
+                                }
+                            }
+                            draft_error.is_empty() && existing.is_empty()
+                        }
+                        if may_save {
+                            draft_error = try {
+                                cutfac.core.save_chat_draft(ws, new_id.clone(), full_text)?
+                                ""
+                            } catch {
+                                e => describe_workspace_error(e)
+                            }
+                        }
+                    }
+                    let import_error = board_import_held_footage(ws, mut s, new_id.clone(), doc.created.clone())
+                    if import_error.is_empty() && draft_error.is_empty() {
+                        s.board.hook = ""
+                        s.board.title = ""
+                        s.board.error = ""
+                        s.status_banner = tr(s.ko, "Created \"$title\"", "\"$title\"을(를) 만들었습니다")
+                    } else if !import_error.is_empty() {
+                        s.board.error = tr(s.ko, "Could not add the clip: $import_error", "클립을 추가하지 못했습니다: $import_error")
+                        s.status_banner = s.board.error.clone()
+                    } else {
+                        s.board.error = tr(s.ko, "Could not save the draft: $draft_error", "초안을 저장하지 못했습니다: $draft_error")
+                        s.status_banner = s.board.error.clone()
+                    }
+                    s.board.show_create = false
+                    cutfac.ui.remember_editor(mut s)
+                    refresh_studio(ws, mut s, new_id.clone())
+                    s.active_tab = .Storyboard
+                    cutfac.ui.studio_open_tab(mut s, new_id)
+                }
+                .None => {
+                    s.status_banner = s.board.error.clone()
+                }
+            }
         }
         .ToggleBriefPurpose => {
             s.board.brief_purpose_open = !s.board.brief_purpose_open
