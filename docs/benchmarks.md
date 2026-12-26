@@ -208,7 +208,8 @@ native run --release tools/benchmarks/compare.blood -- "$candidate" "$D/oracle" 
 Methodology and reporting:
 
 - Each subprocess gets a fresh, equivalent 50-item workspace: distinct IDs/titles, varied
-  statuses/formats, one open feedback per item.
+  statuses/formats, one open feedback per item. Every arm captures `--help` stdout through a
+  private file in its run directory instead of a pipe, so small pipe buffers cannot truncate it.
 - Validate the normalized full JSON contract of every successful response, not raw bytes.
   Read each REST body and complete MCP stdio sequence; cover independent `--help`, the
   50-item REST `/api/items` list, and MCP `list_items`.

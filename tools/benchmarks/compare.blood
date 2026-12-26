@@ -1241,6 +1241,40 @@ fn help_ok(text: str, label: str) -> () fails { BenchError } {
     }
 }
 
+fn capture_help_stdout(
+    cmd: std.sys.Command,
+    path: str,
+    label: str,
+    wait_step: str,
+) -> (std.sys.Output, str, u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { BenchError } {
+    let file_cmd = cmd
+    file_cmd.stdout = std.sys.Stream.File { path: path.clone() }
+    let options = std.sys.SpawnOptions.piped()
+    options.stdout = std.sys.Stream.File { path: path.clone() }
+    let t0 = now_ns()
+    let child = try {
+        std.sys.spawn_io(file_cmd, options)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let msg = kind.message()
+            fail runtime_error("$label: spawn failed: $msg")
+        }
+    }
+    let out_res: Result<std.sys.Output, std.sys.IoError> = try {
+        child.close()?
+    }
+    let elapsed_ns = now_ns() - t0
+    let output = match out_res {
+        .Ok(v) => v,
+        .Err(e) => {
+            let msg = e.kind.message()
+            fail runtime_error("$label: $wait_step: $msg")
+        }
+    }
+    let stdout = fs_read_text(path)?
+    (output, stdout, elapsed_ns)
+}
+
 fn run_help_direct(
     spec: ArmSpec,
     dirs: RunDirs,
@@ -1248,19 +1282,8 @@ fn run_help_direct(
 ) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { BenchError } {
     let extra: Vec<str> = ["--help"]
     let cmd = build_cmd(spec, extra, dirs)
-    let t0 = now_ns()
-    let child = spawn_cmd(cmd, label)?
-    let out_res: Result<std.sys.Output, std.sys.IoError> = try {
-        child.close()?
-    }
-    let elapsed = now_ns() - t0
-    let out = match out_res {
-        .Ok(v) => v,
-        .Err(e) => {
-            let msg = e.kind.message()
-            fail runtime_error("$label: help process wait failed: $msg")
-        }
-    }
+    let path = "${dirs.root}/help-stdout.txt"
+    let (out, stdout, elapsed) = capture_help_stdout(cmd, path, label, "help process wait failed")?
     if out.timed_out {
         fail runtime_error("$label: help process timed out")
     }
@@ -1270,7 +1293,7 @@ fn run_help_direct(
         },
         _ => fail semantic_error(label, "help exit ${exit_text(out.status)}"),
     }
-    help_ok(out.stdout, label)?
+    help_ok(stdout, label)?
     elapsed
 }
 
@@ -1279,20 +1302,11 @@ fn run_help_rss(
     dirs: RunDirs,
     report_path: str,
     label: str,
-) -> u64 needs { std.sys.Fs, std.sys.Process } fails { BenchError } {
+) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { BenchError } {
     let extra: Vec<str> = ["--help"]
     let cmd = build_wrapped_cmd(spec, extra, dirs, report_path)
-    let child = spawn_cmd(cmd, label)?
-    let out_res: Result<std.sys.Output, std.sys.IoError> = try {
-        child.close()?
-    }
-    let out = match out_res {
-        .Ok(v) => v,
-        .Err(e) => {
-            let msg = e.kind.message()
-            fail runtime_error("$label: wrapped help process wait failed: $msg")
-        }
-    }
+    let path = "${dirs.root}/help-stdout.txt"
+    let (out, stdout, _elapsed) = capture_help_stdout(cmd, path, label, "wrapped help process wait failed")?
     if out.timed_out {
         fail runtime_error("$label: wrapped help process timed out")
     }
@@ -1302,8 +1316,60 @@ fn run_help_rss(
         },
         _ => fail semantic_error(label, "wrapped help exit ${exit_text(out.status)}"),
     }
-    help_ok(out.stdout, label)?
+    help_ok(stdout, label)?
     parse_time_rss(report_path, label)?
+}
+
+test "help capture preserves full output through a private file and fails when missing or empty" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bench-help-capture")?
+        defer td.close_quiet()
+        let root = td.path().clone()
+
+        let full_path = "$root/help-stdout.txt"
+        let print_cmd = std.sys.command("/bin/sh")
+        std.sys.arg(mut print_cmd, "-c")
+        std.sys.arg(mut print_cmd, "i=0; while [ $$i -lt 1400 ]; do printf 'x'; i=$$((i+1)); done; printf 'END'")
+        let (print_out, print_text, _elapsed) = capture_help_stdout(print_cmd, full_path, "capture test", "capture wait failed")?
+        match print_out.status {
+            .Code { code } => assert code == 0,
+            _ => assert false,
+        }
+        assert print_text.len() == 1403
+        assert print_text.ends_with("END")
+
+        let empty_path = "$root/empty-help.txt"
+        let empty_cmd = std.sys.command("/bin/sh")
+        std.sys.arg(mut empty_cmd, "-c")
+        std.sys.arg(mut empty_cmd, ":")
+        let (empty_out, empty_text, _empty_elapsed) = capture_help_stdout(empty_cmd, empty_path, "empty capture", "capture wait failed")?
+        match empty_out.status {
+            .Code { code } => assert code == 0,
+            _ => assert false,
+        }
+        assert empty_text.is_empty()
+        let empty_rejected = try {
+            help_ok(empty_text, "empty capture")?
+            false
+        } catch {
+            BenchError { code, .. } => code == 3
+        }
+        assert empty_rejected
+
+        let missing_path = "$root/missing-help.txt"
+        let missing_cmd = std.sys.command("/bin/sh")
+        std.sys.arg(mut missing_cmd, "-c")
+        std.sys.arg(mut missing_cmd, "/bin/rm -f \"$$1\"")
+        std.sys.arg(mut missing_cmd, "sh")
+        std.sys.arg(mut missing_cmd, missing_path)
+        let missing_rejected = try {
+            let (_missing_out, _missing_text, _missing_elapsed) = capture_help_stdout(missing_cmd, missing_path, "missing capture", "capture wait failed")?
+            false
+        } catch {
+            BenchError { .. } => true
+        }
+        assert missing_rejected
+    }
 }
 
 fn serve_args(ws: str, port: u16) -> Vec<str> {
