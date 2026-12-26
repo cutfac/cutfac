@@ -1364,25 +1364,31 @@ pub fn draw_story_board(s: StudioState, mut v: ui.View<StudioMsg>, cw: f32, ch: 
         let tile = 250.0f32
         let cols = (cw / tile).ceil().to_i64()
         let rows = (ch / tile).ceil().to_i64()
-        let r = 0
-        while r < rows {
-            let c = 0
-            while c < cols {
-                let x = c.to_f32() * tile
+        v.col("story-grid-cols", ui.Box { w: .Fixed { pt: cw }, h: .Fixed { pt: ch }, gap: 0.0 }) { mut v =>
+            let r = 0
+            while r < rows {
                 let y = r.to_f32() * tile
-                let tw = cw - x
-                if tw > tile { tw = tile }
-                let th = ch - y
-                if th > tile { th = tile }
-                if tw > 0.0 && th > 0.0 {
-                    let key = "story-grid-$r-$c"
-                    v.canvas_static(key, ui.Size { w: tw, h: th }, |mut ctx| {
-                        story_paint_dots(mut ctx, tw, th, x, y, pitch, ox, oy, dot_w, dot_ink)
-                    })
+                let rh = ch - y
+                if rh > tile { rh = tile }
+                if rh > 0.0 {
+                    v.row("story-grid-row-$r", ui.Box { w: .Fixed { pt: cw }, h: .Fixed { pt: rh }, gap: 0.0 }) { mut v =>
+                        let c = 0
+                        while c < cols {
+                            let x = c.to_f32() * tile
+                            let tw = cw - x
+                            if tw > tile { tw = tile }
+                            if tw > 0.0 {
+                                let key = "story-grid-$r-$c"
+                                v.canvas_static(key, ui.Size { w: tw, h: rh }, |mut ctx| {
+                                    story_paint_dots(mut ctx, tw, rh, x, y, pitch, ox, oy, dot_w, dot_ink)
+                                })
+                            }
+                            c += 1
+                        }
+                    }
                 }
-                c += 1
+                r += 1
             }
-            r += 1
         }
         v.canvas_static("story-canvas-art", ui.Size { w: cw, h: ch }, |mut c| {
             story_paint_canvas(s, mut c, cw, ch)

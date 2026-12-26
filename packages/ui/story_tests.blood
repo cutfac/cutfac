@@ -556,7 +556,13 @@ test "storyboard page matches the reference layout and routes canvas tools" {
     assert (play.right() - 1240.0).abs() < 0.1 && (play.y - 698.0).abs() < 0.1 && (play.w - 28.0).abs() < 0.1
     let sel = scene.rect_of(anchor.child("story-tools").child("story-tool-select")) ?? ui.Rect.zero()
     assert (sel.w - 28.0).abs() < 0.1 && (sel.h - 28.0).abs() < 0.1
-    assert scene.rect_of(root.child("story-board-row").child("story-canvas-board").child("story-grid-0-0")) is .Some(_)
+    assert scene.rect_of(root.child("story-board-row").child("story-canvas-board").child("story-grid-cols").child("story-grid-row-0").child("story-grid-0-0")) is .Some(_)
+    let tile00 = scene.rect_of(root.child("story-board-row").child("story-canvas-board").child("story-grid-cols").child("story-grid-row-0").child("story-grid-0-0")) ?? ui.Rect.zero()
+    let tile01 = scene.rect_of(root.child("story-board-row").child("story-canvas-board").child("story-grid-cols").child("story-grid-row-0").child("story-grid-0-1")) ?? ui.Rect.zero()
+    let tile10 = scene.rect_of(root.child("story-board-row").child("story-canvas-board").child("story-grid-cols").child("story-grid-row-1").child("story-grid-1-0")) ?? ui.Rect.zero()
+    assert tile00.w > 0.0 && tile00.h > 0.0
+    assert (tile01.x - tile00.x - 250.0).abs() < 0.1 && (tile01.y - tile00.y).abs() < 0.1
+    assert (tile10.x - tile00.x).abs() < 0.1 && (tile10.y - tile00.y - 250.0).abs() < 0.1
     assert scene.rect_of(root.child("story-board-row").child("story-canvas-board").child("story-canvas-hit")) is .Some(_)
     let close_msg = st_click_board(mut scene, s, root.child("story-header").child("story-close"))
     let .Some(m1) = close_msg else { assert false; return }
