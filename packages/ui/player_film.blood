@@ -1,0 +1,458 @@
+namespace cutfac.ui
+
+/// One contiguous part of the film timeline that plays a source clip, or the
+/// scene background when `src` is empty.
+pub struct FilmPlanPart {
+    pub src: str = ""
+    pub from: f64 = 0.0
+    pub until: f64 = 0.0
+    pub src_from: f64 = 0.0
+    pub speed: f64 = 1.0
+    pub volume: f64 = 1.0
+    pub background: str = "#000000"
+}
+
+/// One audio cue placed on the film timeline.
+pub struct FilmSound {
+    pub src: str = ""
+    pub from: f64 = 0.0
+    pub until: f64 = 0.0
+    pub src_from: f64 = 0.0
+    pub speed: f64 = 1.0
+    pub volume: f64 = 1.0
+}
+
+/// Live-playable projection of a film: only the video and audio edits AVPlayer
+/// can compose without the real renderer.
+pub struct FilmPlan {
+    pub key: str = ""
+    pub width: u64 = 0
+    pub height: u64 = 0
+    pub fps: f64 = 30.0
+    pub duration: f64 = 0.0
+    pub video: Vec<FilmPlanPart> = []
+    pub sounds: Vec<FilmSound> = []
+}
+
+/// A text layer visible at a time, with its motion applied. `x`/`y` are the
+/// rounded text center in film pixels.
+pub struct FilmCaption {
+    pub scene: u64 = 0
+    pub layer: u64 = 0
+    pub id: str = ""
+    pub text: str = ""
+    pub size: u64 = 48
+    pub color: str = "#FFFFFF"
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub opacity: f64 = 1.0
+}
+
+/// One text layer of a film, extracted once per revision so captions can be
+/// sampled every playback frame without normalizing the film again.
+pub struct FilmCaptionLayer {
+    pub scene: u64 = 0
+    pub layer: u64 = 0
+    pub scene_from: u64 = 0
+    pub scene_frames: u64 = 0
+    pub id: str = ""
+    pub text: str = ""
+    pub size: u64 = 48
+    pub color: str = "#FFFFFF"
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub to_x: f64 = 0.0
+    pub to_y: f64 = 0.0
+    pub from: u64 = 0
+    pub until: u64 = 0
+    pub opacity: f64 = 1.0
+    pub easing: str = "linear"
+    pub motion_from: f64 = 0.0
+    pub motion_until: f64 = 0.0
+    pub moving: bool = false
+}
+
+/// The media the native player shows for the current state.
+pub enum PlayerSource {
+    File { rel: str }
+    Film { plan: Option<FilmPlan> }
+}
+
+priv fn ff_field_present(v: view std.json.Value, key: str) -> bool {
+    if v.get_view(key) is .Some(found) {
+        return !found.is_null()
+    }
+    false
+}
+
+priv fn ff_track_speed(track: view std.json.Value) -> f64 {
+    cutfac.core.fm_get_f64(track, "speed") ?? 1.0
+}
+
+priv fn ff_track_volume(track: view std.json.Value) -> f64 {
+    cutfac.core.fm_get_f64(track, "volume") ?? 1.0
+}
+
+priv fn ff_track_src_from(track: view std.json.Value, num: u64, den: u64) -> f64 {
+    let offset = cutfac.core.fm_get_u64(track, "offset") ?? 0
+    let phase = cutfac.core.fm_get_f64(track, "phase") ?? 0.0
+    let frames = offset.to_f64() + phase
+    if num == 0 { 0.0 } else { frames * den.to_f64() / num.to_f64() }
+}
+
+priv fn ff_layer_fast(layer: view std.json.Value) -> bool {
+    if cutfac.core.fm_get_str(layer, "kind") != .Some("text") {
+        return false
+    }
+    // Rotation, scaling and custom anchors need the real renderer.
+    let blocked: Vec<str> = [
+        "scaleX", "scaleY", "toScaleX", "toScaleY", "rotation", "toRotation", "anchorX", "anchorY",
+    ]
+    let i: u64 = 0
+    while i < blocked.len() {
+        if ff_field_present(layer, blocked[i]) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn ff_scene_fast(scene: view std.json.Value) -> bool {
+    if ff_field_present(scene, "grade") || ff_field_present(scene, "blur") {
+        return false
+    }
+    let fades: Vec<str> = ["fadeIn", "fadeOut", "fadeInOffset", "fadeOutOffset"]
+    let f: u64 = 0
+    while f < fades.len() {
+        if (cutfac.core.fm_get_u64(scene, fades[f]) ?? 0) > 0 {
+            return false
+        }
+        f += 1
+    }
+    let .Some(layers) = scene.get_view("layers") else { return false }
+    if !layers.is_array() {
+        return false
+    }
+    let i: u64 = 0
+    while i < layers.len() {
+        let .Some(layer) = layers.at_view(i) else { return false }
+        if !ff_layer_fast(layer) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn ff_sound_from_track(
+    src: str,
+    track: view std.json.Value,
+    from: f64,
+    until: f64,
+    num: u64,
+    den: u64,
+) -> Option<FilmSound> {
+    let volume = ff_track_volume(track)
+    if volume == 0.0 || src.is_empty() {
+        return .None
+    }
+    .Some(FilmSound {
+        src: src.clone(),
+        from,
+        until,
+        src_from: ff_track_src_from(track, num, den),
+        speed: ff_track_speed(track),
+        volume,
+    })
+}
+
+/// Build the live playback plan for a film, or `None` when it needs the real
+/// renderer (grades, blur, fades, 3D/box/image layers, or scaled/rotated text).
+pub fn film_plan(comp: cutfac.core.Composition, revision: str) -> Option<FilmPlan> {
+    let film = try { cutfac.core.film_normalized(comp)? } catch {
+        cutfac.core.CompositionError.InvalidFps { .. } | cutfac.core.CompositionError.InvalidRange { .. } |
+        cutfac.core.CompositionError.SceneNotFound { .. } | cutfac.core.CompositionError.StaleRevision { .. } => return .None
+    }
+    let (num, den) = cutfac.core.composition_rate(comp)
+    if num == 0 || den == 0 {
+        return .None
+    }
+    let width = cutfac.core.fm_get_u64(film, "width") ?? 0
+    let height = cutfac.core.fm_get_u64(film, "height") ?? 0
+    if width == 0 || height == 0 {
+        return .None
+    }
+    let .Some(scenes) = film.get_view("scenes") else { return .None }
+    if !scenes.is_array() || scenes.len() == 0 {
+        return .None
+    }
+
+    let video: Vec<FilmPlanPart> = []
+    let clips: Vec<FilmSound> = []
+    let voices: Vec<FilmSound> = []
+    let cursor: u64 = 0
+    let i: u64 = 0
+    while i < scenes.len() {
+        let .Some(scene) = scenes.at_view(i) else { return .None }
+        if !scene.is_object() || !ff_scene_fast(scene) {
+            return .None
+        }
+        let frames = cutfac.core.fm_get_u64(scene, "frames") ?? 0
+        if frames == 0 {
+            return .None
+        }
+        let from = cutfac.core.seconds_at_rate(num, den, cursor)
+        let until = cutfac.core.seconds_at_rate(num, den, cursor + frames)
+        let background = cutfac.core.fm_get_str(scene, "background") ?? "#000000"
+
+        let video_track: Option<view std.json.Value> = .None
+        if scene.get_view("video") is .Some(v) {
+            if !v.is_object() {
+                return .None
+            }
+            video_track = .Some(v)
+        }
+        if video_track is .Some(track) {
+            let src = cutfac.core.fm_get_str(track, "src") ?? ""
+            if src.is_empty() {
+                return .None
+            }
+            video.push(FilmPlanPart {
+                src: src.clone(),
+                from,
+                until,
+                src_from: ff_track_src_from(track, num, den),
+                speed: ff_track_speed(track),
+                volume: ff_track_volume(track),
+                background: background.clone(),
+            })
+        } else {
+            video.push(FilmPlanPart {
+                src: "",
+                from,
+                until,
+                src_from: 0.0,
+                speed: 1.0,
+                volume: 0.0,
+                background: background.clone(),
+            })
+        }
+
+        // clipAudio replaces the video's own sound when present.
+        let clip_track: Option<view std.json.Value> = .None
+        if scene.get_view("clipAudio") is .Some(ca) {
+            if !ca.is_object() {
+                return .None
+            }
+            clip_track = .Some(ca)
+        } else if video_track is .Some(v) {
+            clip_track = .Some(v)
+        }
+        if clip_track is .Some(track) {
+            let src = cutfac.core.fm_get_str(track, "src") ?? ""
+            if ff_sound_from_track(src, track, from, until, num, den) is .Some(sound) {
+                clips.push(move sound)
+            }
+        }
+        if scene.get_view("audio") is .Some(av) {
+            if !av.is_object() {
+                return .None
+            }
+            let src = cutfac.core.fm_get_str(av, "src") ?? ""
+            if ff_sound_from_track(src, av, from, until, num, den) is .Some(sound) {
+                voices.push(move sound)
+            }
+        }
+        cursor += frames
+        i += 1
+    }
+    if cursor == 0 {
+        return .None
+    }
+
+    let music: Vec<FilmSound> = []
+    if film.get_view("music") is .Some(mv) {
+        if !mv.is_object() {
+            return .None
+        }
+        let src = cutfac.core.fm_get_str(mv, "src") ?? ""
+        let end = cutfac.core.seconds_at_rate(num, den, cursor)
+        if ff_sound_from_track(src, mv, 0.0, end, num, den) is .Some(sound) {
+            music.push(move sound)
+        }
+    }
+    let sounds: Vec<FilmSound> = []
+    for s in move music { sounds.push(s) }
+    for s in move clips { sounds.push(s) }
+    for s in move voices { sounds.push(s) }
+
+    .Some(FilmPlan {
+        key: revision.clone(),
+        width,
+        height,
+        fps: num.to_f64() / den.to_f64(),
+        duration: cutfac.core.seconds_at_rate(num, den, cursor),
+        video,
+        sounds,
+    })
+}
+
+priv fn ff_ease(easing: str, t: f64) -> f64 {
+    let x = std.f64.clamp(t, 0.0, 1.0)
+    if easing == "easeIn" {
+        return x * x
+    }
+    if easing == "easeOut" {
+        return x * (2.0 - x)
+    }
+    if easing == "easeInOut" {
+        return x * x * (3.0 - 2.0 * x)
+    }
+    if easing == "spring" {
+        if x <= 0.0 || x >= 1.0 {
+            return x
+        }
+        return 1.0 - std.f64.exp(-7.0 * x) * (std.f64.cos(9.0 * x) + (7.0 / 9.0) * std.f64.sin(9.0 * x))
+    }
+    x
+}
+
+
+/// Extract the film's text layers once per revision.
+pub fn film_caption_layers(comp: cutfac.core.Composition) -> Vec<FilmCaptionLayer> {
+    let out: Vec<FilmCaptionLayer> = []
+    let film = try { cutfac.core.film_normalized(comp)? } catch {
+        cutfac.core.CompositionError.InvalidFps { .. } | cutfac.core.CompositionError.InvalidRange { .. } |
+        cutfac.core.CompositionError.SceneNotFound { .. } | cutfac.core.CompositionError.StaleRevision { .. } => return out
+    }
+    let .Some(scenes) = film.get_view("scenes") else { return out }
+    if !scenes.is_array() || scenes.len() == 0 {
+        return out
+    }
+    let cursor: u64 = 0
+    let si: u64 = 0
+    while si < scenes.len() {
+        let .Some(scene) = scenes.at_view(si) else { return out }
+        let frames = cutfac.core.fm_get_u64(scene, "frames") ?? 0
+        if scene.get_view("layers") is .Some(layers) {
+            if layers.is_array() {
+                let li: u64 = 0
+                while li < layers.len() {
+                    let .Some(layer) = layers.at_view(li) else { return out }
+                    if cutfac.core.fm_get_str(layer, "kind") == .Some("text") {
+                        let from = cutfac.core.fm_get_u64(layer, "from") ?? 0
+                        let until_raw = cutfac.core.fm_get_u64(layer, "until") ?? frames
+                        let until = if until_raw < frames { until_raw } else { frames }
+                        let x = cutfac.core.fm_get_f64(layer, "x") ?? 0.0
+                        let y = cutfac.core.fm_get_f64(layer, "y") ?? 0.0
+                        let to_x = cutfac.core.fm_get_f64(layer, "toX") ?? x
+                        let to_y = cutfac.core.fm_get_f64(layer, "toY") ?? y
+                        let motion_from = from.to_f64()
+                        let motion_until = until.to_f64()
+                        let has_motion = false
+                        if layer.get_view("motion") is .Some(motion) {
+                            if motion.is_object() {
+                                has_motion = true
+                                if cutfac.core.fm_get_i64(motion, "from") is .Some(mf) {
+                                    motion_from = mf.to_f64()
+                                }
+                                if cutfac.core.fm_get_u64(motion, "until") is .Some(mu) {
+                                    motion_until = mu.to_f64()
+                                }
+                            }
+                        }
+                        out.push(FilmCaptionLayer {
+                            scene: si,
+                            layer: li,
+                            scene_from: cursor,
+                            scene_frames: frames,
+                            id: cutfac.core.fm_get_str(layer, "id") ?? "",
+                            text: cutfac.core.fm_get_str(layer, "text") ?? "",
+                            size: cutfac.core.fm_get_u64(layer, "size") ?? 48,
+                            color: cutfac.core.fm_get_str(layer, "color") ?? "#FFFFFF",
+                            x,
+                            y,
+                            to_x,
+                            to_y,
+                            from,
+                            until,
+                            opacity: cutfac.core.fm_get_f64(layer, "opacity") ?? 1.0,
+                            easing: cutfac.core.fm_get_str(layer, "easing") ?? "linear",
+                            motion_from,
+                            motion_until,
+                            moving: has_motion || to_x != x || to_y != y,
+                        })
+                    }
+                    li += 1
+                }
+            }
+        }
+        cursor += frames
+        si += 1
+    }
+    out
+}
+
+/// Text layers visible at `time` (seconds), with motion easing applied.
+pub fn film_captions_at(
+    layers: Vec<FilmCaptionLayer>, total_frames: u64, time: f64, fps_num: u64, fps_den: u64,
+) -> Vec<FilmCaption> {
+    let out: Vec<FilmCaption> = []
+    if total_frames == 0 || fps_num == 0 || fps_den == 0 {
+        return out
+    }
+    if !(time >= 0.0) || !std.f64.is_finite(time) {
+        return out
+    }
+    let frame = cutfac.core.frame_at_rate(fps_num, fps_den, time)
+    if frame >= total_frames {
+        frame = total_frames - 1
+    }
+    let i: u64 = 0
+    while i < layers.len() {
+        let layer = layers[i]
+        if layer.opacity != 0.0 && layer.scene_frames > 0 &&
+            frame >= layer.scene_from && frame < layer.scene_from + layer.scene_frames {
+            let rel = frame - layer.scene_from
+            if rel >= layer.from && rel < layer.until {
+                let dx = layer.to_x - layer.x
+                let dy = layer.to_y - layer.y
+                let t = 0.0
+                if layer.moving {
+                    let steps_raw = layer.motion_until - layer.motion_from - 1.0
+                    let steps = if steps_raw > 1.0 { steps_raw } else { 1.0 }
+                    let raw_t = (rel.to_f64() - layer.motion_from) / steps
+                    t = ff_ease(layer.easing, raw_t)
+                }
+                // Visual center in film pixels, rounded identically to the renderer's integer bounds.
+                let cx = std.f64.floor(layer.x + dx * t + 0.5)
+                let cy = std.f64.floor(layer.y + dy * t + 0.5)
+                out.push(FilmCaption {
+                    scene: layer.scene,
+                    layer: layer.layer,
+                    id: layer.id.clone(),
+                    text: layer.text.clone(),
+                    size: layer.size,
+                    color: layer.color.clone(),
+                    x: cx,
+                    y: cy,
+                    opacity: layer.opacity,
+                })
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// Which media the native player should show for the current state.
+pub fn player_source(s: StudioState) -> PlayerSource {
+    let .Some(comp) = s.selected_composition else {
+        return .File { rel: s.media.clone() }
+    }
+    if edit_file_mode(s) || s.edit.published {
+        return .File { rel: s.media.clone() }
+    }
+    .Film { plan: film_plan(comp, s.edit.revision) }
+}

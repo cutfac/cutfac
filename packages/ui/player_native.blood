@@ -15,6 +15,24 @@ struct CMTime {
     epoch: i64
 }
 
+@derive(Copy)
+@repr(C)
+struct CMTimeRangeS {
+    start: CMTime
+    duration: CMTime
+}
+
+@derive(Copy)
+@repr(C)
+struct CGAffineS {
+    a: f64
+    b: f64
+    c: f64
+    d: f64
+    tx: f64
+    ty: f64
+}
+
 pub extern service PlayerNative {
     @objc_class("NSString") fn string_cls() -> PObj
     @objc("initWithBytes:length:encoding:") fn string_init(obj: PObj, @ptr bytes: [u8], size: u64, enc: u64) -> PObj
@@ -32,11 +50,14 @@ pub extern service PlayerNative {
     fn load_slot(mut target: u64, src: std.ffi.Ptr<u64>, size: u64) -> u64 = "memcpy"
     @objc_class("AVURLAsset") fn asset_cls() -> PObj
     @objc("initWithURL:options:") fn asset_init(obj: PObj, url: PObj, options: PObj) -> PObj
+    @objc("tracksWithMediaType:") fn asset_tracks(asset: PObj, media: PObj) -> PObj
+    @objc("count") fn array_count(arr: PObj) -> u64
+    @objc("objectAtIndex:") fn array_at(arr: PObj, i: u64) -> PObj
+    @objc("duration") fn duration(item: PObj) -> CMTime
     @objc_class("AVPlayerItem") fn item_cls() -> PObj
     @objc("initWithAsset:") fn item_init(obj: PObj, asset: PObj) -> PObj
     @objc("addOutput:") fn item_add_output(item: PObj, out: PObj)
     @objc("status") fn status(obj: PObj) -> i64
-    @objc("duration") fn duration(item: PObj) -> CMTime
     @objc_class("AVPlayerItemVideoOutput") fn output_cls() -> PObj
     @objc("initWithPixelBufferAttributes:") fn output_init(obj: PObj, attrs: PObj) -> PObj
     // Blood @repr(C) arguments default to a pointer. AVFoundation takes CMTime
@@ -46,13 +67,37 @@ pub extern service PlayerNative {
     @objc("itemTimeForHostTime:") fn output_item_time(out: PObj, host: f64) -> CMTime
     @objc_class("AVPlayer") fn player_cls() -> PObj
     @objc("initWithPlayerItem:") fn player_init(player: PObj, item: PObj) -> PObj
-    @objc("play") fn player_play(player: PObj)
+    @objc("playImmediatelyAtRate:") fn player_play_now(player: PObj, rate: f32)
     @objc("pause") fn player_pause(player: PObj)
     @objc("rate") fn player_rate(player: PObj) -> f32
     @objc("setMuted:") fn player_mute(player: PObj, muted: bool)
     @objc("currentTime") fn player_time(player: PObj) -> CMTime
     @objc("seekToTime:toleranceBefore:toleranceAfter:")
     fn player_seek(player: PObj, move t: CMTime, move before: CMTime, move after: CMTime)
+    @objc("setAutomaticallyWaitsToMinimizeStalling:")
+    fn player_waits(player: PObj, flag: bool)
+    @objc("prerollAtRate:completionHandler:")
+    fn player_preroll(player: PObj, rate: f32, handler: u64)
+    @objc_class("AVMutableComposition") fn composition_cls() -> PObj
+    @objc("addMutableTrackWithMediaType:preferredTrackID:")
+    fn composition_add_track(comp: PObj, media: PObj, track_id: i32) -> PObj
+    @objc("insertTimeRange:ofTrack:atTime:error:")
+    fn track_insert(track: PObj, move range: CMTimeRangeS, of: PObj, move at: CMTime, error: u64) -> bool
+    @objc("scaleTimeRange:toDuration:")
+    fn track_scale(track: PObj, move range: CMTimeRangeS, move duration: CMTime)
+    @objc("insertEmptyTimeRange:") fn track_empty(track: PObj, move range: CMTimeRangeS)
+    @objc("minFrameDuration") fn track_min_frame_duration(track: PObj) -> CMTime
+    @objc("preferredTransform") fn track_transform(track: PObj) -> CGAffineS
+    @objc_class("AVMutableAudioMix") fn mix_cls() -> PObj
+    @objc("audioMix") fn mix_create(cls: PObj) -> PObj
+    @objc_class("AVMutableAudioMixInputParameters") fn mix_params_cls() -> PObj
+    @objc("audioMixInputParametersWithTrack:")
+    fn mix_params_create(cls: PObj, track: PObj) -> PObj
+    @objc("setVolume:atTime:") fn mix_params_volume(params: PObj, volume: f32, move time: CMTime)
+    @objc("setInputParameters:") fn mix_set_params(mix: PObj, params: PObj)
+    @objc_class("NSMutableArray") fn marray_cls() -> PObj
+    @objc("addObject:") fn marray_add(arr: PObj, obj: PObj)
+    @objc("setAudioMix:") fn item_set_audio_mix(item: PObj, mix: PObj)
     @objc_class("NSRunLoop") fn runloop_cls() -> PObj
     @objc("currentRunLoop") fn current_runloop(cls: PObj) -> PObj
     @objc("runUntilDate:") fn runloop_run(rl: PObj, date: PObj)
@@ -75,6 +120,8 @@ pub extern service PlayerNative {
 
 priv const PLAYER_BGRA: u32 = 0x42475241
 priv const PLAYER_READ_ONLY: u64 = 1
+priv const PLAYER_SEEK_TOLERANCE: f64 = 0.5
+priv const PLAYER_TRACK_ID_INVALID: i32 = 0
 
 priv fn cm_from_seconds(sec: f64) -> CMTime {
     CMTime { value: (sec * 60000.0 + 0.5).to_i64(), timescale: 60000, flags: 1, epoch: 0 }
@@ -86,21 +133,30 @@ priv fn cm_seconds(t: CMTime) -> f64 {
     t.value.to_f64() / t.timescale.to_f64()
 }
 
+priv fn cm_range(start: f64, duration: f64) -> CMTimeRangeS {
+    CMTimeRangeS { start: cm_from_seconds(start), duration: cm_from_seconds(duration) }
+}
+
 @derive(Copy)
 priv struct PlayerSession {
     player: PObj = PObj {}
     item: PObj = PObj {}
     output: PObj = PObj {}
+    composition: PObj = PObj {}
     deadline: f64 = 0.0
     issued: bool = false
 }
 
 priv fn native_release(mut session: PlayerSession) needs { PlayerNative } {
-    if session.player.raw == 0 { return }
-    PlayerNative.player_pause(session.player)
-    PlayerNative.release(session.player)
-    PlayerNative.release(session.item)
-    PlayerNative.release(session.output)
+    if session.player.raw != 0 {
+        PlayerNative.player_pause(session.player)
+        PlayerNative.release(session.player)
+        PlayerNative.release(session.item)
+        PlayerNative.release(session.output)
+    }
+    if session.composition.raw != 0 {
+        PlayerNative.release(session.composition)
+    }
     session = PlayerSession {}
 }
 
@@ -116,13 +172,22 @@ priv fn native_option(key: std.ffi.Ptr<u64>, value: u32) -> PObj needs { PlayerN
     dict
 }
 
+priv fn native_string(s: str) -> PObj needs { PlayerNative } {
+    PlayerNative.string_init(PlayerNative.alloc(PlayerNative.string_cls()), s, s.len(), 4)
+}
+
+priv fn native_url(path: str) -> PObj needs { PlayerNative } {
+    let name = native_string(path)
+    if name.raw == 0 { return PObj {} }
+    let url = PlayerNative.file_url(PlayerNative.url_cls(), name)
+    PlayerNative.release(name)
+    url
+}
+
 // Never wait for readyToPlay here. The app's event loop services AVFoundation
 // between ticks; the headless tests service the same Cocoa run loop explicitly.
 priv fn native_open(mut session: PlayerSession, path: str) -> bool needs { PlayerNative } {
-    let name = PlayerNative.string_init(PlayerNative.alloc(PlayerNative.string_cls()), path, path.len(), 4)
-    if name.raw == 0 { return false }
-    defer PlayerNative.release(name)
-    let url = PlayerNative.file_url(PlayerNative.url_cls(), name)
+    let url = native_url(path)
     if url.raw == 0 { return false }
     // AVAssetReferenceRestrictionForbidAll: never follow external data references,
     // even when both the referring file and the target use the file: protocol.
@@ -132,11 +197,19 @@ priv fn native_open(mut session: PlayerSession, path: str) -> bool needs { Playe
     let asset = PlayerNative.asset_init(PlayerNative.alloc(PlayerNative.asset_cls()), url, options)
     if asset.raw == 0 { return false }
     defer PlayerNative.release(asset)
+    if !native_attach(mut session, asset, PObj {}) { return false }
+    true
+}
+
+priv fn native_attach(
+    mut session: PlayerSession, asset: PObj, mix: PObj,
+) -> bool needs { PlayerNative } {
     let attrs = native_option(PlayerNative.pixel_format_key(), PLAYER_BGRA)
     if attrs.raw == 0 { return false }
     defer PlayerNative.release(attrs)
     let item = PlayerNative.item_init(PlayerNative.alloc(PlayerNative.item_cls()), asset)
     if item.raw == 0 { return false }
+    if mix.raw != 0 { PlayerNative.item_set_audio_mix(item, mix) }
     let output = PlayerNative.output_init(PlayerNative.alloc(PlayerNative.output_cls()), attrs)
     if output.raw == 0 {
         PlayerNative.release(item)
@@ -149,7 +222,11 @@ priv fn native_open(mut session: PlayerSession, path: str) -> bool needs { Playe
         PlayerNative.release(item)
         return false
     }
-    session = PlayerSession { player, item, output, deadline: PlayerNative.host_time() + 5.0 }
+    PlayerNative.player_waits(player, false)
+    session.player = player
+    session.item = item
+    session.output = output
+    session.deadline = PlayerNative.host_time() + 5.0
     true
 }
 
@@ -163,12 +240,17 @@ priv fn native_current_seconds(s: StudioState) -> f64 needs { PlayerNative } {
     cm_seconds(PlayerNative.player_time(s.player.stage.player))
 }
 
-priv fn native_seek(mut session: PlayerSession, target: f64) needs { PlayerNative } {
+priv fn native_seek(mut session: PlayerSession, target: f64, exact: bool) needs { PlayerNative } {
     PlayerNative.player_pause(session.player)
-    let zero = cm_from_seconds(0.0)
-    PlayerNative.player_seek(session.player, cm_from_seconds(target), zero, zero)
+    let tol = if exact { cm_from_seconds(0.0) } else { cm_from_seconds(PLAYER_SEEK_TOLERANCE) }
+    PlayerNative.player_seek(session.player, cm_from_seconds(target), tol, tol)
     session.issued = true
     session.deadline = PlayerNative.host_time() + 3.0
+}
+
+priv fn native_seek_preroll(session: PlayerSession) needs { PlayerNative } {
+    if session.player.raw == 0 { return }
+    PlayerNative.player_preroll(session.player, 1.0, 0u64)
 }
 
 priv enum PlayerSample {
@@ -185,28 +267,60 @@ priv fn native_grab_frame(
     playing: bool,
     max_dim: u64,
 ) -> PlayerSample needs { PlayerNative } {
+    native_grab_frame_ex(session, mut raw, meta, target, playing, max_dim, false, 0u64, 0u64, -1.0)
+}
+
+priv fn native_grab_frame_ex(
+    session: PlayerSession,
+    mut raw: std.bytes.Bytes,
+    meta: PlayerMedia,
+    target: f64,
+    playing: bool,
+    max_dim: u64,
+    tolerant: bool,
+    film_w: u64,
+    film_h: u64,
+    hold_pts: f64,
+) -> PlayerSample needs { PlayerNative } {
     let out = session.output
     let t = if playing {
-        PlayerNative.output_item_time(out, PlayerNative.host_time())
+        let host = PlayerNative.output_item_time(out, PlayerNative.host_time())
+        if cm_seconds(host) < 0.0 || !PlayerNative.output_has_new(out, host) {
+            return .Waiting
+        }
+        host
     } else {
         // Never present a pre-seek frame under the requested time. AVPlayer seeks
         // asynchronously, even with both tolerances set to zero.
         let ct = cm_seconds(PlayerNative.player_time(session.player))
-        if ct < 0.0 || ct < target - 0.002 || ct > target + 0.002 { return .Waiting }
-        cm_from_seconds(target)
-    }
-    if cm_seconds(t) < 0.0 || (playing && !PlayerNative.output_has_new(out, t)) {
-        return .Waiting
+        if ct < 0.0 { return .Waiting }
+        if tolerant {
+            let delta = ct - target
+            let ad = if delta < 0.0 { -delta } else { delta }
+            if ad > PLAYER_SEEK_TOLERANCE + 0.05 { return .Waiting }
+            cm_from_seconds(ct)
+        } else {
+            if ct < target - 0.002 || ct > target + 0.002 { return .Waiting }
+            cm_from_seconds(target)
+        }
     }
     let display = CMTime { value: 0, timescale: 0, flags: 0, epoch: 0 }
     let pb = PlayerNative.output_copy_pb(out, t, mut display)
     if pb == 0 { return .Waiting }
     defer PlayerNative.cf_release(pb)
     let pts = cm_seconds(display)
-    // currentTime can already equal the new target while the video output
-    // still owns the *old* image. Do not finish a paused seek on that image.
-    if pts < 0.0 || (!playing && (pts > target + 0.002 || pts + 1.0 / meta.fps + 0.002 < target)) {
-        return .Waiting
+    if pts < 0.0 { return .Waiting }
+    if !playing {
+        let shown = cm_seconds(t)
+        if hold_pts >= 0.0 {
+            // A held last frame spans the rest of the part and reports its
+            // segment start as display time; reject older stale images only.
+            if pts + 0.002 < hold_pts || pts > shown + 0.002 {
+                return .Waiting
+            }
+        } else if pts > shown + 0.002 || pts + 1.0 / meta.fps + 0.002 < shown {
+            return .Waiting
+        }
     }
     if PlayerNative.cv_format(pb) != PLAYER_BGRA { return .BadBuffer }
     let w = PlayerNative.cv_w(pb)
@@ -226,6 +340,410 @@ priv fn native_grab_frame(
     }
     let unlocked = PlayerNative.cv_unlock(pb, PLAYER_READ_ONLY) == 0
     if base == 0 || !unlocked { return .BadBuffer }
-    let frame = player_orient_bgra(raw.view_of(), w, h, stride, meta.rotation, max_dim)
+    let frame = if film_w > 0u64 && film_h > 0u64 {
+        player_film_resize(raw.view_of(), w, h, stride, meta.rotation, film_w, film_h, max_dim)
+    } else {
+        player_orient_bgra(raw.view_of(), w, h, stride, meta.rotation, max_dim)
+    }
     .Frame(move frame, pts)
+}
+
+// ---------------------------------------------------------------------------
+// Film composition (AVMutableComposition)
+// ---------------------------------------------------------------------------
+
+priv struct FilmSource {
+    src: str
+    path: str
+}
+
+@derive(Copy)
+priv struct NativeFilmBuild {
+    ok: bool = false
+    comp: PObj = PObj {}
+    mix: PObj = PObj {}
+}
+
+priv fn film_source_index(sources: Vec<FilmSource>, src: str) -> i64 {
+    let i: u64 = 0
+    while i < sources.len() {
+        if sources[i].src == src {
+            return i.to_i64()
+        }
+        i += 1
+    }
+    -1i64
+}
+
+priv fn near(a: f64, b: f64) -> bool {
+    let d = a - b
+    let ad = if d < 0.0 { -d } else { d }
+    ad < 0.0001
+}
+
+priv fn transform_rotation(tf: CGAffineS) -> u64 {
+    if near(tf.a, 1.0) && near(tf.d, 1.0) && near(tf.b, 0.0) && near(tf.c, 0.0) { return 0u64 }
+    if near(tf.a, 0.0) && near(tf.d, 0.0) && near(tf.b, -1.0) && near(tf.c, 1.0) { return 90u64 }
+    if near(tf.a, -1.0) && near(tf.d, -1.0) && near(tf.b, 0.0) && near(tf.c, 0.0) { return 180u64 }
+    if near(tf.a, 0.0) && near(tf.d, 0.0) && near(tf.b, 1.0) && near(tf.c, -1.0) { return 270u64 }
+    0u64
+}
+
+priv fn media_track(asset: PObj, media: PObj) -> PObj needs { PlayerNative } {
+    if asset.raw == 0 { return PObj {} }
+    let arr = PlayerNative.asset_tracks(asset, media)
+    if arr.raw == 0 || PlayerNative.array_count(arr) == 0 { return PObj {} }
+    PlayerNative.array_at(arr, 0)
+}
+
+priv fn asset_seconds(asset: PObj) -> f64 needs { PlayerNative } {
+    cm_seconds(PlayerNative.duration(asset))
+}
+
+priv fn min_f64(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+priv fn max_f64(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+priv fn film_first_video_track(
+    plan: FilmPlan, sources: Vec<FilmSource>, assets: Vec<PObj>, video_type: PObj,
+) -> (PObj, PObj) needs { PlayerNative } {
+    let i: u64 = 0
+    while i < plan.video.len() {
+        let src = plan.video[i].src.clone()
+        if !src.is_empty() {
+            let idx = film_source_index(sources, src)
+            if idx >= 0 && idx.to_u64() < assets.len() {
+                let asset = assets[idx.to_u64()]
+                let track = media_track(asset, video_type)
+                if track.raw != 0 { return (track, asset) }
+            }
+        }
+        i += 1
+    }
+    (PObj {}, PObj {})
+}
+
+priv fn native_film_cleanup(video_type: PObj, audio_type: PObj, assets: Vec<PObj>) needs { PlayerNative } {
+    if video_type.raw != 0 { PlayerNative.release(video_type) }
+    if audio_type.raw != 0 { PlayerNative.release(audio_type) }
+    let i: u64 = 0
+    while i < assets.len() {
+        if assets[i].raw != 0 { PlayerNative.release(assets[i]) }
+        i += 1
+    }
+}
+
+priv fn native_film_build(
+    plan: FilmPlan, sources: Vec<FilmSource>,
+) -> (NativeFilmBuild, Vec<u64>, Vec<f64>) needs { PlayerNative } {
+    let rotations: Vec<u64> = []
+    let src_durs: Vec<f64> = []
+    let comp = PlayerNative.init(PlayerNative.alloc(PlayerNative.composition_cls()))
+    if comp.raw == 0 { return (NativeFilmBuild {}, rotations, src_durs) }
+    let video_type = native_string("vide")
+    let audio_type = native_string("soun")
+    let assets: Vec<PObj> = []
+    if video_type.raw == 0 || audio_type.raw == 0 {
+        PlayerNative.release(comp)
+        native_film_cleanup(video_type, audio_type, assets)
+        return (NativeFilmBuild {}, rotations, src_durs)
+    }
+    let i: u64 = 0
+    while i < sources.len() {
+        let url = native_url(sources[i].path)
+        let options = native_option(PlayerNative.restrictions_key(), 0xFFFF)
+        if url.raw == 0 || options.raw == 0 {
+            if options.raw != 0 { PlayerNative.release(options) }
+            assets.push(PObj {})
+        } else {
+            let a = PlayerNative.asset_init(PlayerNative.alloc(PlayerNative.asset_cls()), url, options)
+            PlayerNative.release(options)
+            assets.push(a)
+        }
+        i += 1
+    }
+
+    let vtrack = PlayerNative.composition_add_track(comp, video_type, PLAYER_TRACK_ID_INVALID)
+    if vtrack.raw == 0 {
+        PlayerNative.release(comp)
+        native_film_cleanup(video_type, audio_type, assets)
+        return (NativeFilmBuild {}, rotations, src_durs)
+    }
+
+    let have_ref = false
+    let ok = true
+    let (filler_track, filler_asset) = film_first_video_track(plan, sources, assets, video_type)
+
+    let p: u64 = 0
+    while p < plan.video.len() {
+        let part = plan.video[p]
+        let len = part.until - part.from
+        if part.src.is_empty() {
+            rotations.push(0u64)
+            src_durs.push(0.0)
+            if len > 0.0 && filler_track.raw != 0 {
+                // AVComposition ignores trailing empty time ranges, so cover background
+                // parts with a filler clip; player_grab draws the scene background there.
+                let adur = asset_seconds(filler_asset)
+                let take = min_f64(len, adur)
+                if take > 0.0 {
+                    let inserted = PlayerNative.track_insert(
+                        vtrack, cm_range(0.0, take), filler_track, cm_from_seconds(part.from), 0u64,
+                    )
+                    if !inserted {
+                        ok = false
+                        break
+                    }
+                    if take < len - 0.0001 {
+                        PlayerNative.track_scale(vtrack, cm_range(part.from, take), cm_from_seconds(len))
+                    }
+                }
+            } else if len > 0.0 {
+                PlayerNative.track_empty(vtrack, cm_range(part.from, len))
+            }
+            p += 1
+            continue
+        }
+        let idx = film_source_index(sources, part.src)
+        if idx < 0 || idx.to_u64() >= assets.len() {
+            ok = false
+            break
+        }
+        let asset = assets[idx.to_u64()]
+        let track = media_track(asset, video_type)
+        if track.raw == 0 {
+            ok = false
+            break
+        }
+        have_ref = true
+        let tf = PlayerNative.track_transform(track)
+        rotations.push(transform_rotation(tf))
+        let src_dur = asset_seconds(asset)
+        src_durs.push(src_dur)
+        let need = if len > 0.0 { len * part.speed } else { 0.0 }
+        let avail = src_dur - part.src_from
+        let take = min_f64(need, avail)
+        if take <= 0.0 || len <= 0.0 {
+            if len > 0.0 {
+                PlayerNative.track_empty(vtrack, cm_range(part.from, len))
+            }
+        } else {
+            let inserted = PlayerNative.track_insert(
+                vtrack, cm_range(part.src_from, take), track, cm_from_seconds(part.from), 0u64,
+            )
+            if !inserted {
+                ok = false
+                break
+            }
+            let placed = take / part.speed
+            if part.speed != 1.0 {
+                PlayerNative.track_scale(vtrack, cm_range(part.from, take), cm_from_seconds(placed))
+            }
+            if placed < len - 0.0001 {
+                // Source exhausted inside this part: hold its last decoded frame.
+                let gap = len - placed
+                let fd_raw = cm_seconds(PlayerNative.track_min_frame_duration(track))
+                let fd = if fd_raw > 0.0 && fd_raw < 1.0 { fd_raw } else { 1.0 / 30.0 }
+                let hold_start = max_f64(0.0, src_dur - fd)
+                let hold_len = src_dur - hold_start
+                if hold_len > 0.000001 {
+                    let held = PlayerNative.track_insert(
+                        vtrack, cm_range(hold_start, hold_len), track,
+                        cm_from_seconds(part.from + placed), 0u64,
+                    )
+                    if !held {
+                        ok = false
+                        break
+                    }
+                    if hold_len < gap - 0.0001 {
+                        PlayerNative.track_scale(
+                            vtrack, cm_range(part.from + placed, hold_len), cm_from_seconds(gap),
+                        )
+                    }
+                } else {
+                    PlayerNative.track_empty(vtrack, cm_range(part.from + placed, gap))
+                }
+            }
+        }
+        p += 1
+    }
+
+    let audio_tracks: Vec<PObj> = []
+    let audio_ends: Vec<f64> = []
+    let ev_track: Vec<u64> = []
+    let ev_time: Vec<f64> = []
+    let ev_vol: Vec<f32> = []
+    let s: u64 = 0
+    while s < plan.sounds.len() {
+        let sound = plan.sounds[s]
+        if sound.src.is_empty() || sound.volume == 0.0 {
+            s += 1
+            continue
+        }
+        let idx = film_source_index(sources, sound.src)
+        if idx < 0 || idx.to_u64() >= assets.len() {
+            s += 1
+            continue
+        }
+        let asset = assets[idx.to_u64()]
+        let atrack = media_track(asset, audio_type)
+        if atrack.raw == 0 {
+            s += 1
+            continue
+        }
+        let len = sound.until - sound.from
+        let src_dur = asset_seconds(asset)
+        let need = if len > 0.0 { len * sound.speed } else { 0.0 }
+        let take = min_f64(need, src_dur - sound.src_from)
+        if take <= 0.0 || len <= 0.0 {
+            s += 1
+            continue
+        }
+        // First audio track whose last cue ended before this one starts.
+        let ti = -1i64
+        let j: u64 = 0
+        while j < audio_ends.len() {
+            if sound.from + 0.0001 >= audio_ends[j] {
+                ti = j.to_i64()
+                break
+            }
+            j += 1
+        }
+        let at = if ti >= 0 { ti.to_u64() } else {
+            let created = PlayerNative.composition_add_track(comp, audio_type, PLAYER_TRACK_ID_INVALID)
+            if created.raw == 0 {
+                ok = false
+                break
+            }
+            audio_tracks.push(created)
+            audio_ends.push(0.0)
+            audio_tracks.len() - 1
+        }
+        let dst = audio_tracks[at]
+        let inserted = PlayerNative.track_insert(
+            dst, cm_range(sound.src_from, take), atrack, cm_from_seconds(sound.from), 0u64,
+        )
+        if !inserted {
+            ok = false
+            break
+        }
+        let placed = take / sound.speed
+        if sound.speed != 1.0 {
+            PlayerNative.track_scale(dst, cm_range(sound.from, take), cm_from_seconds(placed))
+        }
+        audio_ends[at] = max_f64(audio_ends[at], sound.from + placed)
+        ev_track.push(at)
+        ev_time.push(sound.from)
+        ev_vol.push(sound.volume.to_f32())
+        s += 1
+    }
+    if !ok || (!have_ref && audio_tracks.len() == 0) {
+        PlayerNative.release(comp)
+        native_film_cleanup(video_type, audio_type, assets)
+        return (NativeFilmBuild {}, rotations, src_durs)
+    }
+
+    let mix = PObj {}
+    if audio_tracks.len() > 0 {
+        let m = PlayerNative.mix_create(PlayerNative.mix_cls())
+        let params = PlayerNative.init(PlayerNative.alloc(PlayerNative.marray_cls()))
+        if m.raw == 0 || params.raw == 0 {
+            if params.raw != 0 { PlayerNative.release(params) }
+            PlayerNative.release(comp)
+            native_film_cleanup(video_type, audio_type, assets)
+            return (NativeFilmBuild {}, rotations, src_durs)
+        }
+        let t: u64 = 0
+        while t < audio_tracks.len() {
+            let ip = PlayerNative.mix_params_create(PlayerNative.mix_params_cls(), audio_tracks[t])
+            if ip.raw == 0 {
+                PlayerNative.release(params)
+                PlayerNative.release(comp)
+                native_film_cleanup(video_type, audio_type, assets)
+                return (NativeFilmBuild {}, rotations, src_durs)
+            }
+            let e: u64 = 0
+            while e < ev_track.len() {
+                if ev_track[e] == t {
+                    PlayerNative.mix_params_volume(ip, ev_vol[e], cm_from_seconds(ev_time[e]))
+                }
+                e += 1
+            }
+            PlayerNative.marray_add(params, ip)
+            t += 1
+        }
+        PlayerNative.mix_set_params(m, params)
+        PlayerNative.release(params)
+        mix = m
+    }
+
+    native_film_cleanup(video_type, audio_type, assets)
+    (NativeFilmBuild { ok: true, comp, mix }, rotations, src_durs)
+}
+
+priv fn native_film_attach_stage(
+    mut session: PlayerSession, build: NativeFilmBuild,
+) -> bool needs { PlayerNative } {
+    if !build.ok || build.comp.raw == 0 { return false }
+    if !native_attach(mut session, build.comp, build.mix) { return false }
+    session.composition = build.comp
+    true
+}
+
+priv fn native_film_attach_sampler(
+    mut session: PlayerSession, stage: PlayerSession,
+) -> bool needs { PlayerNative } {
+    if stage.composition.raw == 0 { return false }
+    native_attach(mut session, stage.composition, PObj {})
+}
+
+priv fn native_film_discard(build: NativeFilmBuild) needs { PlayerNative } {
+    if build.comp.raw != 0 { PlayerNative.release(build.comp) }
+}
+
+// First AVPlayerItemVideoOutput, AVURLAsset and AVMutableComposition use loads
+// framework bundles (tens of milliseconds). The app calls this once after
+// first paint so the first film edit opens without that cost.
+pub fn player_warm() needs { PlayerNative } {
+    let pool = PlayerNative.pool_push()
+    defer PlayerNative.pool_pop(pool)
+    let video_type = native_string("vide")
+    let attrs = native_option(PlayerNative.pixel_format_key(), PLAYER_BGRA)
+    if attrs.raw != 0 {
+        let out = PlayerNative.output_init(PlayerNative.alloc(PlayerNative.output_cls()), attrs)
+        if out.raw != 0 { PlayerNative.release(out) }
+    }
+    let url = native_url("/dev/null")
+    let options = native_option(PlayerNative.restrictions_key(), 0xFFFF)
+    if url.raw != 0 && options.raw != 0 && video_type.raw != 0 {
+        let asset = PlayerNative.asset_init(PlayerNative.alloc(PlayerNative.asset_cls()), url, options)
+        if asset.raw != 0 {
+            let _ = PlayerNative.asset_tracks(asset, video_type)
+            PlayerNative.release(asset)
+        }
+    }
+    let comp = PlayerNative.init(PlayerNative.alloc(PlayerNative.composition_cls()))
+    if comp.raw != 0 {
+        if video_type.raw != 0 {
+            let _ = PlayerNative.composition_add_track(comp, video_type, PLAYER_TRACK_ID_INVALID)
+        }
+        let item = PlayerNative.item_init(PlayerNative.alloc(PlayerNative.item_cls()), comp)
+        if item.raw != 0 {
+            let player = PlayerNative.player_init(PlayerNative.alloc(PlayerNative.player_cls()), item)
+            if player.raw != 0 {
+                PlayerNative.player_waits(player, false)
+                PlayerNative.player_pause(player)
+                PlayerNative.release(player)
+            }
+            PlayerNative.release(item)
+        }
+        PlayerNative.release(comp)
+    }
+    if options.raw != 0 { PlayerNative.release(options) }
+    if attrs.raw != 0 { PlayerNative.release(attrs) }
+    if video_type.raw != 0 { PlayerNative.release(video_type) }
 }

@@ -37,9 +37,23 @@ pub struct PlayerState {
     pub thumbs: Vec<ui.ImageId> = []
     pub width: u64 = 0
     pub height: u64 = 0
+    /// Source frames skipped while playing.
+    pub drops: u64 = 0
+    /// Text layers of the current film revision, cached for per-frame captions.
+    pub film_layers: Vec<FilmCaptionLayer> = []
+    priv film_layers_rev: str = ""
+    priv film_part_rot: Vec<u64> = []
+    priv film_part_src_dur: Vec<f64> = []
     priv item_id: str = ""
     priv media_rel: str = ""
     priv media_serial: u64 = 0
+    priv film_active: bool = false
+    priv film_key: str = ""
+    priv film_rev: str = ""
+    priv film_needs_render: bool = false
+    priv film_plan: Option<FilmPlan> = .None
+    priv film_thumb_key: str = ""
+    priv film_thumb_ix: u64 = 0
     priv loaded: bool = false
     priv retries: u8 = 0
     priv retry_at: f64 = 0.0
@@ -50,6 +64,14 @@ pub struct PlayerState {
     priv last_seek: u64 = 0
     priv fetch_pending: bool = false
     priv seek_target: f64 = 0.0
+    priv seek_pending: bool = false
+    priv seek_pending_target: f64 = 0.0
+    priv seek_tolerant: bool = false
+    priv seek_release: bool = false
+    priv scrubbing: bool = false
+    priv seek_issued: u64 = 0
+    priv seek_coalesced: u64 = 0
+    priv last_pts: f64 = -1.0
     priv was_playing: bool = false
     priv muted_applied: bool = false
     priv frame_time: f64 = -1.0
@@ -85,11 +107,104 @@ pub fn player_scaled_dims(src_w: u64, src_h: u64, rotation: u64, max_dim: u64) -
     (if tw == 0 { 1u64 } else { tw }, if th == 0 { 1u64 } else { th })
 }
 
+priv fn player_digest(bytes: [u8]) -> u64 {
+    let h = std.hash.xxh64(bytes, 0u64)
+    if h == 0u64 { 1u64 } else { h }
+}
+
 /// Convert a packed BGRA8 video frame into opaque, oriented RGBA8.
 pub fn player_orient_bgra(
     raw: [u8], src_w: u64, src_h: u64, bytes_per_row: u64, rotation: u64, max_dim: u64,
 ) -> PlayerFrame {
     player_resize(raw, src_w, src_h, bytes_per_row, rotation, max_dim, true)
+}
+
+priv fn player_bgra_chunk(raw: [u8], mut out: [u8], src_off: u64, dst_off: u64, n: u64) {
+    let idx: [u8; 16] = [
+        2u8, 1u8, 0u8, 3u8, 6u8, 5u8, 4u8, 7u8, 10u8, 9u8, 8u8, 11u8, 14u8, 13u8, 12u8, 15u8,
+    ]
+    let mask_lanes: [bool; 16] = [
+        false, false, false, true, false, false, false, true,
+        false, false, false, true, false, false, false, true,
+    ]
+    let table = std.simd.u8x16.from_array(idx)
+    let mask = std.simd.boolx16.from_array(mask_lanes)
+    let alpha = std.simd.u8x16.splat(255u8)
+    let x = 0u64
+    while x + 16u64 <= n {
+        let v = std.simd.u8x16.load(raw, src_off + x)
+        let swapped = std.simd.u8x16.swizzle(v, table)
+        let opaque = std.simd.u8x16.select(mask, alpha, swapped)
+        std.simd.u8x16.store(opaque, mut out, dst_off + x)
+        x += 16u64
+    }
+    while x < n {
+        let si = src_off + x
+        let di = dst_off + x
+        out[di] = raw[si + 2u64]
+        out[di + 1u64] = raw[si + 1u64]
+        out[di + 2u64] = raw[si]
+        out[di + 3u64] = 255u8
+        x += 4u64
+    }
+}
+
+priv fn player_resize_rows_bgra(
+    raw: [u8], mut out: [u8], src_w: u64, src_h: u64, bytes_per_row: u64, tw: u64, th: u64,
+) {
+    let y = 0u64
+    while y < th {
+        let sy = y * src_h / th
+        let src_row = sy * bytes_per_row
+        let dst_row = y * tw * 4u64
+        let sx = 0u64
+        let acc = 0u64
+        let x = 0u64
+        while x < tw {
+            let si = src_row + sx * 4u64
+            let di = dst_row + x * 4u64
+            out[di] = raw[si + 2u64]
+            out[di + 1u64] = raw[si + 1u64]
+            out[di + 2u64] = raw[si]
+            out[di + 3u64] = 255u8
+            acc += src_w
+            while acc >= tw {
+                acc -= tw
+                sx += 1u64
+            }
+            x += 1u64
+        }
+        y += 1u64
+    }
+}
+
+priv fn player_resize_rows_rgba(
+    raw: [u8], mut out: [u8], src_w: u64, src_h: u64, bytes_per_row: u64, tw: u64, th: u64,
+) {
+    let y = 0u64
+    while y < th {
+        let sy = y * src_h / th
+        let src_row = sy * bytes_per_row
+        let dst_row = y * tw * 4u64
+        let sx = 0u64
+        let acc = 0u64
+        let x = 0u64
+        while x < tw {
+            let si = src_row + sx * 4u64
+            let di = dst_row + x * 4u64
+            out[di] = raw[si]
+            out[di + 1u64] = raw[si + 1u64]
+            out[di + 2u64] = raw[si + 2u64]
+            out[di + 3u64] = raw[si + 3u64]
+            acc += src_w
+            while acc >= tw {
+                acc -= tw
+                sx += 1u64
+            }
+            x += 1u64
+        }
+        y += 1u64
+    }
 }
 
 priv fn player_resize(
@@ -107,23 +222,185 @@ priv fn player_resize(
     let total = tw * th * 4
     frame.rgba.resize(total, 0)
     let out = frame.rgba.slice_mut(0, total)
-    for y in 0..th {
-        let oy = y * disp_h / th
-        for x in 0..tw {
-            let ox = x * disp_w / tw
-            let rx = if rot == 90 { src_w - 1 - oy } else if rot == 180 { src_w - 1 - ox }
-                else if rot == 270 { oy } else { ox }
-            let ry = if rot == 90 { ox } else if rot == 180 { src_h - 1 - oy }
-                else if rot == 270 { src_h - 1 - ox } else { oy }
-            let si = ry * bytes_per_row + rx * 4
-            let di = (y * tw + x) * 4
-            out[di] = if bgra_video { raw[si + 2] } else { raw[si] }
-            out[di + 1] = raw[si + 1]
-            out[di + 2] = if bgra_video { raw[si] } else { raw[si + 2] }
-            out[di + 3] = if bgra_video { 255u8 } else { raw[si + 3] }
+    if rot == 0 {
+        if tw == src_w && th == src_h {
+            if bgra_video {
+                if bytes_per_row == src_w * 4u64 {
+                    player_bgra_chunk(raw, mut out, 0u64, 0u64, total)
+                } else {
+                    let y = 0u64
+                    while y < th {
+                        player_bgra_chunk(raw, mut out, y * bytes_per_row, y * tw * 4u64, tw * 4u64)
+                        y += 1u64
+                    }
+                }
+            } else if bytes_per_row == src_w * 4u64 {
+                let i = 0u64
+                while i < total {
+                    out[i] = raw[i]
+                    i += 1u64
+                }
+            } else {
+                let y = 0u64
+                while y < th {
+                    let src_row = y * bytes_per_row
+                    let dst_row = y * tw * 4u64
+                    let i = 0u64
+                    while i < tw * 4u64 {
+                        out[dst_row + i] = raw[src_row + i]
+                        i += 1u64
+                    }
+                    y += 1u64
+                }
+            }
+        } else if bgra_video {
+            player_resize_rows_bgra(raw, mut out, src_w, src_h, bytes_per_row, tw, th)
+        } else {
+            player_resize_rows_rgba(raw, mut out, src_w, src_h, bytes_per_row, tw, th)
+        }
+    } else {
+        let y = 0u64
+        while y < th {
+            let oy = y * disp_h / th
+            let x = 0u64
+            while x < tw {
+                let ox = x * disp_w / tw
+                let rx = if rot == 90 { src_w - 1 - oy } else if rot == 180 { src_w - 1 - ox }
+                    else if rot == 270 { oy } else { ox }
+                let ry = if rot == 90 { ox } else if rot == 180 { src_h - 1 - oy }
+                    else if rot == 270 { src_h - 1 - ox } else { oy }
+                let si = ry * bytes_per_row + rx * 4
+                let di = (y * tw + x) * 4
+                out[di] = if bgra_video { raw[si + 2] } else { raw[si] }
+                out[di + 1] = raw[si + 1]
+                out[di + 2] = if bgra_video { raw[si] } else { raw[si + 2] }
+                out[di + 3] = if bgra_video { 255u8 } else { raw[si + 3] }
+                x += 1u64
+            }
+            y += 1u64
         }
     }
-    frame.digest = std.hash.fnv1a(out)
+    frame.digest = player_digest(out)
+    frame
+}
+
+// Rotate/flip a packed BGRA frame, then scale-to-cover and center-crop it to the
+// film canvas aspect, matching re_scene_base's scale=increase,crop.
+priv fn player_film_resize(
+    raw: [u8], src_w: u64, src_h: u64, bytes_per_row: u64, rotation: u64,
+    film_w: u64, film_h: u64, max_dim: u64,
+) -> PlayerFrame {
+    if !player_layout_ok(src_w, src_h, bytes_per_row) || raw.len() < bytes_per_row * src_h ||
+        !player_dimensions_ok(film_w, film_h) || max_dim == 0 {
+        return PlayerFrame {}
+    }
+    let (tw, th) = player_scaled_dims(film_w, film_h, 0u64, max_dim)
+    if tw == 0 || th == 0 { return PlayerFrame {} }
+    let rot = rotation % 360
+    let disp_w = if rot == 90 || rot == 270 { src_h } else { src_w }
+    let disp_h = if rot == 90 || rot == 270 { src_w } else { src_h }
+    let frame = PlayerFrame { width: tw, height: th }
+    let total = tw * th * 4u64
+    frame.rgba.resize(total, 0)
+    let out = frame.rgba.slice_mut(0, total)
+    if rot == 0 && disp_w * film_h == film_w * disp_h && tw == src_w && th == src_h {
+        if bytes_per_row == src_w * 4u64 {
+            player_bgra_chunk(raw, mut out, 0u64, 0u64, total)
+        } else {
+            let y = 0u64
+            while y < th {
+                player_bgra_chunk(raw, mut out, y * bytes_per_row, y * tw * 4u64, tw * 4u64)
+                y += 1u64
+            }
+        }
+        frame.digest = player_digest(out)
+        return frame
+    }
+    let crop_x = 0.0
+    let crop_y = 0.0
+    let crop_w = disp_w.to_f64()
+    let crop_h = disp_h.to_f64()
+    if disp_w * film_h > film_w * disp_h {
+        crop_w = disp_h.to_f64() * film_w.to_f64() / film_h.to_f64()
+        crop_x = (disp_w.to_f64() - crop_w) * 0.5
+    } else if disp_w * film_h < film_w * disp_h {
+        crop_h = disp_w.to_f64() * film_h.to_f64() / film_w.to_f64()
+        crop_y = (disp_h.to_f64() - crop_h) * 0.5
+    }
+    let xmap: Vec<u64> = Vec.with_capacity(tw)
+    let sx_step = crop_w / tw.to_f64()
+    let x = 0u64
+    while x < tw {
+        let at = std.f64.floor(crop_x + (x.to_f64() + 0.5) * sx_step)
+        let sx = if at < 0.0 { 0u64 } else if at >= disp_w.to_f64() { disp_w - 1u64 } else { at.to_u64() }
+        xmap.push(sx)
+        x += 1u64
+    }
+    let ymap: Vec<u64> = Vec.with_capacity(th)
+    let sy_step = crop_h / th.to_f64()
+    let y = 0u64
+    while y < th {
+        let at = std.f64.floor(crop_y + (y.to_f64() + 0.5) * sy_step)
+        let sy = if at < 0.0 { 0u64 } else if at >= disp_h.to_f64() { disp_h - 1u64 } else { at.to_u64() }
+        ymap.push(sy)
+        y += 1u64
+    }
+    let row = 0u64
+    while row < th {
+        let oy = ymap[row]
+        let dst_row = row * tw * 4u64
+        let col = 0u64
+        if rot == 90 {
+            let rx = src_w - 1 - oy
+            while col < tw {
+                let ry = xmap[col]
+                let si = ry * bytes_per_row + rx * 4u64
+                let di = dst_row + col * 4u64
+                out[di] = raw[si + 2u64]
+                out[di + 1u64] = raw[si + 1u64]
+                out[di + 2u64] = raw[si]
+                out[di + 3u64] = 255u8
+                col += 1u64
+            }
+        } else if rot == 270 {
+            let rx = oy
+            while col < tw {
+                let ry = src_h - 1 - xmap[col]
+                let si = ry * bytes_per_row + rx * 4u64
+                let di = dst_row + col * 4u64
+                out[di] = raw[si + 2u64]
+                out[di + 1u64] = raw[si + 1u64]
+                out[di + 2u64] = raw[si]
+                out[di + 3u64] = 255u8
+                col += 1u64
+            }
+        } else if rot == 180 {
+            let ry = src_h - 1 - oy
+            while col < tw {
+                let rx = src_w - 1 - xmap[col]
+                let si = ry * bytes_per_row + rx * 4u64
+                let di = dst_row + col * 4u64
+                out[di] = raw[si + 2u64]
+                out[di + 1u64] = raw[si + 1u64]
+                out[di + 2u64] = raw[si]
+                out[di + 3u64] = 255u8
+                col += 1u64
+            }
+        } else {
+            let src_row = oy * bytes_per_row
+            while col < tw {
+                let si = src_row + xmap[col] * 4u64
+                let di = dst_row + col * 4u64
+                out[di] = raw[si + 2u64]
+                out[di + 1u64] = raw[si + 1u64]
+                out[di + 2u64] = raw[si]
+                out[di + 3u64] = 255u8
+                col += 1u64
+            }
+        }
+        row += 1u64
+    }
+    frame.digest = player_digest(out)
     frame
 }
 
@@ -252,8 +529,8 @@ priv fn player_error(mut s: StudioState, en: str, kr: str) -> bool {
 }
 
 priv fn player_failed(mut s: StudioState, en: str, kr: str) -> bool needs { PlayerNative } {
-    native_release(mut s.player.stage)
     native_release(mut s.player.sampler)
+    native_release(mut s.player.stage)
     player_mute_reset(mut s.player)
     s.playing = false
     s.player.was_playing = false
@@ -274,8 +551,20 @@ priv fn player_tool_failed(mut s: StudioState, en: str, kr: str) -> bool needs {
     true
 }
 
+priv fn track_drops(mut s: StudioState, pts: f64) {
+    let fps = s.player.meta.fps
+    if s.player.last_pts >= 0.0 && pts > s.player.last_pts && fps > 0.0 {
+        let idx = std.f64.floor(pts * fps + 0.5).to_i64()
+        let prev = std.f64.floor(s.player.last_pts * fps + 0.5).to_i64()
+        if idx > prev + 1i64 {
+            s.player.drops += (idx - prev - 1i64).to_u64()
+        }
+    }
+    s.player.last_pts = pts
+}
+
 priv fn upload_player_frame(
-    mut s: StudioState, mut window: ui.Window, frame: PlayerFrame, pts: f64,
+    mut s: StudioState, mut window: ui.Window, frame: PlayerFrame, pts: f64, playing: bool,
 ) -> bool needs { ui.WindowHost } {
     if !player_dimensions_ok(frame.width, frame.height) || frame.rgba.len() != frame.width * frame.height * 4 {
         return false
@@ -288,6 +577,11 @@ priv fn upload_player_frame(
     s.player.frame_digest = frame.digest
     s.player.frame_time = pts
     s.player.frame_serial += 1
+    if playing {
+        track_drops(mut s, pts)
+    } else {
+        s.player.last_pts = -1.0
+    }
     true
 }
 
@@ -297,6 +591,25 @@ priv fn upload_player_thumb(
     let id = window.upload_image(frame.rgba.view_of(), frame.width, frame.height)
     if id.is_none() { return false }
     s.player.thumbs.push(id)
+    s.player.thumb_w = frame.width
+    s.player.thumb_h = frame.height
+    s.player.thumb_digest = frame.digest
+    true
+}
+
+// Replace a film thumbnail in place so the strip keeps its old image until the new one is ready.
+priv fn replace_player_thumb(
+    mut s: StudioState, mut window: ui.Window, index: u64, frame: PlayerFrame,
+) -> bool needs { ui.WindowHost } {
+    if index < s.player.thumbs.len() {
+        let id = window.replace_image(s.player.thumbs[index], frame.rgba.view_of(), frame.width, frame.height)
+        if id.is_none() { return false }
+        s.player.thumbs[index] = id
+    } else {
+        let id = window.upload_image(frame.rgba.view_of(), frame.width, frame.height)
+        if id.is_none() { return false }
+        s.player.thumbs.push(id)
+    }
     s.player.thumb_w = frame.width
     s.player.thumb_h = frame.height
     s.player.thumb_digest = frame.digest
@@ -324,7 +637,7 @@ priv fn player_still(
     let rgba = std.bytes.Bytes.from_vec(move bytes)
     let digest = std.hash.fnv1a(rgba.view_of())
     let frame = PlayerFrame { width: w, height: h, rgba, digest }
-    if !upload_player_frame(mut s, mut window, frame, 0.0) {
+    if !upload_player_frame(mut s, mut window, frame, 0.0, false) {
         return player_failed(mut s, "could not upload image", "이미지를 GPU에 올릴 수 없습니다")
     }
     let thumb = player_resize(frame.rgba.view_of(), w, h, w * 4, 0, PLAYER_THUMB_MAX_DIM, false)
@@ -359,7 +672,7 @@ priv fn player_thumbs(
     if status != 1 { return false }
     let target = s.player.meta.duration * (index.to_f64() + 0.5) / PLAYER_THUMB_COUNT.to_f64()
     if !s.player.sampler.issued {
-        native_seek(mut s.player.sampler, target)
+        native_seek(mut s.player.sampler, target, true)
         return false
     }
     match native_grab_frame(s.player.sampler, mut s.player.raw_buf, s.player.meta, target, false, PLAYER_THUMB_MAX_DIM) {
@@ -384,8 +697,8 @@ pub fn close_player(mut s: StudioState, mut window: ui.Window)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, ui.WindowHost, PlayerNative } {
     let pool = PlayerNative.pool_push()
     defer PlayerNative.pool_pop(pool)
-    native_release(mut s.player.stage)
     native_release(mut s.player.sampler)
+    native_release(mut s.player.stage)
     if !s.player.frame.is_none() { window.release_image(s.player.frame) }
     for id in s.player.thumbs { window.release_image(id) }
     if !s.player.error_banner.is_empty() && s.status_banner == s.player.error_banner {
@@ -439,16 +752,183 @@ priv fn clamp_player_time(t: f64, duration: f64) -> f64 {
     if !t.is_finite() || t < 0.0 { 0.0 } else if t > duration { duration } else { t }
 }
 
+priv fn player_seek_now(mut s: StudioState, target: f64, exact: bool) needs { PlayerNative } {
+    let dur = s.player.meta.duration
+    let clamped = clamp_player_time(target, dur)
+    // The UI can rest on the end boundary; no sample begins at that boundary.
+    let sample = if clamped >= dur { clamp_player_time(dur - 0.001, dur) } else { clamped }
+    native_seek(mut s.player.stage, sample, exact)
+    s.player.was_playing = false
+    s.player.seek_target = sample
+    s.player.seek_tolerant = !exact
+    s.player.fetch_pending = true
+    s.player.seek_issued += 1
+}
+
+// Internal seeks (loop wrap, pause, end) are exact and supersede any scrub queue.
 priv fn player_begin_seek(mut s: StudioState, target: f64) needs { PlayerNative } {
     let dur = s.player.meta.duration
     s.playhead = clamp_player_time(target, dur)
-    // The UI can rest on the end boundary; no sample begins at that boundary.
-    let sample = if s.playhead >= dur { clamp_player_time(dur - 0.001, dur) } else { s.playhead }
-    native_seek(mut s.player.stage, sample)
-    s.player.was_playing = false
     s.player.last_seek = s.seek_serial
-    s.player.seek_target = sample
-    s.player.fetch_pending = true
+    s.player.seek_pending = false
+    s.player.seek_release = false
+    player_seek_now(mut s, s.playhead, true)
+}
+
+// Explicit seeks coalesce while a previous native seek is still in flight.
+priv fn player_request_seek(mut s: StudioState, target: f64) needs { PlayerNative } {
+    let dur = s.player.meta.duration
+    let clamped = clamp_player_time(target, dur)
+    s.playhead = clamped
+    s.player.last_seek = s.seek_serial
+    if s.player.fetch_pending {
+        s.player.seek_pending = true
+        s.player.seek_pending_target = clamped
+        s.player.seek_coalesced += 1
+        return
+    }
+    s.player.seek_release = false
+    player_seek_now(mut s, clamped, !s.player.scrubbing)
+}
+
+/// Marks the timeline scrub gesture. Tolerant seeks run while dragging; the
+/// release asks the player for one exact frame at the final playhead.
+pub fn player_note_scrub(mut s: StudioState, dragging: bool) {
+    if s.player.scrubbing == dragging { return }
+    s.player.scrubbing = dragging
+    if !dragging && (s.player.seek_tolerant || s.player.seek_pending || s.player.fetch_pending) {
+        s.player.seek_release = true
+        s.seek_serial += 1
+    }
+}
+
+priv fn player_part_index(plan: FilmPlan, t: f64) -> Option<u64> {
+    if plan.video.len() == 0 { return .None }
+    let time = if t < 0.0 { 0.0 } else { t }
+    let i: u64 = 0
+    while i < plan.video.len() {
+        let part = plan.video[i]
+        if time >= part.from && time < part.until {
+            return .Some(i)
+        }
+        i += 1
+    }
+    let last = plan.video.len() - 1
+    if time >= plan.video[last].from { return .Some(last) }
+    .Some(0u64)
+}
+
+priv fn player_part_at(plan: FilmPlan, t: f64) -> Option<FilmPlanPart> {
+    match player_part_index(plan, t) {
+        .Some(i) => .Some(plan.video[i].clone())
+        .None => .None
+    }
+}
+
+priv fn player_hex_color(hex: str) -> (u8, u8, u8) {
+    if hex.len() != 7 || hex.byte(0) != 35u8 { return (0u8, 0u8, 0u8) }
+    let r = player_hex_byte(hex.byte(1), hex.byte(2))
+    let g = player_hex_byte(hex.byte(3), hex.byte(4))
+    let b = player_hex_byte(hex.byte(5), hex.byte(6))
+    (r, g, b)
+}
+
+priv fn player_hex_byte(hi: u8, lo: u8) -> u8 {
+    (player_hex_nibble(hi) << 4u8) | player_hex_nibble(lo)
+}
+
+priv fn player_hex_nibble(c: u8) -> u8 {
+    if c >= 48u8 && c <= 57u8 { return c - 48u8 }
+    if c >= 65u8 && c <= 70u8 { return c - 55u8 }
+    if c >= 97u8 && c <= 102u8 { return c - 87u8 }
+    0u8
+}
+
+priv fn player_background_frame(film_w: u64, film_h: u64, part: FilmPlanPart, max_dim: u64) -> PlayerFrame {
+    let (w, h) = player_scaled_dims(film_w, film_h, 0u64, max_dim)
+    if w == 0 || h == 0 { return PlayerFrame {} }
+    let (r, g, b) = player_hex_color(part.background)
+    let frame = PlayerFrame { width: w, height: h }
+    let total = w * h * 4u64
+    frame.rgba.resize(total, 0)
+    let out = frame.rgba.slice_mut(0, total)
+    let i = 0u64
+    while i + 4u64 <= total {
+        out[i] = r
+        out[i + 1u64] = g
+        out[i + 2u64] = b
+        out[i + 3u64] = 255u8
+        i += 4u64
+    }
+    frame.digest = player_digest(out)
+    frame
+}
+
+// Display-time lower bound for a held last frame: its segment starts at the
+// timeline point where the source ran out and can report that as its PTS.
+priv fn player_hold_pts(s: StudioState, index: u64, part: FilmPlanPart, target: f64) -> f64 {
+    if index >= s.player.film_part_src_dur.len() || part.speed <= 0.0 {
+        return -1.0
+    }
+    let src_dur = s.player.film_part_src_dur[index]
+    let avail = max_f64(0.0, src_dur - part.src_from)
+    let placed = avail / part.speed
+    if placed >= part.until - part.from - 0.0001 {
+        return -1.0
+    }
+    let hold_from = part.from + placed
+    if target >= hold_from - 0.002 { hold_from } else { -1.0 }
+}
+
+priv fn player_grab(
+    mut s: StudioState, target: f64, playing: bool, max_dim: u64, tolerant: bool,
+) -> PlayerSample needs { PlayerNative } {
+    let film = s.player.film_active && s.player.film_plan is .Some(_)
+    let film_w = if film { s.player.width } else { 0u64 }
+    let film_h = if film { s.player.height } else { 0u64 }
+    let rotation = s.player.meta.rotation
+    let hold_pts = -1.0
+    if film {
+        if s.player.film_plan is .Some(plan) {
+            let at = if playing {
+                let current = native_current_seconds(s)
+                if current >= 0.0 { current } else { target }
+            } else { target }
+            if player_part_index(plan, at) is .Some(idx) {
+                let part = plan.video[idx].clone()
+                if part.src.is_empty() {
+                    if !playing {
+                        let ct = native_current_seconds(s)
+                        if ct < 0.0 { return .Waiting }
+                        if tolerant {
+                            let d = ct - target
+                            let ad = if d < 0.0 { -d } else { d }
+                            if ad > 0.55 { return .Waiting }
+                        } else if ct < target - 0.002 || ct > target + 0.002 {
+                            return .Waiting
+                        }
+                    }
+                    let frame = player_background_frame(film_w, film_h, part, max_dim)
+                    return .Frame(move frame, if playing { at } else { target })
+                }
+                rotation = if idx < s.player.film_part_rot.len() { s.player.film_part_rot[idx] } else { 0u64 }
+                if !playing { hold_pts = player_hold_pts(s, idx, part, target) }
+            }
+        }
+    }
+    let media = PlayerMedia {
+        width: s.player.meta.width,
+        height: s.player.meta.height,
+        display_width: s.player.meta.display_width,
+        display_height: s.player.meta.display_height,
+        rotation,
+        duration: s.player.meta.duration,
+        fps: s.player.meta.fps,
+        has_audio: s.player.meta.has_audio,
+        has_video: s.player.meta.has_video,
+        is_still: s.player.meta.is_still,
+    }
+    native_grab_frame_ex(s.player.stage, mut s.player.raw_buf, media, target, playing, max_dim, tolerant, film_w, film_h, hold_pts)
 }
 
 priv fn player_video(mut s: StudioState, mut window: ui.Window) -> bool needs { ui.WindowHost, PlayerNative } {
@@ -484,10 +964,30 @@ priv fn player_video(mut s: StudioState, mut window: ui.Window) -> bool needs { 
     let explicit_seek = !s.player.ready || s.seek_serial != s.player.last_seek
     let starting = s.playing && !s.player.was_playing
     let outside = looping && (s.playhead < start || s.playhead >= end)
-    if explicit_seek || (starting && (outside || s.playhead >= dur)) {
+
+    if s.player.seek_release && !s.player.scrubbing {
+        s.player.seek_release = false
+        let clamped = clamp_player_time(s.playhead, dur)
+        if s.player.fetch_pending {
+            s.player.seek_pending = true
+            s.player.seek_pending_target = clamped
+            s.player.last_seek = s.seek_serial
+        } else {
+            s.player.last_seek = s.seek_serial
+            player_seek_now(mut s, clamped, true)
+            return true
+        }
+    }
+    if explicit_seek {
         s.player.ready = true
         let requested = if s.playing && outside { start }
             else if s.playing && s.playhead >= dur { 0.0 } else { s.playhead }
+        player_request_seek(mut s, requested)
+        return true
+    }
+    if starting && (outside || s.playhead >= dur) {
+        s.player.ready = true
+        let requested = if outside { start } else { 0.0 }
         player_begin_seek(mut s, requested)
         return true
     }
@@ -495,15 +995,31 @@ priv fn player_video(mut s: StudioState, mut window: ui.Window) -> bool needs { 
         if now > s.player.stage.deadline {
             return player_failed(mut s, "video seek timed out", "영상 탐색 시간이 초과되었습니다")
         }
-        match native_grab_frame(s.player.stage, mut s.player.raw_buf, s.player.meta, s.player.seek_target, false, PLAYER_FRAME_MAX_DIM) {
+        match player_grab(mut s, s.player.seek_target, false, PLAYER_FRAME_MAX_DIM, s.player.seek_tolerant) {
             .Waiting => return false
             .BadBuffer => return player_failed(mut s, "invalid video buffer", "영상 버퍼가 잘못되었습니다")
             .Frame(frame, pts) => {
-                if !upload_player_frame(mut s, mut window, frame, pts) {
+                if !upload_player_frame(mut s, mut window, frame, pts, false) {
                     return player_failed(mut s, "could not upload video frame", "영상 프레임을 GPU에 올릴 수 없습니다")
                 }
                 s.player.fetch_pending = false
-                if !s.playing { return true }
+                if s.player.seek_pending {
+                    let next = s.player.seek_pending_target
+                    s.player.seek_pending = false
+                    s.player.seek_release = false
+                    player_seek_now(mut s, next, !s.player.scrubbing)
+                    return true
+                }
+                if s.player.seek_tolerant {
+                    if s.player.scrubbing { return true }
+                    let target = s.player.seek_target
+                    player_seek_now(mut s, target, true)
+                    return true
+                }
+                if !s.playing {
+                    native_seek_preroll(s.player.stage)
+                    return true
+                }
             }
         }
     }
@@ -517,14 +1033,16 @@ priv fn player_video(mut s: StudioState, mut window: ui.Window) -> bool needs { 
         return true
     }
     if !s.player.was_playing {
-        PlayerNative.player_play(player)
+        PlayerNative.player_play_now(player, 1.0f32)
         s.player.was_playing = true
+        s.player.last_pts = -1.0
         s.player.stage.deadline = now + 3.0
         return true
     }
     let current = native_current_seconds(s)
     let stopped = PlayerNative.player_rate(player) == 0.0
-    let eof = current >= dur || (stopped && current >= dur - 0.005)
+    let tail = if s.player.meta.fps > 0.0 { 1.5 / s.player.meta.fps } else { 0.05 }
+    let eof = current >= dur - 0.0005 || (stopped && current >= dur - tail)
     if looping && (current >= end || eof) {
         player_begin_seek(mut s, start)
         return true
@@ -544,11 +1062,11 @@ priv fn player_video(mut s: StudioState, mut window: ui.Window) -> bool needs { 
         s.playhead = current
         s.player.stage.deadline = now + 3.0
     }
-    match native_grab_frame(s.player.stage, mut s.player.raw_buf, s.player.meta, current, true, PLAYER_FRAME_MAX_DIM) {
+    match player_grab(mut s, current, true, PLAYER_FRAME_MAX_DIM, false) {
         .Waiting => moved
         .BadBuffer => player_failed(mut s, "invalid video buffer", "영상 버퍼가 잘못되었습니다")
         .Frame(frame, pts) => {
-            if !upload_player_frame(mut s, mut window, frame, pts) {
+            if !upload_player_frame(mut s, mut window, frame, pts, true) {
                 return player_failed(mut s, "could not upload video frame", "영상 프레임을 GPU에 올릴 수 없습니다")
             }
             true
@@ -556,10 +1074,401 @@ priv fn player_video(mut s: StudioState, mut window: ui.Window) -> bool needs { 
     }
 }
 
+// ---------------------------------------------------------------------------
+// Live film playback
+// ---------------------------------------------------------------------------
+
+priv fn film_source_known(sources: Vec<FilmSource>, src: str) -> bool {
+    let i: u64 = 0
+    while i < sources.len() {
+        if sources[i].src == src { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn film_plan_paths(
+    ws: cutfac.core.Workspace, id: str, plan: FilmPlan,
+) -> Option<Vec<FilmSource>> needs { std.sys.Fs } {
+    let out: Vec<FilmSource> = []
+    let i: u64 = 0
+    while i < plan.video.len() {
+        let src = plan.video[i].src.clone()
+        if !src.is_empty() && !film_source_known(out, src) {
+            let .Some(path) = player_media_path(ws, id, src) else { return .None }
+            out.push(FilmSource { src: src.clone(), path })
+        }
+        i += 1
+    }
+    let s: u64 = 0
+    while s < plan.sounds.len() {
+        let src = plan.sounds[s].src.clone()
+        if !src.is_empty() && !film_source_known(out, src) {
+            let .Some(path) = player_media_path(ws, id, src) else { return .None }
+            out.push(FilmSource { src: src.clone(), path })
+        }
+        s += 1
+    }
+    .Some(move out)
+}
+
+priv fn player_reset_decode(mut s: StudioState) {
+    s.player.loaded = false
+    s.player.ready = false
+    s.player.retries = 0
+    s.player.retry_at = 0.0
+    s.player.meta = PlayerMedia {}
+    s.player.last_seek = s.seek_serial
+    s.player.fetch_pending = false
+    s.player.seek_target = 0.0
+    s.player.seek_pending = false
+    s.player.seek_pending_target = 0.0
+    s.player.seek_tolerant = false
+    s.player.seek_release = false
+    s.player.was_playing = false
+    s.player.muted_applied = false
+    s.player.scrubbing = false
+    s.player.last_pts = -1.0
+    s.player.drops = 0
+    s.player.error_banner = ""
+    s.player.film_layers = []
+    s.player.film_layers_rev = ""
+    s.player.film_part_rot.clear()
+    s.player.film_part_src_dur.clear()
+}
+
+priv fn player_fill_film_layers(mut s: StudioState, rev: str) {
+    if s.player.film_layers_rev == rev { return }
+    let layers = match s.selected_composition.clone() {
+        .Some(comp) => film_caption_layers(comp)
+        .None => {
+            let empty: Vec<FilmCaptionLayer> = []
+            empty
+        }
+    }
+    s.player.film_layers = layers
+    s.player.film_layers_rev = rev.clone()
+}
+
+/// Opens an AVMutableComposition player for `plan`. The first frame replaces the
+/// window image only once decoded; a previous frame and its thumbnails stay visible.
+pub fn player_open_film(
+    ws: cutfac.core.Workspace, mut s: StudioState, plan: FilmPlan,
+) -> bool needs { std.sys.Fs, PlayerNative } {
+    let pool = PlayerNative.pool_push()
+    defer PlayerNative.pool_pop(pool)
+    let id = s.selected_id()
+    let .Some(sources) = film_plan_paths(ws, id, plan) else { return false }
+    let (build, rotations, src_durs) = native_film_build(plan, sources)
+    if !build.ok {
+        native_film_discard(build)
+        return false
+    }
+    native_release(mut s.player.sampler)
+    native_release(mut s.player.stage)
+    if !native_film_attach_stage(mut s.player.stage, build) {
+        native_film_discard(build)
+        return false
+    }
+    s.player.film_part_rot = rotations
+    s.player.film_part_src_dur = src_durs
+    s.player.film_active = true
+    s.player.film_key = plan.key.clone()
+    s.player.film_rev = s.edit.revision.clone()
+    s.player.film_needs_render = false
+    s.player.film_plan = .Some(plan.clone())
+    s.player.meta = PlayerMedia {
+        width: plan.width,
+        height: plan.height,
+        display_width: plan.width,
+        display_height: plan.height,
+        rotation: 0u64,
+        duration: plan.duration,
+        fps: plan.fps,
+        has_audio: plan.sounds.len() > 0,
+        has_video: true,
+        is_still: false,
+    }
+    s.player.width = plan.width
+    s.player.height = plan.height
+    s.player.loaded = true
+    s.player.ready = false
+    s.player.error_banner = ""
+    s.player.last_seek = s.seek_serial
+    s.player.film_thumb_key = ""
+    s.player.film_thumb_ix = 0
+    s.duration = plan.duration
+    player_fill_film_layers(mut s, s.edit.revision.clone())
+    true
+}
+
+priv fn film_zoom_window(dur: f64, zoom_start: f64, zoom_end: f64) -> (f64, f64) {
+    if dur > 0.0 && zoom_end > zoom_start && zoom_start >= 0.0 && zoom_end <= dur + 0.0001 {
+        let end = if zoom_end > dur { dur } else { zoom_end }
+        return (zoom_start, end)
+    }
+    (0.0, dur)
+}
+
+/// Strip thumbnail time for slot `index`; zoomed strips cover the zoom window.
+pub fn player_film_thumb_time(
+    duration: f64, zoom_start: f64, zoom_end: f64, index: u64,
+) -> f64 {
+    let (from, until) = film_zoom_window(duration, zoom_start, zoom_end)
+    from + (index.to_f64() + 0.5) / PLAYER_THUMB_COUNT.to_f64() * (until - from)
+}
+
+priv fn film_thumb_layout(s: StudioState, plan: FilmPlan) -> str {
+    let (from, until) = film_zoom_window(plan.duration, s.edit.zoom_start, s.edit.zoom_end)
+    "${plan.key}|$from|$until"
+}
+
+priv fn player_film_thumbs(
+    mut s: StudioState, mut window: ui.Window,
+) -> bool needs { ui.WindowHost, PlayerNative } {
+    let .Some(plan) = s.player.film_plan else { return false }
+    if !s.player.error_banner.is_empty() { return false }
+    let layout = film_thumb_layout(s, plan)
+    if s.player.film_thumb_key == layout { return false }
+    if s.player.stage.composition.raw == 0 { return false }
+    if s.player.film_thumb_ix >= PLAYER_THUMB_COUNT {
+        s.player.film_thumb_ix = 0
+    }
+    let index = s.player.film_thumb_ix
+    let target = player_film_thumb_time(plan.duration, s.edit.zoom_start, s.edit.zoom_end, index)
+    let .Some(part_idx) = player_part_index(plan, target) else { return false }
+    let part = plan.video[part_idx].clone()
+    if part.src.is_empty() {
+        let frame = player_background_frame(plan.width, plan.height, part, PLAYER_THUMB_MAX_DIM)
+        if !replace_player_thumb(mut s, mut window, index, frame) {
+            return player_error(mut s, "could not upload thumbnail", "썸네일을 GPU에 올릴 수 없습니다")
+        }
+        s.player.film_thumb_ix += 1
+        if s.player.film_thumb_ix >= PLAYER_THUMB_COUNT { s.player.film_thumb_key = layout }
+        return true
+    }
+    if s.player.sampler.player.raw == 0 {
+        if !native_film_attach_sampler(mut s.player.sampler, s.player.stage) {
+            return player_error(mut s, "could not open film thumbnails", "필름 썸네일을 열 수 없습니다")
+        }
+        return false
+    }
+    let status = native_status(s.player.sampler)
+    if status == 2 || PlayerNative.host_time() > s.player.sampler.deadline {
+        native_release(mut s.player.sampler)
+        return player_error(mut s, "could not load thumbnails", "썸네일을 불러올 수 없습니다")
+    }
+    if status != 1 { return false }
+    if !s.player.sampler.issued {
+        native_seek(mut s.player.sampler, target, true)
+        return false
+    }
+    let thumb_rot = if part_idx < s.player.film_part_rot.len() {
+        s.player.film_part_rot[part_idx]
+    } else { 0u64 }
+    let thumb_media = PlayerMedia {
+        width: s.player.meta.width,
+        height: s.player.meta.height,
+        display_width: s.player.meta.display_width,
+        display_height: s.player.meta.display_height,
+        rotation: thumb_rot,
+        duration: s.player.meta.duration,
+        fps: s.player.meta.fps,
+        has_audio: s.player.meta.has_audio,
+        has_video: s.player.meta.has_video,
+        is_still: s.player.meta.is_still,
+    }
+    let thumb_hold = player_hold_pts(s, part_idx, part, target)
+    match native_grab_frame_ex(s.player.sampler, mut s.player.raw_buf, thumb_media, target, false, PLAYER_THUMB_MAX_DIM, false, plan.width, plan.height, thumb_hold) {
+        .Waiting => false
+        .BadBuffer => {
+            native_release(mut s.player.sampler)
+            player_error(mut s, "invalid thumbnail buffer", "썸네일 버퍼가 잘못되었습니다")
+        }
+        .Frame(frame, _) => {
+            if !replace_player_thumb(mut s, mut window, index, frame) {
+                native_release(mut s.player.sampler)
+                return player_error(mut s, "could not upload thumbnail", "썸네일을 GPU에 올릴 수 없습니다")
+            }
+            s.player.sampler.issued = false
+            s.player.film_thumb_ix += 1
+            if s.player.film_thumb_ix >= PLAYER_THUMB_COUNT {
+                s.player.film_thumb_key = layout
+                native_release(mut s.player.sampler)
+            }
+            true
+        }
+    }
+}
+
+priv fn pump_film_ready(
+    mut s: StudioState, mut window: ui.Window,
+) -> bool needs { ui.WindowHost, PlayerNative } {
+    if s.player.film_needs_render || !s.player.loaded { return false }
+    let changed = player_video(mut s, mut window)
+    if !s.player.loaded || s.player.fetch_pending || s.player.frame.is_none() { return changed }
+    let sampled = player_film_thumbs(mut s, mut window)
+    changed || sampled
+}
+
+priv fn pump_player_film(
+    ws: cutfac.core.Workspace, mut s: StudioState, mut window: ui.Window, plan: Option<FilmPlan>,
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, ui.WindowHost, PlayerNative } {
+    let id = s.selected_id()
+    let rev = s.edit.revision.clone()
+    let key = match plan {
+        .Some(p) => p.key.clone(),
+        .None => "$rev|render",
+    }
+    let changed = false
+    if s.player.item_id != id {
+        let play = s.playing && (s.player.item_id.is_empty() || id == s.player.item_id)
+        close_player(mut s, mut window)
+        s.player.item_id = id.clone()
+        s.player.media_rel = s.media.clone()
+        s.player.media_serial = s.media_serial
+        s.player.film_active = true
+        s.player.film_rev = rev.clone()
+        s.player.film_key = ""
+        s.playing = play
+        changed = true
+        if id.is_empty() {
+            s.playing = false
+            return changed
+        }
+    } else if !s.player.film_active {
+        // Same item switching from a raw file to the live film: keep the window image and thumbs.
+        let play = s.playing
+        native_release(mut s.player.sampler)
+        native_release(mut s.player.stage)
+        player_reset_decode(mut s)
+        s.player.film_active = true
+        s.player.film_key = ""
+        s.player.film_needs_render = false
+        s.player.film_plan = .None
+        s.player.media_rel = s.media.clone()
+        s.player.media_serial = s.media_serial
+        s.player.film_thumb_key = ""
+        s.player.film_thumb_ix = 0
+        s.playing = play
+        changed = true
+    }
+    if id.is_empty() {
+        s.playing = false
+        return changed
+    }
+    if s.player.film_key != key {
+        native_release(mut s.player.sampler)
+        native_release(mut s.player.stage)
+        player_reset_decode(mut s)
+        s.player.film_key = key
+        s.player.film_rev = rev.clone()
+        s.player.film_needs_render = false
+        s.player.film_plan = .None
+        s.player.media_rel = s.media.clone()
+        s.player.media_serial = s.media_serial
+        s.player.film_thumb_key = ""
+        s.player.film_thumb_ix = 0
+        changed = true
+        if plan is .Some(p) {
+            if !player_open_film(ws, mut s, p) {
+                s.player.film_needs_render = true
+                s.player.film_plan = .None
+                s.player.loaded = false
+                s.playing = false
+                s.player.was_playing = false
+                if s.selected_composition is .Some(comp) {
+                    if comp.width > 0 && comp.height > 0 {
+                        s.player.width = comp.width
+                        s.player.height = comp.height
+                    }
+                }
+                player_fill_film_layers(mut s, rev.clone())
+            }
+        } else {
+            s.player.film_needs_render = true
+            s.player.loaded = false
+            s.playing = false
+            s.player.was_playing = false
+            if s.selected_composition is .Some(comp) {
+                if comp.width > 0 && comp.height > 0 {
+                    s.player.width = comp.width
+                    s.player.height = comp.height
+                }
+                if comp.total_frames() > 0 { s.duration = comp.duration_seconds() }
+            }
+            player_fill_film_layers(mut s, rev.clone())
+        }
+    }
+    if pump_film_ready(mut s, mut window) { changed = true }
+    changed
+}
+
+/// True while the selected film cannot be played live and needs the background preview render.
+pub fn player_needs_render(s: StudioState) -> bool {
+    if !(s.selected_composition is .Some(_) && !edit_file_mode(s) && !s.edit.published) {
+        return false
+    }
+    s.player.film_active && s.player.film_rev == s.edit.revision && s.player.film_needs_render
+}
+
+/// Poll interval for the app shell: display cadence while playing, fast while a
+/// seek or thumbnail is pending, slow once everything is settled.
+pub fn player_tick_ms(s: StudioState) -> i64 {
+    if s.playing || s.player.was_playing { return 16 }
+    if s.player.fetch_pending || s.player.seek_pending || s.player.scrubbing || s.player.seek_release ||
+        s.seek_serial != s.player.last_seek || (s.player.loaded && !s.player.ready) {
+        return 4
+    }
+    if s.player.film_active {
+        if s.player.film_rev == s.edit.revision && s.player.film_plan is .Some(plan) {
+            if s.player.error_banner.is_empty() && s.player.film_thumb_key != film_thumb_layout(s, plan) {
+                return 16
+            }
+        }
+        if !s.player.loaded && !s.player.film_needs_render { return 16 }
+        return if player_settled(s) { 500 } else { 16 }
+    }
+    // A new unpublished revision has not been opened yet: wake soon.
+    if s.selected_composition is .Some(_) && !edit_file_mode(s) && !s.edit.published {
+        return 16
+    }
+    if s.player.retry_at > 0.0 { return 16 }
+    if !s.player.loaded {
+        if s.media.is_empty() || !s.player.error_banner.is_empty() { return 500 }
+        return 16
+    }
+    if !s.player.meta.is_still && s.player.error_banner.is_empty() &&
+        s.player.thumbs.len() < PLAYER_THUMB_COUNT {
+        return 16
+    }
+    if player_settled(s) { 500 } else { 16 }
+}
+
 /// True when the player has no work left that requires polling at 30 Hz.
-/// No media to load, or a paused loaded frame with every thumbnail finished.
+/// Uses cached film state, never a fresh plan build.
 pub fn player_settled(s: StudioState) -> bool {
-    if s.selected_id().is_empty() || s.media.is_empty() {
+    if s.selected_id().is_empty() {
+        return true
+    }
+    if s.selected_composition is .Some(_) && !edit_file_mode(s) && !s.edit.published {
+        if s.playing || s.player.was_playing || s.player.fetch_pending || s.player.seek_pending ||
+            s.player.scrubbing || s.player.seek_release || s.seek_serial != s.player.last_seek {
+            return false
+        }
+        if !s.player.film_active || s.player.item_id != s.selected_id() ||
+            s.player.film_rev != s.edit.revision {
+            return false
+        }
+        if s.player.film_needs_render { return true }
+        let .Some(plan) = s.player.film_plan else { return false }
+        if !s.player.loaded || s.player.frame.is_none() { return false }
+        if s.player.error_banner.is_empty() && s.player.film_thumb_key != film_thumb_layout(s, plan) {
+            return false
+        }
+        return true
+    }
+    if s.media.is_empty() {
         return true
     }
     if s.playing || s.player.was_playing || !s.player.loaded || s.player.retry_at != 0.0 ||
@@ -586,12 +1495,38 @@ pub fn player_settled(s: StudioState) -> bool {
 pub fn pump_player(ws: cutfac.core.Workspace, mut s: StudioState, mut window: ui.Window) -> bool
     needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, ui.WindowHost, PlayerNative } {
     if !(s.active_tab is .Editor || s.active_tab is .Timeline) {
-        if s.player.item_id.is_empty() && !s.playing { return false }
+        if s.player.item_id.is_empty() && !s.player.film_active && !s.playing { return false }
         close_player(mut s, mut window)
         return true
     }
     let pool = PlayerNative.pool_push()
     defer PlayerNative.pool_pop(pool)
+
+    // Reuse the opened film while the revision is unchanged; only build a
+    // fresh plan when the source actually changes.
+    let film_rev = s.edit.revision.clone()
+    let cached_film = s.selected_composition is .Some(_) && !edit_file_mode(s) && !s.edit.published &&
+        s.player.film_active && s.player.item_id == s.selected_id() && s.player.film_rev == film_rev &&
+        (s.player.film_plan is .Some(_) || s.player.film_needs_render)
+    if cached_film {
+        return pump_film_ready(mut s, mut window)
+    }
+
+    let src = player_source(s)
+    match src {
+        .Film { plan } => pump_player_film(ws, mut s, mut window, plan),
+        .File { .. } => pump_player_file(ws, mut s, mut window),
+    }
+}
+
+priv fn pump_player_file(
+    ws: cutfac.core.Workspace, mut s: StudioState, mut window: ui.Window,
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, ui.WindowHost, PlayerNative } {
+    if s.player.film_active {
+        let play = s.playing
+        close_player(mut s, mut window)
+        s.playing = play
+    }
     let id = s.selected_id()
     if id != s.player.item_id || s.media != s.player.media_rel || s.media_serial != s.player.media_serial {
         // TogglePlay may have just rendered a same-item preview. Teardown stops

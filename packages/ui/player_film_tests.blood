@@ -1,0 +1,1128 @@
+namespace cutfac.ui
+
+// ---------------------------------------------------------------------------
+// Film plan, captions and selection (pure)
+// ---------------------------------------------------------------------------
+
+priv fn pft_decode(raw: str) -> cutfac.core.Composition {
+    cutfac.core.decode_composition(raw) ?? cutfac.core.Composition {}
+}
+
+priv fn pft_film(json_scenes: str) -> cutfac.core.Composition {
+    let raw = "{\"version\":1,\"output\":\"render.mp4\",\"width\":320,\"height\":180,\"fps\":{\"num\":30,\"den\":1},\"scenes\":$json_scenes}"
+    pft_decode(raw)
+}
+
+test "film plan follows split, delete, speed, replace, volume and no-video scenes" {
+    let split = pft_film("[{\"id\":\"a\",\"frames\":30,\"background\":\"#112233\",\"video\":{\"src\":\"a.mp4\"},\"layers\":[]},{\"id\":\"b\",\"frames\":30,\"background\":\"#445566\",\"video\":{\"src\":\"a.mp4\",\"offset\":30},\"layers\":[]}]")
+    let .Some(plan) = film_plan(split, "rev-1") else { assert false; return }
+    assert plan.key == "rev-1"
+    assert plan.width == 320u64 && plan.height == 180u64
+    assert plan.duration > 1.999 && plan.duration < 2.001
+    assert plan.video.len() == 2u64
+    assert plan.video[0].src == "a.mp4" && plan.video[0].from == 0.0 && plan.video[0].until == 1.0
+    assert plan.video[0].src_from == 0.0 && plan.video[0].speed == 1.0 && plan.video[0].volume == 1.0
+    assert plan.video[0].background == "#112233"
+    assert plan.video[1].src == "a.mp4" && plan.video[1].from == 1.0 && plan.video[1].until == 2.0
+    assert plan.video[1].src_from == 1.0 && plan.video[1].background == "#445566"
+    // video audio becomes clip sounds in scene order.
+    assert plan.sounds.len() == 2u64
+    assert plan.sounds[0].src == "a.mp4" && plan.sounds[0].from == 0.0 && plan.sounds[0].until == 1.0
+    assert plan.sounds[1].src == "a.mp4" && plan.sounds[1].from == 1.0 && plan.sounds[1].src_from == 1.0
+
+    // Deleted middle scene: the second remaining scene resumes later in the source.
+    let deleted = pft_film("[{\"id\":\"a\",\"frames\":30,\"background\":\"#000000\",\"video\":{\"src\":\"a.mp4\"},\"layers\":[]},{\"id\":\"c\",\"frames\":30,\"background\":\"#000000\",\"video\":{\"src\":\"a.mp4\",\"offset\":60},\"layers\":[]}]")
+    let .Some(dplan) = film_plan(deleted, "rev-2") else { assert false; return }
+    assert dplan.video.len() == 2u64
+    assert dplan.video[1].from == 1.0 && dplan.video[1].src_from == 2.0
+
+    // 2x speed, 10-frame source offset.
+    let fast = pft_film("[{\"id\":\"a\",\"frames\":30,\"background\":\"#000000\",\"video\":{\"src\":\"a.mp4\",\"offset\":10,\"speed\":2},\"layers\":[]}]")
+    let .Some(fplan) = film_plan(fast, "rev-3") else { assert false; return }
+    assert fplan.video.len() == 1u64
+    assert fplan.video[0].speed == 2.0
+    assert fplan.video[0].src_from > 0.333 && fplan.video[0].src_from < 0.334
+    assert fplan.sounds.len() == 1u64 && fplan.sounds[0].speed == 2.0
+
+    // Replaced source.
+    let replaced = pft_film("[{\"id\":\"a\",\"frames\":30,\"background\":\"#000000\",\"video\":{\"src\":\"b.mp4\"},\"layers\":[]}]")
+    let .Some(rplan) = film_plan(replaced, "rev-4") else { assert false; return }
+    assert rplan.video[0].src == "b.mp4" && rplan.sounds[0].src == "b.mp4"
+
+    // Volume: video volume on the part, clipAudio replaces the video's own sound, scene audio is separate.
+    let vol = pft_film("[{\"id\":\"a\",\"frames\":30,\"background\":\"#000000\",\"video\":{\"src\":\"a.mp4\",\"volume\":0.5},\"clipAudio\":{\"src\":\"vo.mp4\",\"volume\":0.25},\"audio\":{\"src\":\"voice.wav\",\"volume\":0.8},\"layers\":[]}]")
+    let .Some(vplan) = film_plan(vol, "rev-5") else { assert false; return }
+    assert vplan.video[0].volume == 0.5
+    assert vplan.sounds.len() == 2u64
+    assert vplan.sounds[0].src == "vo.mp4" && vplan.sounds[0].volume == 0.25
+    assert vplan.sounds[1].src == "voice.wav" && vplan.sounds[1].volume == 0.8
+    // muted clipAudio keeps the video silent (no fallback to video audio).
+    let mute_clip = pft_film("[{\"id\":\"a\",\"frames\":30,\"background\":\"#000000\",\"video\":{\"src\":\"a.mp4\"},\"clipAudio\":{\"src\":\"vo.mp4\",\"volume\":0},\"layers\":[]}]")
+    let .Some(mplan) = film_plan(mute_clip, "rev-6") else { assert false; return }
+    assert mplan.sounds.len() == 0u64
+
+    // No-video scene with background and voice.
+    let blank = pft_film("[{\"id\":\"a\",\"frames\":60,\"background\":\"#FF0000\",\"audio\":{\"src\":\"voice.wav\"},\"layers\":[]}]")
+    let .Some(bplan) = film_plan(blank, "rev-7") else { assert false; return }
+    assert bplan.video.len() == 1u64
+    assert bplan.video[0].src == "" && bplan.video[0].background == "#FF0000"
+    assert bplan.sounds.len() == 1u64 && bplan.sounds[0].src == "voice.wav"
+}
+
+test "film plan rejects features that need the real renderer" {
+    let grade = pft_film("[{\"id\":\"a\",\"frames\":30,\"background\":\"#000000\",\"grade\":{},\"layers\":[]}]")
+    assert film_plan(grade, "r").is_none()
+    let blur = pft_film("[{\"id\":\"a\",\"frames\":30,\"background\":\"#000000\",\"blur\":{\"radius\":2},\"layers\":[]}]")
+    assert film_plan(blur, "r").is_none()
+    let fade = pft_film("[{\"id\":\"a\",\"frames\":30,\"background\":\"#000000\",\"fadeIn\":5,\"layers\":[]}]")
+    assert film_plan(fade, "r").is_none()
+    let fade_out = pft_film("[{\"id\":\"a\",\"frames\":30,\"background\":\"#000000\",\"fadeOut\":5,\"layers\":[]}]")
+    assert film_plan(fade_out, "r").is_none()
+    let box = pft_film("[{\"id\":\"a\",\"frames\":30,\"background\":\"#000000\",\"layers\":[{\"kind\":\"box\",\"id\":\"b\",\"x\":10,\"y\":10,\"width\":20,\"height\":20,\"color\":\"#FFFFFF\"}]}]")
+    assert film_plan(box, "r").is_none()
+    let image = pft_film("[{\"id\":\"a\",\"frames\":30,\"background\":\"#000000\",\"layers\":[{\"kind\":\"image\",\"id\":\"i\",\"src\":\"i.png\",\"x\":10,\"y\":10,\"width\":20,\"height\":20}]}]")
+    assert film_plan(image, "r").is_none()
+    let rotated = pft_film("[{\"id\":\"a\",\"frames\":30,\"background\":\"#000000\",\"layers\":[{\"kind\":\"text\",\"id\":\"t\",\"text\":\"Hi\",\"size\":48,\"color\":\"#FFFFFF\",\"x\":100,\"y\":100,\"rotation\":15}]}]")
+    assert film_plan(rotated, "r").is_none()
+    let scaled = pft_film("[{\"id\":\"a\",\"frames\":30,\"background\":\"#000000\",\"layers\":[{\"kind\":\"text\",\"id\":\"t\",\"text\":\"Hi\",\"size\":48,\"color\":\"#FFFFFF\",\"x\":100,\"y\":100,\"scaleX\":2}]}]")
+    assert film_plan(scaled, "r").is_none()
+    // Text motion, opacity and easing stay on the live path.
+    let moving = pft_film("[{\"id\":\"a\",\"frames\":30,\"background\":\"#000000\",\"layers\":[{\"kind\":\"text\",\"id\":\"t\",\"text\":\"Hi\",\"size\":48,\"color\":\"#FFFFFF\",\"x\":100,\"y\":100,\"toX\":200,\"easing\":\"easeIn\",\"opacity\":0.5}]}]")
+    assert film_plan(moving, "r").is_some()
+}
+
+test "film captions follow scene timing, motion, easing and opacity" {
+    let film = pft_film("[{\"id\":\"a\",\"frames\":30,\"background\":\"#000000\",\"layers\":[{\"kind\":\"text\",\"id\":\"t1\",\"text\":\"Hello\",\"size\":48,\"color\":\"#FFFFFF\",\"x\":100,\"y\":100,\"toX\":200,\"motion\":{\"from\":0,\"until\":30},\"easing\":\"linear\",\"opacity\":1},{\"kind\":\"text\",\"id\":\"hidden\",\"text\":\"No\",\"size\":32,\"color\":\"#FFFFFF\",\"x\":10,\"y\":10,\"opacity\":0}]},{\"id\":\"b\",\"frames\":30,\"background\":\"#000000\",\"layers\":[{\"kind\":\"text\",\"id\":\"t2\",\"text\":\"World\",\"size\":40,\"color\":\"#FF0000\",\"x\":160,\"y\":90,\"from\":5,\"until\":10,\"toY\":50,\"easing\":\"easeIn\",\"opacity\":0.75}]}]")
+    let layers = film_caption_layers(film)
+    assert layers.len() == 3u64
+    let total = film.total_frames()
+    let c0 = film_captions_at(layers, total, 0.0, 30u64, 1u64)
+    assert c0.len() == 1u64
+    assert c0[0].scene == 0u64 && c0[0].layer == 0u64 && c0[0].id == "t1"
+    assert c0[0].text == "Hello" && c0[0].size == 48u64 && c0[0].color == "#FFFFFF"
+    assert c0[0].x == 100.0 && c0[0].y == 100.0 && c0[0].opacity == 1.0
+
+    let c15 = film_captions_at(layers, total, 0.5, 30u64, 1u64)
+    assert c15.len() == 1u64
+    // steps = max(1, 30 - 0 - 1) = 29; t = 15/29; x = round(100 + 100*15/29) = 152.
+    assert c15[0].x == 152.0 && c15[0].y == 100.0
+
+    // Scene 2 caption is only visible from frames 5..9 (scene-local).
+    assert film_captions_at(layers, total, 1.0, 30u64, 1u64).len() == 0u64
+    let c6 = film_captions_at(layers, total, 1.2, 30u64, 1u64)
+    assert c6.len() == 1u64
+    assert c6[0].scene == 1u64 && c6[0].id == "t2" && c6[0].opacity == 0.75
+    // rel frame 6: origin 5, steps = max(1, 10 - 5 - 1) = 4; t = 1/4; easeIn = 1/16.
+    // y = round(90 + (50 - 90) * 1/16) = round(87.5) = 88.
+    assert c6[0].y == 88.0
+    assert film_captions_at(layers, total, 1.35, 30u64, 1u64).len() == 0u64
+}
+
+test "player source selects film for unpublished compositions and files otherwise" {
+    let film = pft_film("[{\"id\":\"a\",\"frames\":30,\"background\":\"#000000\",\"video\":{\"src\":\"clip.mp4\"},\"layers\":[]}]")
+    let s = StudioState {
+        workspace_name: "W"
+        workspace_root: "/w"
+        selected_composition: .Some(film)
+        media: "clip.mp4"
+    }
+    s.edit.revision = "rev"
+    s.edit.published = false
+    let src = player_source(s)
+    assert src is .Film { plan: .Some(_) }
+    assert player_needs_render(s) == false
+
+    s.edit.published = true
+    let published = player_source(s)
+    assert published is .File { rel: _ }
+
+    s.edit.published = false
+    s.edit.source_file = "clip.mp4"
+    let file_mode = player_source(s)
+    assert file_mode is .File { rel: _ }
+
+    s.edit.source_file = ""
+    s.chat.preview_feedback = "compare"
+    let compare = player_source(s)
+    assert compare is .File { rel: _ }
+}
+
+// ---------------------------------------------------------------------------
+// Native film playback through AVMutableComposition
+// ---------------------------------------------------------------------------
+
+priv fn pft_ffmpeg(args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("ffmpeg")
+    std.sys.timeout(mut cmd, 10_000_000_000)
+    std.sys.arg(mut cmd, "-nostdin")
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+        std.sys.Nonzero { .. } => false
+    }
+}
+
+// Frame n is encoded as gray Y = 16 + 2*n, so the decoded red channel decodes back to n.
+priv fn pft_gen_index_clip(path: str, frames: u64) -> bool needs { std.sys.Process } {
+    let secs = frames.to_f64() / 30.0
+    let dur = "$secs"
+    let args: Vec<str> = [
+        "-y", "-v", "error",
+        "-f", "lavfi", "-i", "color=c=black:s=160x90:r=30:d=$dur",
+        "-vf", "geq=lum='16+2*N':cb=128:cr=128",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-qp", "0", "-preset", "ultrafast",
+        "-movflags", "+faststart",
+        path.clone(),
+    ]
+    pft_ffmpeg(args)
+}
+
+priv fn pft_state(ws: cutfac.core.Workspace, id: str, comp: cutfac.core.Composition) -> StudioState {
+    let items: Vec<cutfac.core.ItemSummary> = [
+        cutfac.core.ItemSummary { id: id.clone(), title: id.clone(), status: "drafting", format: "", media_count: 1u64, open_feedback: 0u64, awaiting_decision: 0u64 },
+    ]
+    let s = StudioState {
+        workspace_name: ws.config.name.clone()
+        workspace_root: ws.root.clone()
+        items
+        selected_index: 0
+        active_tab: .Editor
+        selected_composition: .Some(comp.clone())
+        player: PlayerState {}
+    }
+    s.edit.revision = "rev-film"
+    s.edit.loaded = true
+    s.edit.item_id = id.clone()
+    s
+}
+
+priv fn pft_window() -> ui.Window needs { ui.WindowHost } {
+    ui.Window.open(64.0, 64.0, "film-test", .Dark, .Headless { scale: .Scale1x })
+}
+
+priv fn pft_draw_frame(id: ui.ImageId, mut v: ui.View<u64>) {
+    v.image("frame", ui.Size { w: 64.0, h: 64.0 }, id)
+}
+
+priv fn pft_center_color(mut sh: ui.Window, id: ui.ImageId) -> (u8, u8, u8) needs { ui.WindowHost } {
+    let scene = ui.Scene.open<u64>(16, 64.0, 64.0)
+    let kind = scene.step_with(id, mut sh, ui.OutlineText {}, pft_draw_frame)
+    let _ = sh.flush_offscreen(scene.slab.v.decl.bytes.view_of(), kind, false)
+    let pixels = Vec.filled<u8>(64 * 64 * 4, 0)
+    if sh.read_pixels(mut pixels) != pixels.len() { return (0u8, 0u8, 0u8) }
+    let offset = (32u64 * 64u64 + 32u64) * 4u64
+    (pixels[offset + 2], pixels[offset + 1], pixels[offset])
+}
+
+priv fn pft_tick() needs { PlayerNative } {
+    let pool = PlayerNative.pool_push()
+    defer PlayerNative.pool_pop(pool)
+    let rl = PlayerNative.current_runloop(PlayerNative.runloop_cls())
+    let until = PlayerNative.date_now(PlayerNative.date_cls(), 0.003)
+    PlayerNative.runloop_run(rl, until)
+}
+
+priv fn pft_pump_until(ws: cutfac.core.Workspace, mut s: StudioState, mut sh: ui.Window, seconds: f64, want_thumbs: bool) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, ui.WindowHost, PlayerNative } {
+    let deadline = PlayerNative.host_time() + seconds
+    while PlayerNative.host_time() < deadline {
+        let _ = pump_player(ws, mut s, mut sh)
+        if !s.player.error_banner.is_empty() { return false }
+        if !s.player.frame.is_none() && !s.player.fetch_pending &&
+            (!want_thumbs || s.player.thumbs.len() == PLAYER_THUMB_COUNT) {
+            return true
+        }
+        pft_tick()
+    }
+    false
+}
+
+priv fn pft_seek(ws: cutfac.core.Workspace, mut s: StudioState, mut sh: ui.Window, target: f64) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, ui.WindowHost, PlayerNative } {
+    s.playing = false
+    s.playhead = target
+    s.seek_serial += 1
+    let deadline = PlayerNative.host_time() + 4.0
+    while PlayerNative.host_time() < deadline {
+        let _ = pump_player(ws, mut s, mut sh)
+        if !s.player.error_banner.is_empty() { return false }
+        let d = s.player.frame_time - target
+        let ad = if d < 0.0 { -d } else { d }
+        if !s.player.fetch_pending && ad <= 0.02 && s.player.frame_time >= 0.0 { return true }
+        pft_tick()
+    }
+    false
+}
+
+priv fn pft_frame_index(color: (u8, u8, u8)) -> i64 {
+    // red = n * (2 * 255 / 219) for limited-range luma 16 + 2*n.
+    let f = color.0.to_f64() * 219.0 / 510.0
+    std.f64.floor(f + 0.5).to_i64()
+}
+
+test "film playback maps timeline frames to exact source frames and backgrounds" {
+    provide { std.sys.Host, ui.WindowHost, cutfac.desktop.DesktopHost, PlayerNative } {
+        let td = std.r#test.TempDir.with_prefix("cutfac-film-map-")?
+        defer td.close_quiet()
+        let root = "${td.path()}/ws"
+        let _ = cutfac.core.init_workspace(root, "Film Map", "claude")?
+        let ws = cutfac.core.open_workspace(root)?
+        let id = "film"
+        ws.mkdir("items/$id")?
+        let abs = ws.checked_path("items/$id/clip.mp4")?
+        assert pft_gen_index_clip(abs, 90u64)
+
+        let film = pft_film("[{\"id\":\"a\",\"frames\":20,\"background\":\"#000000\",\"video\":{\"src\":\"clip.mp4\"},\"layers\":[]},{\"id\":\"b\",\"frames\":10,\"background\":\"#000000\",\"video\":{\"src\":\"clip.mp4\",\"offset\":40,\"speed\":2},\"layers\":[]},{\"id\":\"c\",\"frames\":5,\"background\":\"#FF0000\",\"layers\":[]}]")
+        let s = pft_state(ws, id, film)
+        let sh = pft_window()
+        defer sh.close()
+        assert sh.is_open()
+        let opened = pft_pump_until(ws, mut s, mut sh, 10.0, false)
+        assert s.player.error_banner == ""
+        assert opened
+        assert s.player.film_active
+        assert s.player.width == 320u64 && s.player.height == 180u64
+        assert s.player.meta.rotation == 0u64
+        assert s.player.frame_w > 0u64
+        assert s.player.frame_digest != 0u64
+
+        // Scene a, timeline frame 5 -> source frame 5.
+        let t5 = 5.0 / 30.0 + 0.01
+        assert pft_seek(ws, mut s, mut sh, t5)
+        let c5 = pft_center_color(mut sh, s.player.frame)
+        assert pft_frame_index(c5) == 5i64
+
+        // Scene b starts at timeline frame 20: source frame = 40 + (n - 20) * 2.
+        let t20 = 20.0 / 30.0 + 0.01
+        assert pft_seek(ws, mut s, mut sh, t20)
+        let c20 = pft_center_color(mut sh, s.player.frame)
+        assert pft_frame_index(c20) == 40i64
+
+        let t23 = 23.0 / 30.0 + 0.01
+        assert pft_seek(ws, mut s, mut sh, t23)
+        let c23 = pft_center_color(mut sh, s.player.frame)
+        assert pft_frame_index(c23) == 46i64
+
+        let t29 = 29.0 / 30.0 + 0.01
+        assert pft_seek(ws, mut s, mut sh, t29)
+        let c29 = pft_center_color(mut sh, s.player.frame)
+        assert pft_frame_index(c29) == 58i64
+
+        // Scene c is a background-only part.
+        let t32 = 32.0 / 30.0 + 0.01
+        assert pft_seek(ws, mut s, mut sh, t32)
+        let c32 = pft_center_color(mut sh, s.player.frame)
+        assert c32.0 > 200u8 && c32.1 < 60u8 && c32.2 < 60u8
+    }
+}
+
+priv fn pft_pump_until_thumbs(
+    ws: cutfac.core.Workspace, mut s: StudioState, mut sh: ui.Window, seconds: f64,
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, ui.WindowHost, PlayerNative } {
+    let deadline = PlayerNative.host_time() + seconds
+    while PlayerNative.host_time() < deadline {
+        let _ = pump_player(ws, mut s, mut sh)
+        if !s.player.error_banner.is_empty() { return false }
+        if s.player.thumbs.len() == PLAYER_THUMB_COUNT &&
+            s.player.film_plan is .Some(plan) &&
+            s.player.film_thumb_key == film_thumb_layout(s, plan) &&
+            !s.player.fetch_pending {
+            return true
+        }
+        pft_tick()
+    }
+    false
+}
+
+test "film thumbnails follow the timeline and cover the zoom window" {
+    assert player_film_thumb_time(2.0, 0.0, 0.0, 0u64) == (0.5 / 12.0 * 2.0)
+    assert player_film_thumb_time(2.0, 0.0, 0.0, 11u64) == (11.5 / 12.0 * 2.0)
+    let z0 = player_film_thumb_time(2.0, 0.5, 1.0, 0u64)
+    let z11 = player_film_thumb_time(2.0, 0.5, 1.0, 11u64)
+    assert z0 > 0.52 && z0 < 0.521
+    assert z11 > 0.979 && z11 < 0.98
+
+    provide { std.sys.Host, ui.WindowHost, cutfac.desktop.DesktopHost, PlayerNative } {
+        let td = std.r#test.TempDir.with_prefix("cutfac-film-thumbs-")?
+        defer td.close_quiet()
+        let root = "${td.path()}/ws"
+        let _ = cutfac.core.init_workspace(root, "Film Thumbs", "claude")?
+        let ws = cutfac.core.open_workspace(root)?
+        let id = "thumbs"
+        ws.mkdir("items/$id")?
+        let abs = ws.checked_path("items/$id/clip.mp4")?
+        assert pft_gen_index_clip(abs, 90u64)
+        let film = pft_film("[{\"id\":\"a\",\"frames\":60,\"background\":\"#000000\",\"video\":{\"src\":\"clip.mp4\"},\"layers\":[]}]")
+        let s = pft_state(ws, id, film)
+        let sh = pft_window()
+        defer sh.close()
+        assert pft_pump_until(ws, mut s, mut sh, 10.0, false)
+        assert pft_pump_until_thumbs(ws, mut s, mut sh, 10.0)
+        assert s.player.thumbs.len() == PLAYER_THUMB_COUNT
+        let i = 0u64
+        while i < PLAYER_THUMB_COUNT {
+            assert !s.player.thumbs[i].is_none()
+            i += 1
+        }
+        // Slot 0 sits at 0.0833s = frame 2.5.
+        let c0 = pft_center_color(mut sh, s.player.thumbs[0])
+        assert pft_frame_index(c0) == 2i64
+
+        // Zoom changes the slots; old images stay referenced until replaced.
+        let old0 = s.player.thumbs[0]
+        s.edit.zoom_start = 0.5
+        s.edit.zoom_end = 1.0
+        assert player_tick_ms(s) == 16i64
+        assert pft_pump_until_thumbs(ws, mut s, mut sh, 10.0)
+        assert s.player.thumbs[0] == old0
+        // Slot 0 now sits at 0.52083s = frame 15.6.
+        let cz0 = pft_center_color(mut sh, s.player.thumbs[0])
+        assert pft_frame_index(cz0) == 15i64
+        assert player_tick_ms(s) == 500i64
+    }
+}
+
+test "film revision swaps keep the old frame until the new frame arrives" {
+    provide { std.sys.Host, ui.WindowHost, cutfac.desktop.DesktopHost, PlayerNative } {
+        let td = std.r#test.TempDir.with_prefix("cutfac-film-swap-")?
+        defer td.close_quiet()
+        let root = "${td.path()}/ws"
+        let _ = cutfac.core.init_workspace(root, "Film Swap", "claude")?
+        let ws = cutfac.core.open_workspace(root)?
+        let id = "swap"
+        ws.mkdir("items/$id")?
+        let abs = ws.checked_path("items/$id/clip.mp4")?
+        assert pft_gen_index_clip(abs, 90u64)
+        let film1 = pft_film("[{\"id\":\"a\",\"frames\":30,\"background\":\"#000000\",\"video\":{\"src\":\"clip.mp4\"},\"layers\":[]}]")
+        let film2 = pft_film("[{\"id\":\"a\",\"frames\":30,\"background\":\"#000000\",\"video\":{\"src\":\"clip.mp4\",\"offset\":30},\"layers\":[]}]")
+        let film3 = pft_film("[{\"id\":\"a\",\"frames\":30,\"background\":\"#000000\",\"video\":{\"src\":\"clip.mp4\",\"offset\":60},\"layers\":[]}]")
+        let s = pft_state(ws, id, film1)
+        s.edit.muted = true
+        s.edit.looping = false
+        s.range_start = 0.1
+        s.range_end = 0.6
+        let sh = pft_window()
+        defer sh.close()
+        assert pft_pump_until(ws, mut s, mut sh, 10.0, false)
+        assert pft_seek(ws, mut s, mut sh, 0.4)
+        let old_frame = s.player.frame
+        let old_digest = s.player.frame_digest
+        let old_time = s.player.frame_time
+        assert !old_frame.is_none() && old_digest != 0u64
+
+        // New revision with a different source offset: same window image until replaced.
+        s.edit.revision = "rev-2"
+        s.selected_composition = .Some(film2.clone())
+        assert player_tick_ms(s) == 16i64
+        let first = pump_player(ws, mut s, mut sh)
+        assert first
+        assert s.player.frame == old_frame
+        assert s.player.frame_digest == old_digest
+        assert s.player.frame_time == old_time
+        assert s.edit.muted && !s.edit.looping
+        assert s.range_start == 0.1 && s.range_end == 0.6
+        assert (s.playhead - 0.4) < 0.0001
+        let deadline = PlayerNative.host_time() + 10.0
+        while PlayerNative.host_time() < deadline &&
+            (s.player.frame_digest == old_digest || s.player.fetch_pending) {
+            let _ = pump_player(ws, mut s, mut sh)
+            pft_tick()
+        }
+        assert s.player.error_banner == ""
+        assert s.player.frame == old_frame
+        assert s.player.frame_digest != old_digest
+        let cnew = pft_center_color(mut sh, s.player.frame)
+        assert pft_frame_index(cnew) == 42i64
+        assert (s.playhead - 0.4) < 0.05
+        assert s.edit.muted && !s.edit.looping
+
+        // Playing intent survives the next revision swap.
+        s.playing = true
+        s.edit.revision = "rev-3"
+        s.selected_composition = .Some(film3)
+        let _ = pump_player(ws, mut s, mut sh)
+        assert s.playing
+        let dl2 = PlayerNative.host_time() + 10.0
+        while PlayerNative.host_time() < dl2 && !s.player.was_playing {
+            let _ = pump_player(ws, mut s, mut sh)
+            if !s.player.error_banner.is_empty() { break }
+            pft_tick()
+        }
+        assert s.player.error_banner == ""
+        assert s.playing && s.player.was_playing
+        s.playing = false
+        let dl3 = PlayerNative.host_time() + 5.0
+        while PlayerNative.host_time() < dl3 && s.player.fetch_pending {
+            let _ = pump_player(ws, mut s, mut sh)
+            pft_tick()
+        }
+    }
+}
+
+test "film without a plan keeps the last good frame and asks for a render" {
+    provide { std.sys.Host, ui.WindowHost, cutfac.desktop.DesktopHost, PlayerNative } {
+        let td = std.r#test.TempDir.with_prefix("cutfac-film-render-")?
+        defer td.close_quiet()
+        let root = "${td.path()}/ws"
+        let _ = cutfac.core.init_workspace(root, "Film Render", "claude")?
+        let ws = cutfac.core.open_workspace(root)?
+        let id = "render"
+        ws.mkdir("items/$id")?
+        let abs = ws.checked_path("items/$id/clip.mp4")?
+        assert pft_gen_index_clip(abs, 90u64)
+        let film1 = pft_film("[{\"id\":\"a\",\"frames\":30,\"background\":\"#000000\",\"video\":{\"src\":\"clip.mp4\"},\"layers\":[]}]")
+        let graded = pft_film("[{\"id\":\"a\",\"frames\":30,\"background\":\"#000000\",\"video\":{\"src\":\"clip.mp4\"},\"grade\":{\"exposure\":0.2},\"layers\":[{\"kind\":\"text\",\"id\":\"t\",\"text\":\"Hi\",\"size\":48,\"color\":\"#FFFFFF\",\"x\":160,\"y\":90}]}]")
+        let s = pft_state(ws, id, film1)
+        let sh = pft_window()
+        defer sh.close()
+        assert pft_pump_until(ws, mut s, mut sh, 10.0, false)
+        let good_frame = s.player.frame
+        let good_digest = s.player.frame_digest
+        assert !good_frame.is_none()
+
+        s.edit.revision = "rev-grade"
+        s.selected_composition = .Some(graded)
+        let changed = pump_player(ws, mut s, mut sh)
+        assert changed
+        assert player_needs_render(s)
+        assert s.player.film_layers.len() == 1u64
+        assert s.player.film_layers[0].id == "t" && s.player.film_layers[0].text == "Hi"
+        assert s.player.frame == good_frame
+        assert s.player.frame_digest == good_digest
+        assert !s.playing
+        // No polling loop: unsupported films settle to the slow tick.
+        assert player_tick_ms(s) == 500i64
+    }
+}
+
+test "film seeks coalesce while scrubbing and refine exactly on release" {
+    provide { std.sys.Host, ui.WindowHost, cutfac.desktop.DesktopHost, PlayerNative } {
+        let td = std.r#test.TempDir.with_prefix("cutfac-film-scrub-")?
+        defer td.close_quiet()
+        let root = "${td.path()}/ws"
+        let _ = cutfac.core.init_workspace(root, "Film Scrub", "claude")?
+        let ws = cutfac.core.open_workspace(root)?
+        let id = "scrub"
+        ws.mkdir("items/$id")?
+        let abs = ws.checked_path("items/$id/clip.mp4")?
+        assert pft_gen_index_clip(abs, 90u64)
+        let film = pft_film("[{\"id\":\"a\",\"frames\":60,\"background\":\"#000000\",\"video\":{\"src\":\"clip.mp4\"},\"layers\":[]}]")
+        let s = pft_state(ws, id, film)
+        let sh = pft_window()
+        defer sh.close()
+        assert pft_pump_until(ws, mut s, mut sh, 10.0, false)
+        let issued0 = s.player.seek_issued
+        let coalesced0 = s.player.seek_coalesced
+
+        player_note_scrub(mut s, true)
+        s.playhead = 0.1
+        s.seek_serial += 1
+        let _ = pump_player(ws, mut s, mut sh)
+        assert s.player.fetch_pending
+        assert s.player.seek_issued == issued0 + 1u64
+
+        // Two more drag positions arrive while the first seek is still in flight.
+        s.playhead = 0.2
+        s.seek_serial += 1
+        let _ = pump_player(ws, mut s, mut sh)
+        assert s.player.seek_pending && s.player.seek_pending_target == 0.2
+        s.playhead = 0.3
+        s.seek_serial += 1
+        let _ = pump_player(ws, mut s, mut sh)
+        assert s.player.seek_pending && s.player.seek_pending_target == 0.3
+        assert s.player.seek_issued == issued0 + 1u64
+        assert s.player.seek_coalesced == coalesced0 + 2u64
+        assert player_tick_ms(s) == 4i64
+
+        // Let the previous seek finish and the queued target issue.
+        let dl = PlayerNative.host_time() + 4.0
+        while PlayerNative.host_time() < dl && s.player.seek_pending {
+            let _ = pump_player(ws, mut s, mut sh)
+            pft_tick()
+        }
+        assert s.player.seek_issued == issued0 + 2u64
+        assert s.player.seek_tolerant
+
+        // Poll until the tolerant frame for 0.3 arrives, then release.
+        let dl2 = PlayerNative.host_time() + 4.0
+        while PlayerNative.host_time() < dl2 && s.player.fetch_pending {
+            let _ = pump_player(ws, mut s, mut sh)
+            if !s.player.error_banner.is_empty() { break }
+            pft_tick()
+        }
+        assert s.player.error_banner == ""
+        player_note_scrub(mut s, false)
+        assert !s.player.scrubbing
+        let dl3 = PlayerNative.host_time() + 4.0
+        while PlayerNative.host_time() < dl3 &&
+            (s.player.fetch_pending || s.player.seek_pending || s.player.seek_release) {
+            let _ = pump_player(ws, mut s, mut sh)
+            if !s.player.error_banner.is_empty() { break }
+            pft_tick()
+        }
+        assert s.player.error_banner == ""
+        assert !s.player.fetch_pending && !s.player.seek_pending && !s.player.seek_release
+        assert !s.player.seek_tolerant
+        assert s.player.seek_issued >= issued0 + 2u64 && s.player.seek_issued <= issued0 + 3u64
+        let d = s.player.frame_time - 0.3
+        let ad = if d < 0.0 { -d } else { d }
+        assert ad <= 0.02
+        let c = pft_center_color(mut sh, s.player.frame)
+        assert pft_frame_index(c) == 9i64
+        assert player_tick_ms(s) != 4i64
+    }
+}
+
+priv fn pft_wait(secs: f64) needs { PlayerNative } {
+    let pool = PlayerNative.pool_push()
+    defer PlayerNative.pool_pop(pool)
+    let rl = PlayerNative.current_runloop(PlayerNative.runloop_cls())
+    let until = PlayerNative.date_now(PlayerNative.date_cls(), secs)
+    PlayerNative.runloop_run(rl, until)
+}
+
+test "film plays in real time presenting source frames and reports drops" {
+    provide { std.sys.Host, ui.WindowHost, cutfac.desktop.DesktopHost, PlayerNative } {
+        let td = std.r#test.TempDir.with_prefix("cutfac-film-play-")?
+        defer td.close_quiet()
+        let root = "${td.path()}/ws"
+        let _ = cutfac.core.init_workspace(root, "Film Play", "claude")?
+        let ws = cutfac.core.open_workspace(root)?
+        let id = "play"
+        ws.mkdir("items/$id")?
+        let abs = ws.checked_path("items/$id/clip.mp4")?
+        assert pft_gen_index_clip(abs, 90u64)
+        let film = pft_film("[{\"id\":\"a\",\"frames\":60,\"background\":\"#000000\",\"video\":{\"src\":\"clip.mp4\"},\"layers\":[]}]")
+        let s = pft_state(ws, id, film)
+        let sh = pft_window()
+        defer sh.close()
+        assert pft_pump_until(ws, mut s, mut sh, 10.0, false)
+        assert pft_seek(ws, mut s, mut sh, 0.0)
+        assert player_tick_ms(s) != 4i64
+
+        // Tick intervals reported to the app shell.
+        s.playing = true
+        assert player_tick_ms(s) == 16i64
+        s.playing = false
+        s.player.fetch_pending = true
+        assert player_tick_ms(s) == 4i64
+        s.player.fetch_pending = false
+
+        let base_serial = s.player.frame_serial
+        let last_digest = 0u64
+        let changes = 0u64
+        s.playing = true
+        let start = PlayerNative.host_time()
+        while PlayerNative.host_time() - start < 0.55 && s.playing {
+            let _ = pump_player(ws, mut s, mut sh)
+            if s.player.frame_digest != 0u64 && s.player.frame_digest != last_digest {
+                last_digest = s.player.frame_digest
+                changes += 1u64
+            }
+            pft_wait(0.016)
+        }
+        assert s.player.error_banner == ""
+        assert s.playing
+        assert changes >= 10u64
+        assert s.player.frame_serial >= base_serial + 10u64
+        assert s.playhead > 0.45
+        // 30 fps polled at display cadence: no source frame should be skipped.
+        assert s.player.drops <= 1u64
+        s.playing = false
+        let _ = pump_player(ws, mut s, mut sh)
+        let dl = PlayerNative.host_time() + 3.0
+        while PlayerNative.host_time() < dl && s.player.fetch_pending {
+            let _ = pump_player(ws, mut s, mut sh)
+            pft_tick()
+        }
+        assert player_tick_ms(s) != 16i64
+    }
+}
+
+test "film open and revision swaps stay under the blocking budget after warm" {
+    provide { std.sys.Host, ui.WindowHost, cutfac.desktop.DesktopHost, PlayerNative } {
+        let td = std.r#test.TempDir.with_prefix("cutfac-film-open-")?
+        defer td.close_quiet()
+        let root = "${td.path()}/ws"
+        let _ = cutfac.core.init_workspace(root, "Film Open", "claude")?
+        let ws = cutfac.core.open_workspace(root)?
+        let id = "open"
+        ws.mkdir("items/$id")?
+        let abs = ws.checked_path("items/$id/clip.mp4")?
+        assert pft_gen_index_clip(abs, 90u64)
+        let film = pft_film("[{\"id\":\"a\",\"frames\":60,\"background\":\"#000000\",\"video\":{\"src\":\"clip.mp4\"},\"layers\":[]}]")
+        player_warm()
+        let sh = pft_window()
+        defer sh.close()
+
+        let .Some(plan) = film_plan(film, "rev-open") else { assert false; return }
+        // Best of three: a preempted sample under a loaded test host must not
+        // hide the steady-state opening cost.
+        let best_open = 9_000_000u64
+        for _i in 0..3 {
+            let s = pft_state(ws, id, film)
+            let t0 = std.sys.Clock.now()
+            let ok = player_open_film(ws, mut s, plan)
+            let t1 = std.sys.Clock.now()
+            assert ok
+            let dt = t1 - t0
+            if dt < best_open { best_open = dt }
+            close_player(mut s, mut sh)
+        }
+        assert best_open < 8_000_000u64
+
+        let s2 = pft_state(ws, id, film)
+        assert pft_pump_until(ws, mut s2, mut sh, 10.0, false)
+        let best_swap = 9_000_000u64
+        for k in 0..3u64 {
+            s2.edit.revision = "rev-open-$k"
+            let t2 = std.sys.Clock.now()
+            let changed = pump_player(ws, mut s2, mut sh)
+            let t3 = std.sys.Clock.now()
+            assert changed
+            let dt = t3 - t2
+            if dt < best_swap { best_swap = dt }
+        }
+        assert best_swap < 8_000_000u64
+        close_player(mut s2, mut sh)
+    }
+}
+
+test "film with mixed source sizes presents frames through a video composition" {
+    provide { std.sys.Host, ui.WindowHost, cutfac.desktop.DesktopHost, PlayerNative } {
+        let td = std.r#test.TempDir.with_prefix("cutfac-film-mixed-")?
+        defer td.close_quiet()
+        let root = "${td.path()}/ws"
+        let _ = cutfac.core.init_workspace(root, "Film Mixed", "claude")?
+        let ws = cutfac.core.open_workspace(root)?
+        let id = "mixed"
+        ws.mkdir("items/$id")?
+        let abs1 = ws.checked_path("items/$id/a.mp4")?
+        let abs2 = ws.checked_path("items/$id/b.mp4")?
+        assert pft_gen_index_clip(abs1, 90u64)
+        assert pft_ffmpeg([
+            "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=blue:s=240x120:r=30:d=2",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "ultrafast", "-movflags", "+faststart", abs2,
+        ])
+        let film = pft_film("[{\"id\":\"a\",\"frames\":30,\"background\":\"#000000\",\"video\":{\"src\":\"a.mp4\"},\"layers\":[]},{\"id\":\"b\",\"frames\":30,\"background\":\"#000000\",\"video\":{\"src\":\"b.mp4\"},\"layers\":[]}]")
+        let s = pft_state(ws, id, film)
+        let sh = pft_window()
+        defer sh.close()
+        assert pft_pump_until(ws, mut s, mut sh, 10.0, false)
+        assert s.player.error_banner == ""
+        assert pft_seek(ws, mut s, mut sh, 1.2)
+        assert s.player.error_banner == ""
+        let c = pft_center_color(mut sh, s.player.frame)
+        assert c.2 > 180u8 && c.0 < 80u8
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Film canvas aspect: cover-scale and center-crop, single/rotated/mixed sources
+// ---------------------------------------------------------------------------
+
+priv fn pft_film_size(w: u64, h: u64, json_scenes: str) -> cutfac.core.Composition {
+    let raw = "{\"version\":1,\"output\":\"render.mp4\",\"width\":$w,\"height\":$h,\"fps\":{\"num\":30,\"den\":1},\"scenes\":$json_scenes}"
+    pft_decode(raw)
+}
+
+priv fn pft_pixel_color(mut sh: ui.Window, id: ui.ImageId, px: u64, py: u64) -> (u8, u8, u8) needs { ui.WindowHost } {
+    let scene = ui.Scene.open<u64>(16, 64.0, 64.0)
+    let kind = scene.step_with(id, mut sh, ui.OutlineText {}, pft_draw_frame)
+    let _ = sh.flush_offscreen(scene.slab.v.decl.bytes.view_of(), kind, false)
+    let pixels = Vec.filled<u8>(64 * 64 * 4, 0)
+    if sh.read_pixels(mut pixels) != pixels.len() { return (0u8, 0u8, 0u8) }
+    let offset = (py * 64u64 + px) * 4u64
+    (pixels[offset + 2], pixels[offset + 1], pixels[offset])
+}
+
+priv fn pft_gen_bands(path: str, w: u64, h: u64, dur: f64) -> bool needs { std.sys.Process } {
+    let third = w / 3u64
+    let size = "${w}x${h}"
+    let filter = "drawbox=x=0:y=0:w=$third:h=$h:color=red:t=fill,drawbox=x=$third:y=0:w=$third:h=$h:color=green:t=fill,drawbox=x=${third}*2:y=0:w=$third:h=$h:color=blue:t=fill"
+    let args: Vec<str> = [
+        "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=black:s=$size:r=30:d=$dur",
+        "-vf", filter,
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "ultrafast", "-movflags", "+faststart",
+        path.clone(),
+    ]
+    pft_ffmpeg(args)
+}
+
+priv fn pft_gen_solid(path: str, w: u64, h: u64, color: str, dur: f64) -> bool needs { std.sys.Process } {
+    let size = "${w}x${h}"
+    let args: Vec<str> = [
+        "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=$color:s=$size:r=30:d=$dur",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "ultrafast", "-movflags", "+faststart",
+        path.clone(),
+    ]
+    pft_ffmpeg(args)
+}
+
+priv fn pft_rotate_copy(src: str, dst: str) -> bool needs { std.sys.Process } {
+    let args: Vec<str> = [
+        "-y", "-v", "error", "-display_rotation", "90", "-i", src.clone(), "-c", "copy", dst.clone(),
+    ]
+    pft_ffmpeg(args)
+}
+
+test "film frame and thumbnails cover-crop a landscape source into a portrait film" {
+    provide { std.sys.Host, ui.WindowHost, cutfac.desktop.DesktopHost, PlayerNative } {
+        let td = std.r#test.TempDir.with_prefix("cutfac-film-aspect-")?
+        defer td.close_quiet()
+        let root = "${td.path()}/ws"
+        let _ = cutfac.core.init_workspace(root, "Film Aspect", "claude")?
+        let ws = cutfac.core.open_workspace(root)?
+        let id = "aspect"
+        ws.mkdir("items/$id")?
+        let abs = ws.checked_path("items/$id/wide.mp4")?
+        assert pft_gen_bands(abs, 1920u64, 1080u64, 1.0)
+        let film = pft_film_size(1080u64, 1920u64, "[{\"id\":\"a\",\"frames\":30,\"background\":\"#000000\",\"video\":{\"src\":\"wide.mp4\"},\"layers\":[]}]")
+        let s = pft_state(ws, id, film)
+        let sh = pft_window()
+        defer sh.close()
+        assert pft_pump_until_thumbs(ws, mut s, mut sh, 10.0)
+        assert s.player.error_banner == ""
+        // Film aspect 9:16 -> 720x1280, never the 16:9 source buffer.
+        assert s.player.frame_w == 720u64 && s.player.frame_h == 1280u64
+        // The center band of the 1920x1080 source fills the whole portrait frame.
+        let corners: Vec<(u64, u64)> = [(1u64, 1u64), (62u64, 1u64), (1u64, 62u64), (62u64, 62u64), (32u64, 32u64)]
+        for at in corners {
+            let c = pft_pixel_color(mut sh, s.player.frame, at.0, at.1)
+            assert c.1 > 80u8 && c.0 < 70u8 && c.2 < 70u8
+        }
+        // Thumbnails carry the film aspect too (9:16 inside 160 -> 90x160).
+        assert s.player.thumb_w == 90u64 && s.player.thumb_h == 160u64
+        let tc = pft_pixel_color(mut sh, s.player.thumbs[0], 1u64, 1u64)
+        assert tc.1 > 80u8 && tc.0 < 70u8 && tc.2 < 70u8
+    }
+}
+
+priv fn pft_draw_180x320(id: ui.ImageId, mut v: ui.View<u64>) {
+    v.image("frame", ui.Size { w: 180.0, h: 320.0 }, id)
+}
+
+priv fn pft_read_frame_rgb_180(mut sh: ui.Window, id: ui.ImageId) -> Vec<u8> needs { ui.WindowHost } {
+    let scene = ui.Scene.open<u64>(16, 180.0, 320.0)
+    let kind = scene.step_with(id, mut sh, ui.OutlineText {}, pft_draw_180x320)
+    let _ = sh.flush_offscreen(scene.slab.v.decl.bytes.view_of(), kind, false)
+    let pixels = Vec.filled<u8>(180u64 * 320u64 * 4u64, 0)
+    if sh.read_pixels(mut pixels) != pixels.len() {
+        let empty: Vec<u8> = []
+        return empty
+    }
+    let rgb: Vec<u8> = Vec.with_capacity(180u64 * 320u64 * 3u64)
+    let i = 0u64
+    while i < 180u64 * 320u64 {
+        let o = i * 4u64
+        rgb.push(pixels[o + 2u64])
+        rgb.push(pixels[o + 1u64])
+        rgb.push(pixels[o])
+        i += 1u64
+    }
+    rgb
+}
+
+priv fn pft_mean_abs_diff(a: Vec<u8>, b: Vec<u8>) -> f64 {
+    if a.len() != b.len() || a.len() == 0 {
+        return 999.0
+    }
+    let sum: u64 = 0u64
+    let i = 0u64
+    while i < a.len() {
+        let d = if a[i] > b[i] { a[i] - b[i] } else { b[i] - a[i] }
+        sum += d.to_u64()
+        i += 1u64
+    }
+    sum.to_f64() / a.len().to_f64()
+}
+
+test "film mixed portrait, landscape and rotated sources match the real renderer" {
+    provide { std.sys.Host, ui.WindowHost, cutfac.desktop.DesktopHost, PlayerNative } {
+        let td = std.r#test.TempDir.with_prefix("cutfac-film-mixed-render-")?
+        defer td.close_quiet()
+        let root = "${td.path()}/ws"
+        let _ = cutfac.core.init_workspace(root, "Film Mixed Render", "claude")?
+        let ws = cutfac.core.open_workspace(root)?
+        let id = "mix"
+        ws.mkdir("items/$id")?
+        let a = ws.checked_path("items/$id/a.mp4")?
+        let b = ws.checked_path("items/$id/b.mp4")?
+        let c_land = ws.checked_path("items/$id/c_land.mp4")?
+        let c = ws.checked_path("items/$id/c.mp4")?
+        assert pft_gen_solid(a, 180u64, 320u64, "0xE0B040", 1.0)
+        assert pft_gen_bands(b, 320u64, 180u64, 1.0)
+        assert pft_gen_bands(c_land, 320u64, 180u64, 1.0)
+        assert pft_rotate_copy(c_land, c)
+        let film = pft_film_size(180u64, 320u64, "[{\"id\":\"a\",\"frames\":30,\"background\":\"#000000\",\"video\":{\"src\":\"a.mp4\"},\"layers\":[]},{\"id\":\"b\",\"frames\":30,\"background\":\"#000000\",\"video\":{\"src\":\"b.mp4\"},\"layers\":[]},{\"id\":\"c\",\"frames\":30,\"background\":\"#000000\",\"video\":{\"src\":\"c.mp4\"},\"layers\":[]}]")
+        let s = pft_state(ws, id, film)
+        let sh = ui.Window.open(180.0, 320.0, "film-mixed", .Dark, .Headless { scale: .Scale1x })
+        defer sh.close()
+        assert pft_pump_until(ws, mut s, mut sh, 10.0, false)
+        let frames: Vec<u64> = [5u64, 32u64, 62u64]
+        for global in frames {
+            let target = (global.to_f64() + 0.3) / 30.0
+            assert pft_seek(ws, mut s, mut sh, target)
+            assert s.player.frame_w == 180u64 && s.player.frame_h == 320u64
+            let mine = pft_read_frame_rgb_180(mut sh, s.player.frame)
+            let out_name = "r$global.mp4"
+            let rendered = cutfac.core.render_composition_range_mp4(ws, id, film, out_name, global, global + 1u64)?
+            let raw_rel = "items/$id/frame-$global.rgb"
+            let raw_abs = ws.checked_path(raw_rel)?
+            assert pft_ffmpeg([
+                "-y", "-v", "error", "-i", rendered, "-frames:v", "1",
+                "-f", "rawvideo", "-pix_fmt", "rgb24", raw_abs.clone(),
+            ])
+            let reference = std.sys.Fs.read(raw_abs)?
+            assert reference.len() == 180u64 * 320u64 * 3u64
+            let diff = pft_mean_abs_diff(mine, reference)
+            assert diff < 8.0
+        }
+    }
+}
+
+test "film layers cache on open and cached state avoids plan builds" {
+    provide { std.sys.Host, ui.WindowHost, cutfac.desktop.DesktopHost, PlayerNative } {
+        let td = std.r#test.TempDir.with_prefix("cutfac-film-cache-")?
+        defer td.close_quiet()
+        let root = "${td.path()}/ws"
+        let _ = cutfac.core.init_workspace(root, "Film Cache", "claude")?
+        let ws = cutfac.core.open_workspace(root)?
+        let id = "cache"
+        ws.mkdir("items/$id")?
+        let abs = ws.checked_path("items/$id/clip.mp4")?
+        assert pft_gen_index_clip(abs, 90u64)
+        let film = pft_film("[{\"id\":\"a\",\"frames\":30,\"background\":\"#000000\",\"video\":{\"src\":\"clip.mp4\"},\"layers\":[{\"kind\":\"text\",\"id\":\"t\",\"text\":\"Live\",\"size\":48,\"color\":\"#FFFFFF\",\"x\":160,\"y\":90}]}]")
+        let s = pft_state(ws, id, film)
+        let sh = pft_window()
+        defer sh.close()
+        assert pft_pump_until(ws, mut s, mut sh, 10.0, false)
+        assert s.player.film_layers.len() == 1u64
+        assert s.player.film_layers[0].id == "t" && s.player.film_layers[0].text == "Live"
+        let caps = film_captions_at(s.player.film_layers, 30u64, 0.5, 30u64, 1u64)
+        assert caps.len() == 1u64 && caps[0].id == "t"
+    }
+
+    // A settled or playing turn uses the cached revision and never rebuilds a plan:
+    // an invalid film DOM would make player_source return Film { plan: None }.
+    let invalid = cutfac.core.Composition { width: 1080u64, height: 1920u64, scenes: [], film: .Null }
+    let items: Vec<cutfac.core.ItemSummary> = [
+        cutfac.core.ItemSummary { id: "cached", title: "Cached", status: "drafting", format: "", media_count: 1u64, open_feedback: 0u64, awaiting_decision: 0u64 },
+    ]
+    let s = StudioState {
+        workspace_name: "S"
+        workspace_root: "/s"
+        items
+        selected_index: 0
+        active_tab: .Editor
+        selected_composition: .Some(invalid)
+        player: PlayerState {}
+    }
+    s.edit.revision = "rev-cached"
+    s.edit.published = false
+    let .Some(slot) = ui.ExternalSlot.new(1u32) else { assert false; return }
+    let img = ui.ImageId.external(slot)
+    let cached = FilmPlan { key: "rev-cached", width: 320u64, height: 180u64, fps: 30.0, duration: 1.0, video: [], sounds: [] }
+    s.player.item_id = "cached"
+    s.player.film_active = true
+    s.player.film_rev = "rev-cached"
+    s.player.film_key = "rev-cached"
+    s.player.film_plan = .Some(cached.clone())
+    s.player.loaded = true
+    s.player.ready = true
+    s.player.frame = img
+    s.player.last_seek = s.seek_serial
+    s.player.film_thumb_key = film_thumb_layout(s, cached)
+    assert !player_needs_render(s)
+    assert player_settled(s)
+    assert player_tick_ms(s) == 500i64
+    s.playing = true
+    assert player_tick_ms(s) == 16i64
+    assert !player_needs_render(s)
+    s.playing = false
+    // A newer revision still wakes without building the old cached plan.
+    s.edit.revision = "rev-next"
+    assert !player_settled(s)
+    assert player_tick_ms(s) == 16i64
+    assert !player_needs_render(s)
+}
+
+test "film playback handles loop wrap, last frame and hold past the source end" {
+    provide { std.sys.Host, ui.WindowHost, cutfac.desktop.DesktopHost, PlayerNative } {
+        let td = std.r#test.TempDir.with_prefix("cutfac-film-end-")?
+        defer td.close_quiet()
+        let root = "${td.path()}/ws"
+        let _ = cutfac.core.init_workspace(root, "Film End", "claude")?
+        let ws = cutfac.core.open_workspace(root)?
+        let id = "end"
+        ws.mkdir("items/$id")?
+        let abs = ws.checked_path("items/$id/clip.mp4")?
+        // 1 s (30 frames) source in a 2 s (60 frames) film: the second half holds frame 29.
+        assert pft_gen_index_clip(abs, 30u64)
+        let film = pft_film("[{\"id\":\"a\",\"frames\":60,\"background\":\"#000000\",\"video\":{\"src\":\"clip.mp4\"},\"layers\":[]}]")
+        let s = pft_state(ws, id, film)
+        let sh = pft_window()
+        defer sh.close()
+        assert pft_pump_until(ws, mut s, mut sh, 10.0, false)
+        assert s.player.error_banner == ""
+        assert s.duration > 1.999 && s.duration < 2.001
+        // Hold past the source end shows the last decoded frame. The held frame's
+        // display time is its segment start, so wait for the seek to finish instead
+        // of matching frame_time to the requested time.
+        s.playing = false
+        s.playhead = 1.5
+        s.seek_serial += 1
+        let _ = pump_player(ws, mut s, mut sh)
+        let hs = PlayerNative.host_time() + 4.0
+        while PlayerNative.host_time() < hs && s.player.fetch_pending {
+            let _ = pump_player(ws, mut s, mut sh)
+            if !s.player.error_banner.is_empty() { break }
+            pft_tick()
+        }
+        assert s.player.error_banner == ""
+        assert !s.player.fetch_pending
+        let hold = pft_center_color(mut sh, s.player.frame)
+        assert pft_frame_index(hold) == 29i64
+        s.playhead = 1.9
+        s.seek_serial += 1
+        let _ = pump_player(ws, mut s, mut sh)
+        let hs2 = PlayerNative.host_time() + 4.0
+        while PlayerNative.host_time() < hs2 && s.player.fetch_pending {
+            let _ = pump_player(ws, mut s, mut sh)
+            if !s.player.error_banner.is_empty() { break }
+            pft_tick()
+        }
+        assert s.player.error_banner == ""
+        let hold2 = pft_center_color(mut sh, s.player.frame)
+        assert pft_frame_index(hold2) == 29i64
+
+        // Play through the hold without stalling.
+        assert pft_seek(ws, mut s, mut sh, 0.8)
+        s.playing = true
+        let dl = PlayerNative.host_time() + 4.0
+        while PlayerNative.host_time() < dl && s.playing && s.playhead < 1.55 {
+            let _ = pump_player(ws, mut s, mut sh)
+            if !s.player.error_banner.is_empty() { break }
+            pft_tick()
+        }
+        assert s.player.error_banner == ""
+        assert s.playing && s.playhead >= 1.5
+        s.playing = false
+        let _ = pump_player(ws, mut s, mut sh)
+        let settle = PlayerNative.host_time() + 3.0
+        while PlayerNative.host_time() < settle && s.player.fetch_pending {
+            let _ = pump_player(ws, mut s, mut sh)
+            pft_tick()
+        }
+
+        // Loop selection end: wraps, pauses, then resumes playing after the wrap.
+        s.edit.looping = true
+        s.range_start = 0.1
+        s.range_end = 0.4
+        assert pft_seek(ws, mut s, mut sh, 0.1)
+        s.playing = true
+        let saw_high = false
+        let wrapped = false
+        let dl2 = PlayerNative.host_time() + 4.0
+        while PlayerNative.host_time() < dl2 && s.playing && !wrapped {
+            let _ = pump_player(ws, mut s, mut sh)
+            if !s.player.error_banner.is_empty() { break }
+            if s.playhead >= 0.35 { saw_high = true }
+            if saw_high && s.playhead < 0.25 && !s.player.fetch_pending { wrapped = true }
+            pft_tick()
+        }
+        assert s.player.error_banner == ""
+        assert wrapped && s.playing
+        s.playing = false
+        let _ = pump_player(ws, mut s, mut sh)
+        let settle2 = PlayerNative.host_time() + 3.0
+        while PlayerNative.host_time() < settle2 && s.player.fetch_pending {
+            let _ = pump_player(ws, mut s, mut sh)
+            pft_tick()
+        }
+        // Paused after the loop wrap, then played again.
+        s.playing = true
+        let dl3 = PlayerNative.host_time() + 3.0
+        while PlayerNative.host_time() < dl3 && s.playing && !s.player.was_playing {
+            let _ = pump_player(ws, mut s, mut sh)
+            if !s.player.error_banner.is_empty() { break }
+            pft_tick()
+        }
+        assert s.player.error_banner == ""
+        assert s.playing && s.player.was_playing
+        s.playing = false
+        let _ = pump_player(ws, mut s, mut sh)
+        let settle3 = PlayerNative.host_time() + 3.0
+        while PlayerNative.host_time() < settle3 && s.player.fetch_pending {
+            let _ = pump_player(ws, mut s, mut sh)
+            pft_tick()
+        }
+
+        // Pause at the very last frame and play into the end.
+        s.range_start = -1.0
+        s.range_end = -1.0
+        s.playing = false
+        s.playhead = s.duration - 0.001
+        s.seek_serial += 1
+        let dl4 = PlayerNative.host_time() + 4.0
+        while PlayerNative.host_time() < dl4 && s.player.fetch_pending {
+            let _ = pump_player(ws, mut s, mut sh)
+            if !s.player.error_banner.is_empty() { break }
+            pft_tick()
+        }
+        assert s.player.error_banner == ""
+        s.playing = true
+        let dl5 = PlayerNative.host_time() + 3.0
+        while PlayerNative.host_time() < dl5 && s.playing {
+            let _ = pump_player(ws, mut s, mut sh)
+            if !s.player.error_banner.is_empty() { break }
+            pft_tick()
+        }
+        assert s.player.error_banner == ""
+        assert !s.playing
+        let d = s.playhead - s.duration
+        assert (if d < 0.0 { -d } else { d }) < 0.05
+
+        // Play again from the end boundary: restarts from the beginning.
+        s.playing = true
+        let dl6 = PlayerNative.host_time() + 3.0
+        while PlayerNative.host_time() < dl6 && s.playing && s.playhead < 0.25 {
+            let _ = pump_player(ws, mut s, mut sh)
+            if !s.player.error_banner.is_empty() { break }
+            pft_tick()
+        }
+        assert s.player.error_banner == ""
+        assert s.playing && s.playhead >= 0.1
+        s.playing = false
+        let _ = pump_player(ws, mut s, mut sh)
+        let settle4 = PlayerNative.host_time() + 3.0
+        while PlayerNative.host_time() < settle4 && s.player.fetch_pending {
+            let _ = pump_player(ws, mut s, mut sh)
+            pft_tick()
+        }
+
+        // A loop selection ending at the film's end wraps too.
+        s.edit.looping = true
+        s.range_start = 0.2
+        s.range_end = s.duration
+        assert pft_seek(ws, mut s, mut sh, 0.2)
+        s.playing = true
+        let saw_end = false
+        let wrapped_end = false
+        let dl7 = PlayerNative.host_time() + 5.0
+        while PlayerNative.host_time() < dl7 && s.playing && !wrapped_end {
+            let _ = pump_player(ws, mut s, mut sh)
+            if !s.player.error_banner.is_empty() { break }
+            if s.playhead >= s.duration - 0.06 { saw_end = true }
+            if saw_end && s.playhead < 0.35 && !s.player.fetch_pending { wrapped_end = true }
+            pft_tick()
+        }
+        assert s.player.error_banner == ""
+        assert wrapped_end && s.playing
+        s.playing = false
+        let _ = pump_player(ws, mut s, mut sh)
+    }
+}
