@@ -63,6 +63,8 @@ pub fn StudioTab.is_video_workspace(t: StudioTab) -> bool {
 pub enum StudioMsg {
     SelectItem(u64)
     SetTab(u8)
+    Navigate(str)
+    CloseTab(str)
     Refresh
     Quit
     Board(BoardMsg)
@@ -75,6 +77,10 @@ pub enum StudioMsg {
     ReviewTrust
     TrustSettings(str)
     ClosePanel
+    PaletteQuery(str)
+    PaletteMove(i64)
+    PaletteRun(u64)
+    PaletteFocus
     /// Internal shell timer ticks (never sent by user controls).
     PlayerTick
     ChatTick
@@ -104,6 +110,17 @@ pub struct StudioState {
     pub trust: Option<cutfac.core.TrustStatus> = .None
     pub previous_pages: Vec<str> = []
     pub next_pages: Vec<str> = []
+    /// Open editor tabs (item ids), most recently opened last.
+    pub open_tabs: Vec<str> = []
+    pub workspace_menu_open: bool = false
+    pub language_menu_open: bool = false
+    pub status_dropdown_open: bool = false
+    pub shortcuts_open: bool = false
+    pub palette_query: str = ""
+    pub palette_index: u64 = 0
+    pub palette_focus_pending: bool = false
+    pub quit_pending: bool = false
+    pub workspace_menu_entries: Vec<cutfac.desktop.LibraryEntry> = []
     pub board: BoardState = BoardState {}
     pub edit: EditState = EditState {}
     pub story: StoryState = StoryState {}
@@ -152,6 +169,36 @@ pub fn StudioState.open_feedback_count(s: StudioState) -> u64 {
         i += 1u64
     }
     total
+}
+
+priv fn studio_item_active(s: StudioState, id: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.items.len() {
+        if s.items[i].id == id {
+            return s.items[i].status != "archived"
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn studio_prune_tabs(mut s: StudioState) {
+    let next: Vec<str> = []
+    for id in s.open_tabs {
+        if studio_item_active(s, id) && !vec_contains_str(next, id) {
+            next.push(id.clone())
+        }
+    }
+    s.open_tabs = move next
+}
+
+pub fn studio_open_tab(mut s: StudioState, id: str) {
+    if id.is_empty() || !studio_item_active(s, id) {
+        return
+    }
+    if !vec_contains_str(s.open_tabs, id) {
+        s.open_tabs.push(id.clone())
+    }
 }
 
 /// Pick the Korean or English string.
@@ -412,6 +459,10 @@ fn load_studio(
         }
     }
     let new_id = s.selected_id()
+    studio_prune_tabs(mut s)
+    if s.active_tab.is_video_workspace() || s.active_tab == .Storyboard {
+        studio_open_tab(mut s, new_id.clone())
+    }
     let created = match s.selected_doc {
         .Some(doc) => doc.created.clone()
         .None => ""
@@ -512,6 +563,10 @@ pub fn build_initial_state(ws: cutfac.core.Workspace) -> StudioState needs { std
     }
     let _ = load_studio(ws, mut s, "", true)
     cutfac.ui.load_platform(ws, mut s)
+    // The original's Electron history holds one initial blank entry behind the first page:
+    // Back is enabled at launch, and going back over the blank entry changes nothing (and
+    // never enables Forward).
+    s.previous_pages.push("")
     s
 }
 
@@ -556,27 +611,71 @@ pub fn restore_studio_page(ws: cutfac.core.Workspace, mut s: StudioState, page: 
         }
     }
     s.active_tab = tab
+    if s.active_tab.is_video_workspace() || s.active_tab == .Storyboard {
+        studio_open_tab(mut s, s.selected_id())
+    }
     s.playing = false
 }
 
+priv fn close_shell_menus(mut s: StudioState) {
+    s.workspace_menu_open = false
+    s.language_menu_open = false
+    s.status_dropdown_open = false
+    s.shortcuts_open = false
+}
+
 priv fn close_studio_panels(mut s: StudioState) needs { cutfac.desktop.DesktopHost } {
-    s.commands_open = false
+    close_shell_menus(mut s)
+    if s.commands_open {
+        s.commands_open = false
+        s.palette_query = ""
+        s.palette_index = 0
+        s.palette_focus_pending = false
+    }
     s.reviewing_trust = false
     if s.platform.open { close_platform(mut s) }
 }
 
+/// Commit dirty Details fields before leaving the current item. Returns false when the
+/// commit was refused (stale revision): the chat layer keeps the draft and sets the
+/// status banner, and the caller must refuse the switch/navigation. A refusal surfaces
+/// the Details tab so the conflicting fields and the two recovery buttons are visible.
+priv fn details_commit_ready(ws: cutfac.core.Workspace, mut s: StudioState) -> bool
+    needs { std.sys.Fs, std.sys.Clock } {
+    cutfac.ui.chat_details_commit(ws, mut s)
+    if cutfac.ui.chat_details_dirty(s) {
+        cutfac.ui.chat_show_details(mut s)
+        return false
+    }
+    true
+}
+
+/// The Editor/Timeline page is leaving, so its focused field disappears without a
+/// Blur event: clear every chat typing flag and the editor field-focus flag.
+priv fn studio_clear_field_focus(mut s: StudioState) {
+    s.chat.composer_focus = false
+    s.chat.source_focus = false
+    s.chat.answer_focus = false
+    s.chat.details_focus = 0u8
+    s.edit.field_focus = false
+}
+
 priv fn select_studio_item(ws: cutfac.core.Workspace, mut s: StudioState, ix: u64, editor: bool)
-    needs { std.sys.Fs, cutfac.desktop.DesktopHost } {
+    needs { std.sys.Fs, std.sys.Clock, cutfac.desktop.DesktopHost } {
     if ix >= s.items.len() { return }
     let id = s.items[ix].id.clone()
+    let title = s.items[ix].title.clone()
     if ix != s.selected_index {
         if s.chat.draft_conflict {
             s.status_banner = tr(s.ko, "Resolve the unsaved chat draft before switching videos.", "영상을 전환하기 전에 저장되지 않은 채팅 초안을 확인하세요.")
             return
         }
+        // Save dirty Details fields for the item we are leaving; a refused commit
+        // (stale revision) refuses the switch and leaves D's banner visible.
+        if !details_commit_ready(ws, mut s) { return }
+        if s.active_tab.is_video_workspace() { studio_clear_field_focus(mut s) }
         remember_editor(mut s)
     }
-    let title = s.items[ix].title.clone()
     s.status_banner = tr(s.ko, "Selected: $title", "선택: $title")
     if !load_studio(ws, mut s, id, false) { return }
     if s.selected_id() != id {
@@ -585,19 +684,30 @@ priv fn select_studio_item(ws: cutfac.core.Workspace, mut s: StudioState, ix: u6
     }
     close_studio_panels(mut s)
     s.playing = false
-    if editor || (!s.active_tab.is_video_workspace() && s.active_tab != .Storyboard) {
-        s.active_tab = .Editor
-    }
+    // ItemView: an item with no media and no composition opens on the Storyboard
+    // (like ref 30); items with either open the Editor. SetTab still forces a mode.
+    let has_media = !s.media_files.is_empty()
+    let has_comp = s.selected_composition is .Some(_)
+    let _ = editor
+    let destination = if has_media || has_comp { StudioTab.Editor } else { StudioTab.Storyboard }
+    // Every item switch lands on the item's natural page, regardless of the page
+    // we came from. Only SetTab, the planning canvas or the Storyboard close
+    // switch the tab afterwards.
+    s.active_tab = destination
+    studio_open_tab(mut s, s.selected_id())
     if s.edit.load_error.is_empty() && s.selected_doc is .Some(doc) {
         s.status_banner = tr(s.ko, "Selected: ${doc.title}", "선택: ${doc.title}")
     }
 }
 
-priv fn studio_new_video(mut s: StudioState, prompt: str) needs { cutfac.desktop.DesktopHost } {
+priv fn studio_new_video(ws: cutfac.core.Workspace, mut s: StudioState, prompt: str)
+    needs { std.sys.Fs, std.sys.Clock, cutfac.desktop.DesktopHost } {
     if !s.board.editing_id.is_empty() || (!prompt.is_empty() && !s.board.hook.is_empty()) {
         s.status_banner = tr(s.ko, "Finish your current draft before opening a new video.", "새 영상을 열기 전에 작성 중인 초안을 마무리하세요.")
         return
     }
+    if !details_commit_ready(ws, mut s) { return }
+    if s.active_tab.is_video_workspace() { studio_clear_field_focus(mut s) }
     close_studio_panels(mut s)
     s.playing = false
     s.active_tab = .Board
@@ -611,6 +721,7 @@ priv fn studio_new_video(mut s: StudioState, prompt: str) needs { cutfac.desktop
 }
 
 priv fn remember_page(mut pages: Vec<str>, page: str) {
+    if pages.len() > 0u64 && pages[pages.len() - 1u64] == page { return }
     if pages.len() == 48 { let _ = pages.remove(0) ?? "" }
     pages.push(page.clone())
 }
@@ -619,6 +730,8 @@ priv fn studio_menu(ws: cutfac.core.Workspace, mut s: StudioState, action: str)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, cutfac.desktop.DesktopHost } {
     if action == "feedback" {
         if s.platform.open && s.platform.section == .Feedback { return }
+        if !details_commit_ready(ws, mut s) { return }
+        if s.active_tab.is_video_workspace() { studio_clear_field_focus(mut s) }
         close_studio_panels(mut s)
         open_studio_feedback(mut s, "board", "")
         return
@@ -628,6 +741,8 @@ priv fn studio_menu(ws: cutfac.core.Workspace, mut s: StudioState, action: str)
             s.status_banner = tr(s.ko, "Resolve the unsaved chat draft before dictating.", "받아쓰기 전에 저장되지 않은 채팅 초안을 확인하세요.")
             return
         }
+        if !details_commit_ready(ws, mut s) { return }
+        if s.active_tab.is_video_workspace() { studio_clear_field_focus(mut s) }
         if !s.platform.open || s.platform.section != .Dictation {
             close_studio_panels(mut s)
             s.playing = false
@@ -640,8 +755,12 @@ priv fn studio_menu(ws: cutfac.core.Workspace, mut s: StudioState, action: str)
         return
     }
     if action == "sidebar" {
+        close_shell_menus(mut s)
         s.sidebar_hidden = !s.sidebar_hidden
         s.commands_open = false
+        s.palette_query = ""
+        s.palette_index = 0
+        s.palette_focus_pending = false
         return
     }
     if action == "palette" {
@@ -649,6 +768,45 @@ priv fn studio_menu(ws: cutfac.core.Workspace, mut s: StudioState, action: str)
         close_studio_panels(mut s)
         s.commands_open = show
         s.playing = false
+        if show {
+            s.palette_query = ""
+            s.palette_index = 0
+            s.palette_focus_pending = true
+        }
+        return
+    }
+    if action == "workspace-menu" {
+        let show = !s.workspace_menu_open
+        close_shell_menus(mut s)
+        s.workspace_menu_open = show
+        if show {
+            if platform_attached(s) {
+                let entries = cutfac.desktop.list_workspaces(s.platform.profile)
+                s.workspace_menu_entries = entries.clone()
+                s.platform.entries = move entries
+                s.platform.library_loaded = true
+            } else {
+                s.workspace_menu_entries = []
+            }
+        }
+        return
+    }
+    if action == "language" {
+        let show = !s.language_menu_open
+        close_shell_menus(mut s)
+        s.language_menu_open = show
+        return
+    }
+    if action == "status-menu" {
+        let show = !s.status_dropdown_open
+        close_shell_menus(mut s)
+        s.status_dropdown_open = show
+        return
+    }
+    if action == "shortcuts" {
+        let show = !s.shortcuts_open
+        close_shell_menus(mut s)
+        s.shortcuts_open = show
         return
     }
     if action == "undo" || action == "redo" {
@@ -659,7 +817,7 @@ priv fn studio_menu(ws: cutfac.core.Workspace, mut s: StudioState, action: str)
         return
     }
     if action == "new" {
-        studio_new_video(mut s, "")
+        studio_new_video(ws, mut s, "")
         return
     }
     if action == "back" || action == "forward" {
@@ -668,29 +826,78 @@ priv fn studio_menu(ws: cutfac.core.Workspace, mut s: StudioState, action: str)
             return
         }
         if s.chat.draft_conflict { return }
-        let old = studio_page(s)
-        let target = if action == "back" { s.previous_pages.pop() ?? "" } else { s.next_pages.pop() ?? "" }
+        let back = action == "back"
+        let empty = if back { s.previous_pages.is_empty() } else { s.next_pages.is_empty() }
+        let target = if empty {
+            ""
+        } else if back {
+            s.previous_pages[s.previous_pages.len() - 1u64].clone()
+        } else {
+            s.next_pages[s.next_pages.len() - 1u64].clone()
+        }
         if !target.is_empty() {
+            let old = studio_page(s)
+            if !details_commit_ready(ws, mut s) { return }
+            if s.active_tab.is_video_workspace() { studio_clear_field_focus(mut s) }
+            let _ = if back { s.previous_pages.pop() ?? "" } else { s.next_pages.pop() ?? "" }
             remember_editor(mut s)
             restore_studio_page(ws, mut s, target)
-            if action == "back" { remember_page(mut s.next_pages, old) }
+            if back { remember_page(mut s.next_pages, old) }
             else { remember_page(mut s.previous_pages, old) }
+        } else if !empty {
+            // Consume the blank Electron-style history entry without enabling Forward.
+            let _ = if back { s.previous_pages.pop() ?? "" } else { s.next_pages.pop() ?? "" }
         }
         return
     }
     close_studio_panels(mut s)
     s.playing = false
     match action {
-        "settings" => s.active_tab = .Settings
-        "board" => s.active_tab = .Board
-        "learn" => s.active_tab = .Brief
-        "templates" => s.active_tab = .Formats
+        "settings" => studio_navigate(ws, mut s, "settings")
+        "board" | "videos" => studio_navigate(ws, mut s, "videos")
+        "learn" | "brief" => studio_navigate(ws, mut s, "brief")
+        "templates" => studio_navigate(ws, mut s, "templates")
         "open" | "updates" | "license" | "deactivate" => {
+            if !details_commit_ready(ws, mut s) { return }
+            if s.active_tab.is_video_workspace() { studio_clear_field_focus(mut s) }
             s.platform.section = if action == "open" { .Library } else if action == "updates" { .Update } else { .Plan }
             on_platform(ws, mut s, .Open)
             if action == "deactivate" { on_platform(ws, mut s, .LicenseDeactivate) }
         }
         _ => ()
+    }
+}
+
+priv fn studio_navigate(
+    ws: cutfac.core.Workspace,
+    mut s: StudioState,
+    target: str,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, cutfac.desktop.DesktopHost } {
+    // Page navigation leaves the current item: save dirty Details fields first, and
+    // refuse the navigation when the commit was refused.
+    if !details_commit_ready(ws, mut s) { return }
+    if s.active_tab.is_video_workspace() { studio_clear_field_focus(mut s) }
+    close_studio_panels(mut s)
+    s.playing = false
+    let tab = s.active_tab
+    match target {
+        "videos" => {
+            s.active_tab = .Board
+            s.board.show_create = false
+        }
+        "brief" => s.active_tab = .Brief
+        "learn" => s.active_tab = .Learn
+        "templates" => s.active_tab = .Formats
+        "settings" => s.active_tab = .Settings
+        _ => ()
+    }
+    if s.active_tab != tab {
+        let label = s.active_tab.label(s.ko)
+        s.status_banner = tr(s.ko, "Viewing $label", "$label 보기")
+    }
+    // Settings shows live agent availability; detection runs only on this request.
+    if target == "settings" {
+        on_platform(ws, mut s, .RefreshAgents)
     }
 }
 
@@ -724,21 +931,129 @@ pub fn update_studio(
     mut s: StudioState,
     move msg: StudioMsg,
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, cutfac.desktop.DesktopHost } {
-    if !s.platform.switch_to.is_empty() { return }
+    if !s.platform.switch_to.is_empty() {
+        let _ = move msg
+        return
+    }
+    match move msg {
+        .PaletteRun(ix) => {
+            let action = cutfac.ui.palette_action_for(s, ix)
+            close_studio_panels(mut s)
+            if action is .Some(next) {
+                update_studio_inner(ws, mut s, move next)
+            }
+        }
+        other => update_studio_inner(ws, mut s, move other),
+    }
+}
+
+priv fn update_studio_inner(
+    ws: cutfac.core.Workspace,
+    mut s: StudioState,
+    move msg: StudioMsg,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, cutfac.desktop.DesktopHost } {
     let before = studio_page(s)
     let history = false
     match move msg {
         .SelectItem(ix) => select_studio_item(ws, mut s, ix, false)
         .SetTab(ix) => {
             let tab = StudioTab.from_index(ix)
-            close_studio_panels(mut s)
-            if s.active_tab != tab {
-                if s.active_tab.is_video_workspace() && !tab.is_video_workspace() {
-                    s.playing = false
+            let was_item = s.active_tab.is_video_workspace() || s.active_tab == .Storyboard
+            let stays_item = tab.is_video_workspace() || tab == .Storyboard
+            // The Videos back button and other tab jumps leave the current item: save
+            // dirty Details first and refuse the tab switch when the commit is refused.
+            let allowed = if s.active_tab != tab && was_item && !stays_item {
+                details_commit_ready(ws, mut s)
+            } else {
+                true
+            }
+            if allowed {
+                close_studio_panels(mut s)
+                if s.active_tab != tab {
+                    if s.active_tab.is_video_workspace() && !tab.is_video_workspace() {
+                        studio_clear_field_focus(mut s)
+                        s.playing = false
+                    }
+                    s.active_tab = tab
+                    let label = tab.label(s.ko)
+                    s.status_banner = tr(s.ko, "Viewing $label", "$label 보기")
                 }
-                s.active_tab = tab
-                let label = tab.label(s.ko)
-                s.status_banner = tr(s.ko, "Viewing $label", "$label 보기")
+                if tab.is_video_workspace() || tab == .Storyboard {
+                    studio_open_tab(mut s, s.selected_id())
+                }
+            }
+        }
+        .Navigate(target) => studio_navigate(ws, mut s, target)
+        .CloseTab(id) => {
+            // Closing the selected item's tab only switches the view when that item's
+            // page is showing; on Videos/Brief/Settings it just removes the tab.
+            let viewing_item = s.active_tab.is_video_workspace() || s.active_tab == .Storyboard
+            let closing_active = viewing_item && id == s.selected_id()
+            let remaining: Vec<str> = []
+            let at: i64 = -1i64
+            for tab in s.open_tabs {
+                if tab == id {
+                    at = remaining.len().to_i64()
+                } else {
+                    remaining.push(tab.clone())
+                }
+            }
+            if !closing_active {
+                s.open_tabs = move remaining
+            } else if remaining.is_empty() {
+                studio_navigate(ws, mut s, "videos")
+                s.open_tabs = move remaining
+            } else {
+                let want = if at < 0i64 {
+                    0u64
+                } else if at.to_u64() >= remaining.len() {
+                    remaining.len() - 1u64
+                } else {
+                    at.to_u64()
+                }
+                let next_id = remaining[want].clone()
+                let found: Option<u64> = .None
+                let i: u64 = 0u64
+                while i < s.items.len() {
+                    if s.items[i].id == next_id {
+                        found = .Some(i)
+                        break
+                    }
+                    i += 1u64
+                }
+                if found is .Some(ix) {
+                    select_studio_item(ws, mut s, ix, false)
+                    // A refused switch (an unsaved chat draft) leaves the old tab in place.
+                    if s.selected_id() == next_id {
+                        s.open_tabs = move remaining
+                    }
+                } else {
+                    studio_navigate(ws, mut s, "videos")
+                    s.open_tabs = move remaining
+                }
+            }
+        }
+        .PaletteQuery(query) => {
+            s.palette_query = query
+            s.palette_index = 0
+        }
+        .PaletteRun(_ix) => ()
+        .PaletteFocus => ()
+        .PaletteMove(delta) => {
+            let count = cutfac.ui.palette_count(s)
+            let cur = s.palette_index
+            if count == 0u64 {
+                s.palette_index = 0
+            } else {
+                let raw = cur.to_i64() + delta
+                let max_ix = count.to_i64() - 1i64
+                if raw < 0i64 {
+                    s.palette_index = 0
+                } else if raw > max_ix {
+                    s.palette_index = max_ix.to_u64()
+                } else {
+                    s.palette_index = raw.to_u64()
+                }
             }
         }
         .Refresh => {
@@ -749,13 +1064,14 @@ pub fn update_studio(
         }
         .Quit => {
             s.playing = false
+            s.quit_pending = true
             s.status_banner = tr(s.ko, "Closing Cutfac Studio", "Cutfac Studio를 닫는 중")
         }
         .Menu(action) => {
             history = action == "back" || action == "forward"
             studio_menu(ws, mut s, action)
         }
-        .NewPrompt(prompt) => studio_new_video(mut s, prompt)
+        .NewPrompt(prompt) => studio_new_video(ws, mut s, prompt)
         .ReviewTrust => {
             close_studio_panels(mut s)
             s.playing = false
@@ -771,6 +1087,7 @@ pub fn update_studio(
             }
         }
         .Board(m) => {
+            close_shell_menus(mut s)
             if m is .OpenVideo(ix) {
                 select_studio_item(ws, mut s, ix, true)
             } else {
@@ -781,10 +1098,20 @@ pub fn update_studio(
         .Story(m) => cutfac.ui.on_story(ws, mut s, move m)
         .Chat(m) => cutfac.ui.on_chat(ws, mut s, move m)
         .Platform(m) => {
-            s.reviewing_trust = false
-            s.commands_open = false
-            cutfac.ui.on_platform(ws, mut s, move m)
-            if s.platform.open { s.playing = false }
+            // Opening a platform dialog/section or requesting a workspace switch leaves
+            // the current item view: save dirty Details fields first, and refuse the
+            // transition when the commit was refused.
+            let needs_commit = m is .SelectWorkspace(_) || m is .CreateWorkspace || m is .SetupFinish ||
+                m is .SetupSkip || m is .Open || m is .Section(_) || m is .Practice(_)
+            let allowed = if needs_commit { details_commit_ready(ws, mut s) } else { true }
+            if allowed {
+                if needs_commit && s.active_tab.is_video_workspace() { studio_clear_field_focus(mut s) }
+                s.reviewing_trust = false
+                s.commands_open = false
+                close_shell_menus(mut s)
+                cutfac.ui.on_platform(ws, mut s, move m)
+                if s.platform.open { s.playing = false }
+            }
         }
         .PlayerTick => (),
         .ChatTick => (),

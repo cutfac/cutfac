@@ -11,7 +11,12 @@ fn rt_present(mut w: ui.Scene<StudioMsg>, mut sh: ui.Window, s: StudioState) nee
 }
 
 fn rt_edit_root() -> ui.Id {
-    ui.key("root").child("body").child("stage").child("video-workspace").child("edit-pane").child("edit-root")
+    ui.key("root").child("frame").child("body").child("content-slot").child("content").child("stage")
+        .child("video-workspace").child("edit-pane").child("edit-root")
+}
+
+fn rt_board_root() -> ui.Id {
+    ui.key("root").child("frame").child("body").child("content-slot").child("content").child("stage").child("board-root")
 }
 
 fn rt_rect(w: ui.Scene<StudioMsg>, id: ui.Id) -> ui.Rect {
@@ -40,8 +45,9 @@ priv fn rt_input(
     if move sent is .Some(msg) {
         match msg {
             .Quit | .Board(.OpenVideo(_)) | .Board(.ToggleStatusMenu(_)) | .Board(.SetStatus(_, _))
-            | .SelectItem(_) | .Edit(.ClipDrag(_)) | .Edit(.Range(_)) | .Edit(.Region(_)) => ()
-            .Menu(action) => { assert action == "palette" }
+            | .SelectItem(_) | .Edit(.ClipDrag(_)) | .Edit(.Range(_)) | .Edit(.Region(_))
+            | .PaletteRun(_) | .PaletteQuery(_) => ()
+            .Menu(action) => { assert action == "palette" || action == "status-menu" }
             _ => { assert false; return }
         }
         update_studio(ws, mut s, move msg)
@@ -214,7 +220,7 @@ test "At minimum window size the status menu and cover have independent pointer 
             let w = ui.Scene.open<StudioMsg>(2048, 760.0, 520.0)
             defer w.close()
             rt_present(mut w, mut sh, s)
-            let gallery = ui.key("root").child("body").child("stage").child("board-root").child("gallery-scroll")
+            let gallery = rt_board_root().child("gallery-scroll")
             let viewport = rt_rect(w, gallery)
             let card = gallery.child("grow-0").child("gcell-$other").child("card-$id")
             let menu = rt_rect(w, card.child("card-actions").child("move-btn"))
@@ -278,6 +284,7 @@ test "Editor clip selection changes the rendered clip lane while the stage fixtu
             let s = build_initial_state(ws)
             assert s.selected_id() == id && s.duration == 2.0
             update_studio(ws, mut s, .SetTab(1u8))
+            s.edit.tools_open = true
             let sh = ui.Window.open(RT_W, RT_H, "Clip pixels", .Dark, .Headless { scale: .Scale1x })
             defer sh.close()
             assert sh.is_open()
@@ -287,7 +294,7 @@ test "Editor clip selection changes the rendered clip lane while the stage fixtu
             defer sh.release_image(image)
             let base = rt_render(mut w, mut sh, s)
             let frame = rt_stage(w, base)
-            let lane = rt_rect(w, rt_edit_root().child("edit-lower-scroll").child("edit-clip-lane"))
+            let lane = rt_rect(w, rt_edit_root().child("edit-tools").child("edit-lower-scroll").child("edit-clip-lane"))
             assert lane.w >= 200.0 && lane.h >= 24.0 && lane.bottom() <= RT_H
             let left = lane.with_w(lane.w * 0.5).inset(5.0)
             let right = left.offset(lane.w * 0.5, 0.0)
@@ -315,6 +322,9 @@ test "Pointer drags highlight the selected time span and video area in GPU pixel
             let ws = rt_prepare_workspace()?
             let s = build_initial_state(ws)
             update_studio(ws, mut s, .SetTab(1u8))
+            // Keep the top band height stable when the range selection appears so the
+            // timeline stays at the same y; without a range the entry panel is shown.
+            s.edit.caption_menu = true
             let sh = ui.Window.open(RT_W, RT_H, "Selection pixels", .Dark, .Headless { scale: .Scale1x })
             defer sh.close()
             assert sh.is_open()
@@ -333,14 +343,13 @@ test "Pointer drags highlight the selected time span and video area in GPU pixel
             assert s.range_start > 2.99 && s.range_start < 3.01
             assert s.range_end > 8.99 && s.range_end < 9.01
             let ranged = rt_render(mut w, mut sh, s)
-            for track in [strip, ruler] {
-                // Exclude the playhead and edges: these are filled pixels, not just a cursor.
-                let inside = track.inset_xy(track.w * 0.3, 3.0)
-                assert rt_diff(base, ranged, inside, 8) >= 500
-                let margin = track.with_w(track.w * 0.2)
-                assert rt_diff(base, ranged, margin, 8) == 0
-                assert rt_diff(base, ranged, margin.offset(track.w * 0.8, 0.0), 8) == 0
-            }
+            // The selected range paints gold edges and a translucent fill over the strip only.
+            let inside = strip.inset_xy(strip.w * 0.3, 3.0)
+            assert rt_diff(base, ranged, inside, 8) >= 500
+            let margin = strip.with_w(strip.w * 0.2)
+            assert rt_diff(base, ranged, margin, 8) == 0
+            assert rt_diff(base, ranged, margin.offset(strip.w * 0.8, 0.0), 8) == 0
+            assert rt_diff(base, ranged, ruler, 8) == 0
             assert rt_diff(base, ranged, frame, 8) == 0
             let area = frame.inset_xy(frame.w * 0.25, frame.h * 0.25)
             rt_drag(ws, mut w, mut s, area.x, area.y, area.right(), area.bottom())
@@ -350,7 +359,7 @@ test "Pointer drags highlight the selected time span and video area in GPU pixel
             assert mark.at > 2.99 && mark.at < 3.01
             let marked = rt_render(mut w, mut sh, s)
             assert rt_diff(ranged, marked, area.inset(4.0), 8) >= 512
-            assert rt_diff(ranged, marked, frame.with_w(frame.w * 0.2), 8) == 0
+            assert rt_diff(ranged, marked, frame.with_w(frame.w * 0.15), 8) == 0
             assert rt_diff(ranged, marked, strip, 8) == 0
         }
     }

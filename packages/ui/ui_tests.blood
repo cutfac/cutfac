@@ -99,17 +99,19 @@ test "shell selection opens Editor from Board, keeps viewed modes, and routes ch
             assert s.active_tab == .Editor
             assert s.status_banner == banner
 
-            // Timeline, Editor and Storyboard modes are intentionally kept while switching items.
+            // Every item switch lands on the item's natural page (media → Editor),
+            // even when the previous tab was Timeline or Storyboard.
             update_studio(ws, mut s, .SetTab(3u8))
             assert s.active_tab == .Timeline
             update_studio(ws, mut s, .SelectItem(other_idx))
             assert s.selected_id() == second_id
-            assert s.active_tab == .Timeline
+            assert s.active_tab == .Editor
             assert !s.media.is_empty()
             update_studio(ws, mut s, .SetTab(2u8))
+            assert s.active_tab == .Storyboard
             update_studio(ws, mut s, .SelectItem(active_idx))
             assert s.selected_id() == active_id
-            assert s.active_tab == .Storyboard
+            assert s.active_tab == .Editor
             update_studio(ws, mut s, .SetTab(1u8))
             update_studio(ws, mut s, .SelectItem(other_idx))
             assert s.selected_id() == second_id
@@ -232,20 +234,24 @@ priv fn dispatch_studio_input(
     if move sent is .Some(msg) { update_studio(ws, mut s, move msg) }
 }
 
-test "draw_studio renders every tab responsively and activating an item tab opens Editor" {
+priv fn shell_stage_id() -> ui.Id {
+    ui.key("root").child("frame").child("body").child("content-slot").child("content").child("stage")
+}
+
+test "draw_studio renders every tab responsively and opening an item shows the editor" {
     provide { std.sys.Host, cutfac.desktop.DesktopHost } {
         provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
             let (ws, _archived_id, active_id, second_id) = shell_test_workspace()?
             let s = build_initial_state(ws)
             let active_idx = s.selected_index
 
-            let widths = [1200.0f32, 900.0f32, 760.0f32, 480.0f32]
-            let heights = [780.0f32, 600.0f32, 520.0f32, 800.0f32]
+            let widths = [1280.0f32, 1100.0f32, 960.0f32]
+            let heights = [860.0f32, 700.0f32, 640.0f32]
             let si: u64 = 0u64
             while si < widths.len() {
                 let ww = widths[si]
                 let hh = heights[si]
-                let w = ui.Scene.open<StudioMsg>(2048u64, ww, hh)
+                let w = ui.Scene.open<StudioMsg>(4096u64, ww, hh)
                 let sh = ui.Window.headless(.Dark)
                 let tab: u8 = 0u8
                 while tab < 8u8 {
@@ -254,17 +260,35 @@ test "draw_studio renders every tab responsively and activating an item tab open
                     let kind = w.step_with(s, mut sh, ui.OutlineText {}, draw_studio)
                     assert !(kind is .Idle)
                     let root = ui.key("root")
-                    let brand = w.rect_of(root.child("header").child("brand")) ?? ui.Rect.zero()
-                    assert brand.w > 0.0 && brand.x >= 90.0
-                    let stage = root.child("body").child("stage")
-                    let pane = w.rect_of(stage) ?? ui.Rect.zero()
-                    assert pane.w > 0.0 && pane.h > 0.0 && pane.y >= 35.0 && pane.right() <= ww && pane.bottom() <= hh
-                    if tab == 1 && ww >= 760.0 {
-                        let panes = stage.child("video-workspace")
+                    let frame = root.child("frame")
+                    let titlebar = w.rect_of(frame.child("titlebar")) ?? ui.Rect.zero()
+                    assert titlebar.w == ww && titlebar.h == 48.0
+                    let back = w.rect_of(frame.child("titlebar").child("nav-back")) ?? ui.Rect.zero()
+                    assert back.x == 96.0 && back.y == 10.0 && back.w == 28.0 && back.h == 28.0
+                    let sidebar = w.rect_of(frame.child("body").child("sidebar")) ?? ui.Rect.zero()
+                    let content = w.rect_of(frame.child("body").child("content-slot").child("content")) ?? ui.Rect.zero()
+                    if tab == 2u8 {
+                        // Storyboard hides the sidebar and fills the panel from x=6.
+                        assert sidebar.w == 0.0
+                        assert content.x == 6.0 && content.w == ww - 12.0 && content.y == 48.0 && content.h == hh - 54.0
+                    } else {
+                        assert sidebar.x == 0.0 && sidebar.w == 224.0 && sidebar.y == 48.0 && sidebar.h == hh - 48.0
+                        assert content.x == 224.0 && content.w == ww - 230.0 && content.y == 48.0 && content.h == hh - 54.0
+                    }
+                    let stage = w.rect_of(shell_stage_id()) ?? ui.Rect.zero()
+                    assert stage.x == content.x && stage.y == content.y && stage.w == content.w && stage.h == content.h
+                    if (tab == 1u8 || tab == 3u8) && ww >= 960.0 {
+                        let panes = shell_stage_id().child("video-workspace")
                         let edit = w.rect_of(panes.child("edit-pane")) ?? ui.Rect.zero()
                         let chat = w.rect_of(panes.child("chat-pane")) ?? ui.Rect.zero()
-                        assert edit.w >= 360.0 && edit.h >= 320.0 && edit.right() <= chat.x
-                        assert chat.w >= 260.0 && chat.right() <= ww
+                        assert edit.h == content.h && chat.h == content.h
+                        assert edit.right() <= chat.x && chat.right() == content.right() - 0.0
+                        assert edit.w == content.w - 1.0 - chat.w
+                        if content.w - 1.0 - 420.0 >= 460.0 {
+                            assert chat.w == 420.0 && edit.w == content.w - 421.0
+                        } else {
+                            assert chat.w >= 320.0 && edit.w >= 0.0
+                        }
                     }
                     tab += 1u8
                 }
@@ -272,42 +296,35 @@ test "draw_studio renders every tab responsively and activating an item tab open
                 si += 1u64
             }
 
-            // Real input routing: click the Editor nav tab, then click an open item tab from Board.
-            let w = ui.Scene.open<StudioMsg>(2048u64, 1200.0, 780.0)
+            // Real input routing: a sidebar row opens the editor; a title-bar button routes.
+            let w = ui.Scene.open<StudioMsg>(4096u64, 1280.0, 860.0)
             let sh = ui.Window.headless(.Dark)
-            update_studio(ws, mut s, .SetTab(0u8))
+            update_studio(ws, mut s, .Navigate("videos"))
             w.invalidate()
             let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_studio)
-            let editor_tab = ui.key("root").child("nav").child("nav-tab-1")
-            dispatch_studio_input(ws, mut w, mut s, .Activate { id: editor_tab })
-            assert s.active_tab == .Editor
-
-            update_studio(ws, mut s, .SetTab(0u8))
-            w.invalidate()
-            let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_studio)
-            let item_tab = ui.key("root").child("open-tabs").child("item-tab-$active_idx")
-            dispatch_studio_input(ws, mut w, mut s, .Activate { id: item_tab })
+            let side = ui.key("root").child("frame").child("body").child("sidebar")
+            dispatch_studio_input(ws, mut w, mut s, .Activate { id: side.child("side-item-$active_idx") })
             assert s.active_tab == .Editor
             assert s.selected_id() == active_id
             assert s.selected_doc.is_some()
             assert !s.media.is_empty()
+            assert s.open_tabs.len() == 1u64 && s.open_tabs[0] == active_id
             w.invalidate()
             let kind = w.step_with(s, mut sh, ui.OutlineText {}, draw_studio)
             assert !(kind is .Idle)
             w.close()
 
-            // A physical click must reach a different, visible poster at the minimum
-            // window size, not just find an offscreen accessibility activation.
-            let wg = ui.Scene.open<StudioMsg>(2048u64, 760.0, 520.0)
+            // A physical click reaches a visible poster at the real minimum window size (960x640).
+            let wg = ui.Scene.open<StudioMsg>(4096u64, 960.0, 640.0)
             let shg = ui.Window.headless(.Dark)
-            update_studio(ws, mut s, .SetTab(0u8))
+            update_studio(ws, mut s, .Navigate("videos"))
             wg.invalidate()
             let _ = wg.step_with(s, mut shg, ui.OutlineText {}, draw_studio)
-            let card_id = ui.key("root").child("body").child("stage").child("board-root")
+            let card_id = shell_stage_id().child("board-root")
                 .child("gallery-scroll").child("grow-0").child("gcell-1").child("card-$second_id")
             let rect = wg.rect_of(card_id.child("cover")) ?? ui.Rect.zero()
             assert rect.w > 40.0 && rect.h > 40.0
-            assert rect.x >= 0.0 && rect.right() <= 760.0 && rect.y > 35.0 && rect.bottom() <= 520.0
+            assert rect.x >= 0.0 && rect.right() <= 960.0 && rect.y > 35.0 && rect.bottom() <= 640.0
             let x = rect.x + rect.w * 0.5
             let y = rect.y + rect.h * 0.5
             dispatch_studio_input(ws, mut wg, mut s, .Move { x, y })
@@ -340,7 +357,7 @@ test "native menu undo and redo edit the focused chat draft, not the video" {
             let leased = r.take_slot(ix)
             if move leased is .Some(slot) {
                 defer r.restore_slot(ix, move slot)
-                let composer = ui.key("root").child("body").child("stage").child("video-workspace")
+                let composer = shell_stage_id().child("video-workspace")
                     .child("chat-pane").child("chat-root").child("chat-composer").child("chat-input")
                 let field = composer.child("chat-draft-$id-${s.chat.target_created}")
                 dispatch_studio_input(ws, mut slot.session.scene, mut s, .Focus { id: field })
@@ -372,6 +389,34 @@ test "native menu undo and redo edit the focused chat draft, not the video" {
                 dispatch_studio_input(ws, mut slot.session.scene, mut s, .Key { key: .Escape })
             }
             assert !s.platform.open && s.chat.draft == "봄"
+        }
+    }
+}
+
+test "studio turn hands the window quit event to the session loop" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost, ui.WindowHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let (ws, _, _, _) = shell_test_workspace()?
+            let s = build_initial_state(ws)
+            let r = ui.app.Runner.open_headless<ui.app.Main, StudioMsg>(.Scale1x)
+            defer r.close()
+            let profile = cutfac.desktop.Profile {}
+            let tick = StudioTicks {}
+            r.wake_now()
+            assert studio_turn(mut r, ws, mut s, mut profile, mut tick)
+            assert !tick.quit
+            let .Some(ix) = r.find_slot(ui.app.MAIN) else { assert false; return }
+            let leased = r.take_slot(ix)
+            if move leased is .Some(slot) {
+                defer r.restore_slot(ix, move slot)
+                assert slot.sh.post_event(ui.engine.EV_QUIT, 0u32, 0, 0)
+            } else {
+                assert false
+                return
+            }
+            r.wake_now()
+            let _ = studio_turn(mut r, ws, mut s, mut profile, mut tick)
+            assert tick.quit
         }
     }
 }

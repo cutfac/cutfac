@@ -295,32 +295,40 @@ priv fn reopen_review_and_quit(
     defer w.close()
 
     rt_present(mut w, mut sh, s)
-    let tabs = ui.key("root").child("open-tabs")
-    let tab = rt_rect(w, tabs.child("item-tab-${s.selected_index}"))
+    let side = ui.key("root").child("frame").child("body").child("sidebar")
+    let row = rt_rect(w, side.child("side-item-${s.selected_index}"))
+    rt_click_center(ws, mut w, mut s, row)
+    assert s.active_tab == .Editor && s.selected_id() == REOPEN_ACTIVE_ID
+    rt_present(mut w, mut sh, s)
+    let tabs = ui.key("root").child("frame").child("titlebar").child("titlebar-lead").child("titlebar-tabs")
+    let tab = rt_rect(w, tabs.child("item-tab-${REOPEN_ACTIVE_ID}"))
+    assert tab.w == 168.0 && tab.h == 28.0
     rt_click_center(ws, mut w, mut s, tab)
     assert s.active_tab == .Editor && s.selected_id() == REOPEN_ACTIVE_ID
 
-    // Use the visible status menu, not a synthesized SetStatus message.
+    // Use the visible title-bar status menu, not a synthesized SetStatus message.
     rt_present(mut w, mut sh, s)
-    let header = rt_edit_root().child("edit-header")
-    let button = rt_rect(w, header.child("edit-status"))
+    let actions = ui.key("root").child("frame").child("titlebar").child("titlebar-actions")
+    let button = rt_rect(w, actions.child("tb-status"))
     rt_click_center(ws, mut w, mut s, button)
     rt_present(mut w, mut sh, s)
-    let review = rt_rect(w, header.child("edit-status-1"))
+    let status_menu = ui.key("root").child("status-menu-overlay").child("status-menu-frame").child("status-menu")
+    let review = rt_rect(w, status_menu.child("status-opt-review"))
     rt_click_center(ws, mut w, mut s, review)
     assert s.board.error.is_empty()
     reopen_assert_loaded(s, "review")
     let persisted = cutfac.core.read_item_raw(ws, REOPEN_ACTIVE_ID)?
     reopen_assert_item_json(persisted, "review")?
 
-    // Quit immediately via Commands, with no refresh, timer or manual save.
+    // Quit immediately via the command palette, with no refresh, timer or manual save.
+    update_studio(ws, mut s, .Menu("palette"))
+    update_studio(ws, mut s, .PaletteQuery("quit"))
     rt_present(mut w, mut sh, s)
-    let commands = rt_rect(w, ui.key("root").child("header").child("header-actions").child("commands"))
-    rt_click_center(ws, mut w, mut s, commands)
-    rt_present(mut w, mut sh, s)
-    let quit = rt_rect(w, ui.key("root").child("body").child("stage").child("studio-panel").child("quit"))
+    let palette = ui.key("root").child("palette-overlay").child("palette-frame").child("palette")
+    let quit = rt_rect(w, palette.child("palette-scroll").child("palette-group-0").child("palette-item-0"))
     rt_click_center(ws, mut w, mut s, quit)
-    assert w.quit
+    assert s.quit_pending
+    reopen_assert_loaded(s, "review")
     remember_editor(mut s)
     persisted
 }

@@ -1,0 +1,180 @@
+namespace cutfac.ui
+
+/// One row the command palette can run. `item_ix` selects a workspace item; otherwise
+/// `code` names one of the fixed shell commands.
+pub struct PaletteEntry {
+    pub code: str = ""
+    pub group: str = ""
+    pub label: str = ""
+    pub shortcut: str = ""
+    pub trailing: str = ""
+    pub icon: str = ""
+    pub status: str = ""
+    pub item_ix: Option<u64> = .None
+}
+
+/// The id of the palette search field, shared by tests and the autofocus effect.
+pub fn shell_palette_input_id() -> ui.Id {
+    ui.key("root").child("palette-overlay").child("palette-frame").child("palette").child("palette-input-wrapper").child("palette-input-group").child("palette-input")
+}
+
+// ---------------------------------------------------------------------------
+// Board exports (Builder B owns the real ones; keep wrappers in one place so
+// the shell can switch to `cutfac.ui.board_visible_count` / `board_item_order`
+// as soon as they land).
+// ---------------------------------------------------------------------------
+
+pub fn shell_board_visible_count(s: StudioState) -> u64 {
+    cutfac.ui.board_visible_count(s)
+}
+
+pub fn shell_item_order(s: StudioState) -> Vec<u64> {
+    cutfac.ui.board_item_order(s)
+}
+
+/// Non-archived items in sidebar/gallery order.
+pub fn shell_progress_indices(s: StudioState) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for ix in shell_item_order(s) {
+        if ix < s.items.len() && s.items[ix].status != "archived" {
+            out.push(ix)
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Palette
+// ---------------------------------------------------------------------------
+
+priv fn pal_match(q: str, text: str) -> bool {
+    if q.is_empty() {
+        return true
+    }
+    std.text.ascii_lower_str(text).contains(q)
+}
+
+priv fn pal_cmd(
+    mut out: Vec<PaletteEntry>,
+    q: str,
+    group: str,
+    code: str,
+    label: str,
+    shortcut: str,
+    icon: str,
+) {
+    if pal_match(q, label) || pal_match(q, code) {
+        out.push(PaletteEntry {
+            code: code.clone()
+            group: group.clone()
+            label: label.clone()
+            shortcut: shortcut.clone()
+            icon: icon.clone()
+        })
+    }
+}
+
+/// True while the selected item is one of Cutfac's practice copies (created with
+/// `sample-…` ids and the official sample notes). The palette hides "Try a sample
+/// video" inside one, as the original does not offer a sample while trying a sample.
+priv fn pal_in_practice_copy(s: StudioState) -> bool {
+    if s.selected_id().starts_with("sample-") { return true }
+    match s.selected_doc {
+        .Some(doc) => doc.notes.starts_with("One of Cutfac's official practice samples."),
+        .None => false,
+    }
+}
+
+pub fn palette_entries(s: StudioState) -> Vec<PaletteEntry> {
+    let out: Vec<PaletteEntry> = []
+    let q = std.text.ascii_lower_str(s.palette_query.trim())
+    let actions = tr(s.ko, "Actions", "동작")
+    let goto = tr(s.ko, "Go to", "이동")
+    let videos = tr(s.ko, "Videos", "영상")
+    let more = tr(s.ko, "More", "더 보기")
+
+    pal_cmd(mut out, q, actions, "new", tr(s.ko, "New video", "새 영상"), "⌘N", "plus")
+    pal_cmd(mut out, q, actions, "sidebar", tr(s.ko, "Toggle sidebar", "사이드바 전환"), "⌘B", "panel-left")
+    pal_cmd(mut out, q, actions, "open", tr(s.ko, "Open workspace…", "작업공간 열기…"), "⌘O", "folder-open")
+
+    pal_cmd(mut out, q, goto, "videos", tr(s.ko, "Videos", "영상"), "⌘1", "clapperboard")
+    pal_cmd(mut out, q, goto, "brief", tr(s.ko, "Brief", "브리프"), "⌘2", "target")
+    pal_cmd(mut out, q, goto, "templates", tr(s.ko, "Templates", "템플릿"), "⌘3", "layout-template")
+    pal_cmd(mut out, q, goto, "settings", tr(s.ko, "Setup", "설정"), "⌘,", "plug-zap")
+
+    for ix in shell_item_order(s) {
+        if ix >= s.items.len() {
+            continue
+        }
+        let title = s.items[ix].title.clone()
+        let status_key = s.items[ix].status.clone()
+        let id = s.items[ix].id.clone()
+        let status = board_status_label(s.ko, status_key.clone())
+        if pal_match(q, title) || pal_match(q, status) || pal_match(q, id) {
+            out.push(PaletteEntry {
+                code: "video"
+                group: videos.clone()
+                label: title
+                trailing: status
+                status: status_key
+                item_ix: .Some(ix)
+            })
+        }
+    }
+
+    pal_cmd(mut out, q, more, "trust", tr(s.ko, "Review agent trust", "에이전트 신뢰 확인"), "", "circle-alert")
+    pal_cmd(mut out, q, more, "refresh", tr(s.ko, "Refresh workspace", "작업공간 새로고침"), "", "refresh-cw")
+    pal_cmd(mut out, q, more, "feedback", tr(s.ko, "Send feedback", "의견 보내기"), "", "message-square")
+    if platform_attached(s) && s.selected_doc.is_some() {
+        pal_cmd(mut out, q, more, "dictate", tr(s.ko, "Start dictation", "받아쓰기 시작"), "", "mic")
+    }
+    if platform_attached(s) && !pal_in_practice_copy(s) {
+        pal_cmd(mut out, q, more, "sample", tr(s.ko, "Try a sample video", "샘플 영상 체험하기"), "", "sparkles")
+    }
+    pal_cmd(mut out, q, more, "privacy", tr(s.ko, "Privacy & sharing", "개인정보 및 공유"), "", "lock")
+    pal_cmd(mut out, q, more, "quit", tr(s.ko, "Quit Cutfac", "Cutfac 종료"), "", "log-out")
+    out
+}
+
+pub fn palette_count(s: StudioState) -> u64 {
+    palette_entries(s).len()
+}
+
+pub fn palette_clamped(s: StudioState, count: u64) -> u64 {
+    if count == 0u64 {
+        return 0u64
+    }
+    if s.palette_index >= count {
+        count - 1u64
+    } else {
+        s.palette_index
+    }
+}
+
+pub fn palette_action_for(s: StudioState, ix: u64) -> Option<StudioMsg> {
+    let entries = palette_entries(s)
+    if ix >= entries.len() {
+        return .None
+    }
+    let e = entries[ix]
+    if e.item_ix is .Some(orig) {
+        return .Some(StudioMsg.Board(.OpenVideo(orig)))
+    }
+    match e.code {
+        "new" => .Some(StudioMsg.Menu("new"))
+        "sidebar" => .Some(StudioMsg.Menu("sidebar"))
+        "open" => .Some(StudioMsg.Menu("open"))
+        "videos" => .Some(StudioMsg.Navigate("videos"))
+        "brief" => .Some(StudioMsg.Navigate("brief"))
+        "templates" => .Some(StudioMsg.Navigate("templates"))
+        "settings" => .Some(StudioMsg.Navigate("settings"))
+        "trust" => .Some(StudioMsg.ReviewTrust)
+        "refresh" => .Some(StudioMsg.Refresh)
+        "feedback" => .Some(StudioMsg.Menu("feedback"))
+        "dictate" => .Some(StudioMsg.Menu("dictate"))
+        "sample" => .Some(cutfac.ui.platform_open_practice_msg())
+        "privacy" => .Some(cutfac.ui.platform_open_privacy_msg())
+        "quit" => .Some(StudioMsg.Quit)
+        _ => .None
+    }
+}

@@ -13,8 +13,11 @@ priv fn active_video(s: StudioState) -> bool {
 }
 
 priv fn active_gallery(s: StudioState) -> bool {
-    !s.platform.open && !s.commands_open && !s.reviewing_trust &&
-        s.active_tab == .Board && s.board.layout == "gallery"
+    // Covers stay resident while menus/palette/dialogs (including the platform
+    // dialogs, whose scrim covers the whole window) overlay the board and in the
+    // column (board) layout, where the same cache feeds each column card's preview.
+    s.active_tab == .Board &&
+        (s.board.layout == "gallery" || s.board.layout == "board")
 }
 
 priv fn studio_locale(s: StudioState) -> str { if s.ko { "ko" } else { "en" } }
@@ -66,8 +69,9 @@ fn studio_switch_workspace(profile: cutfac.desktop.Profile, target: str, profile
 priv fn studio_shell(s: StudioState, mut sh: ui.app.Shell<ui.app.Main, StudioMsg>) {
     let spec = ui.app.WindowSpec {
         kind: .Standard {
-            initial_size: ui.app.Size.new(1200.0, 780.0)
-            min: .Some(ui.app.Size.new(760.0, 520.0))
+            initial_size: ui.app.Size.new(1280.0, 860.0)
+            min: .Some(ui.app.Size.new(960.0, 640.0))
+            toolbar: .Unified { sidebar_w: 100000.0 }
             close: .Ask
         }
         capacity: 2048
@@ -245,8 +249,9 @@ fn studio_turn(
     mut before_switch: cutfac.desktop.Profile,
     mut tick: StudioTicks,
 ) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, ui.WindowHost, cutfac.desktop.DesktopHost } {
-    r.next(mut s, studio_shell, studio_draw, |mut st, move msg, mut _cmds| {
+    r.next(mut s, studio_shell, studio_draw, |mut st, move msg, mut cmds| {
         if !tick.quit && st.platform.switch_to.is_empty() {
+            let focus_now = msg is .PaletteFocus
             match move msg {
                 .PlayerTick => tick.player = true
                 .GalleryTick => tick.gallery = true
@@ -267,8 +272,39 @@ fn studio_turn(
                     }
                 }
             }
+            if st.palette_focus_pending && st.commands_open {
+                if focus_now {
+                    st.palette_focus_pending = false
+                    cmds.focus(cutfac.ui.shell_palette_input_id())
+                } else {
+                    cmds.after(std.time.millis(30), StudioMsg.PaletteFocus)
+                }
+            }
+            if st.quit_pending {
+                st.quit_pending = false
+                tick.quit = true
+            }
         }
     })
+}
+
+/// First-frame agent setup: auto-connect (one readiness probe per session, cached in
+/// `platform.agents`) and, when the restored page is Settings, a RefreshAgents that
+/// reuses that cache. Runs after the first frame so CLI probes never delay the window.
+pub fn studio_first_frame_init(ws: cutfac.core.Workspace, mut s: StudioState, restore_settings: bool)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, cutfac.desktop.DesktopHost } {
+    cutfac.ui.platform_auto_connect_agents(ws, mut s)
+    if restore_settings && s.active_tab == .Settings {
+        on_platform(ws, mut s, .RefreshAgents)
+    }
+}
+
+/// Exit-path save: commit dirty Details fields, then remember the editor for resume.
+/// Quit is never blocked: if the commit is refused (stale revision) D's banner and
+/// draft simply stay as they are and the session still exits.
+pub fn studio_exit_save(ws: cutfac.core.Workspace, mut s: StudioState) needs { std.sys.Fs, std.sys.Clock } {
+    cutfac.ui.chat_details_commit(ws, mut s)
+    remember_editor(mut s)
 }
 
 fn run_studio_session(
@@ -292,8 +328,12 @@ fn run_studio_session(
     defer cutfac.core.close_runner(ws, move runner)
     cutfac.core.configure_runner(mut runner, settings)
     let s = build_session_state(ws, profile)
+    // Agent detection for a restored Settings page runs after the first frame, next to
+    // auto-connect, so the window opens without waiting for CLI probes.
+    let restore_settings = s.active_tab == .Settings
     let r = ui.app.Runner.open<ui.app.Main, StudioMsg>()
     defer r.close()
+    register_ui_fonts(mut r)
     // A native menu or URL callback does not itself emit a scene message.
     r.set_idle_wait_ms(120)
     let attention = cutfac.desktop.Attention {}
@@ -302,6 +342,7 @@ fn run_studio_session(
     let last_runs = ""
     let menu_locale = ""
     let opened = false
+    let auto_connect_pending = true
     let last_size = ui.Size { w: 0.0, h: 0.0 }
     let placement_due = 0u64
     let result = SessionResult.Exit { code: 0 }
@@ -316,7 +357,16 @@ fn run_studio_session(
             try { cutfac.desktop.restore_window(profile)? } catch {
                 err => s.status_banner = describe_workspace_error(err)
             }
+            cutfac.desktop.align_traffic_lights()
             tick.refresh = true
+        }
+        // Desktop auto-connect runs once per session, right after the first frame (the probe
+        // spawns agent CLIs), so it never delays opening the window. The reload invalidates
+        // the scene for the next frame.
+        if auto_connect_pending && opened {
+            auto_connect_pending = false
+            studio_first_frame_init(ws, mut s, restore_settings)
+            r.invalidate(ui.app.MAIN)
         }
         if !alive { break }
         if !s.platform.switch_to.is_empty() {
@@ -362,6 +412,13 @@ fn run_studio_session(
                 studio_field_history(mut r, mut s, action == "redo")
             if !field_handled {
                 update_studio(ws, mut s, .Menu(action.clone()))
+                if s.palette_focus_pending {
+                    let _ = r.send(mut s, ui.app.MAIN, .RefreshTick, |mut st, move _m, mut cmds| {
+                        if st.palette_focus_pending && st.commands_open {
+                            cmds.after(std.time.millis(30), StudioMsg.PaletteFocus)
+                        }
+                    })
+                }
             }
             r.invalidate(ui.app.MAIN)
         }
@@ -430,6 +487,7 @@ fn run_studio_session(
             if info.w != last_size.w || info.h != last_size.h {
                 last_size = ui.Size { w: info.w, h: info.h }
                 placement_due = r.now_ns() + 500_000_000
+                cutfac.desktop.align_traffic_lights()
             }
             // WindowInfo reports size, not origin. Also sample on a slow tick
             // for moves between displays; remember_window skips equal frames.
@@ -441,7 +499,9 @@ fn run_studio_session(
             }
         }
     }
-    remember_editor(mut s)
+    // Save dirty Details fields when the session ends (quit, window close, workspace
+    // switch). Quit is never blocked: a refused/stale save leaves the panel state as is.
+    studio_exit_save(ws, mut s)
     let _ = r.with_window(ui.app.MAIN, |mut window| {
         close_player(mut s, mut window)
         close_gallery(mut s, mut window)

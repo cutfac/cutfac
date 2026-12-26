@@ -1,0 +1,1552 @@
+namespace cutfac.ui
+
+// ---------------------------------------------------------------------------
+// Shared shell chrome: title bar, sidebar, overlays. Page bodies are drawn by
+// draw_board / draw_edit / draw_chat / draw_story / draw_platform.
+// ---------------------------------------------------------------------------
+
+priv fn shell_rgb(rgb: u32, a: f32) -> ui.Color {
+    ui.Color.from_rgb(rgb, a)
+}
+
+priv fn shell_spacer_w(mut v: ui.View<StudioMsg>, key: str, w: f32) {
+    v.spacer(key, .Fixed { pt: w }, .Fixed { pt: 1.0 })
+}
+
+priv fn shell_spacer_h(mut v: ui.View<StudioMsg>, key: str, h: f32) {
+    v.spacer(key, .Fill, .Fixed { pt: h })
+}
+
+priv fn shell_h1(mut v: ui.View<StudioMsg>, key: str, text: str, weight: u16) {
+    th_text(mut v, key, text, 13.0, weight, th_fg())
+}
+
+/// Ellipsizes `text` to `max_w` using the host's measured text width.
+priv fn shell_ellipsize(mut v: ui.View<StudioMsg>, text: str, font: ui.Font, max_w: f32) -> str {
+    if text.is_empty() || max_w <= 0.0 {
+        return ""
+    }
+    if v.measure_text(text, font) <= max_w {
+        return text.clone()
+    }
+    let end = text.len()
+    while end > 0u64 {
+        let cut = text.floor_char_boundary(end)
+        let piece = text[0..cut].clone()
+        let candidate = "$piece…"
+        if v.measure_text(candidate, font) <= max_w {
+            return candidate
+        }
+        if cut == 0u64 {
+            break
+        }
+        end = cut - 1u64
+    }
+    "…"
+}
+
+priv fn shell_fit_text(
+    mut v: ui.View<StudioMsg>,
+    key: str,
+    text: str,
+    size: f32,
+    weight: u16,
+    color: ui.Color,
+    max_w: f32,
+) {
+    let font = th_font(size, weight)
+    let fitted = shell_ellipsize(mut v, text, font, max_w)
+    let st = v.style(ui.Style {
+        font
+        color: .Some(color)
+    })
+    v.text_box(key, fitted, .Fixed { pt: max_w }, .Hug, st)
+}
+
+priv fn shell_clear() -> ui.Color {
+    ui.Color.clear()
+}
+
+/// Outer 1pt ring for popovers/dialogs: the original's `ring-1 ring-foreground/10`
+/// is a box-shadow outside the popup, composited over whatever lies behind it.
+/// Drawing it as an outer wrapper filled with `th_glass` reproduces the encoded
+/// white@0.10 composite over vibrancy and over the content panel alike.
+priv fn shell_ring_style(mut v: ui.View<StudioMsg>, radius: f32) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(th_glass(0xFAFAFA, 0.10))
+        radius: radius + 1.0
+        pad: ui.Insets.all(1.0)
+        shadow_blur: 2.0
+        shadow_dy: 1.0
+        shadow_alpha: 0.10
+    })
+}
+
+priv fn shell_popover_style(mut v: ui.View<StudioMsg>, radius: f32, pad: ui.Insets) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(th_popover())
+        radius
+        pad
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Title bar
+// ---------------------------------------------------------------------------
+
+priv fn shell_editing_caption(s: StudioState) -> bool {
+    s.edit.caption_new || (s.edit.caption_scene >= 0 && s.edit.caption_ix >= 0)
+}
+
+// Builder C's editor exports, with the caption-edit gate kept local.
+priv fn shell_edit_can_undo(s: StudioState) -> bool {
+    cutfac.ui.edit_can_undo(s)
+}
+
+priv fn shell_edit_can_redo(s: StudioState) -> bool {
+    cutfac.ui.edit_can_redo(s)
+}
+
+priv fn shell_edit_export_msg(s: StudioState) -> Option<StudioMsg> {
+    if shell_editing_caption(s) {
+        return .None
+    }
+    cutfac.ui.edit_export_msg(s)
+}
+
+priv fn shell_edit_history_msg(s: StudioState) -> Option<StudioMsg> {
+    cutfac.ui.edit_history_msg(s)
+}
+
+/// A 28-high icon-only title-bar button whose icon sits at explicit pads inside
+/// the box (matching the dump's icon-only buttons with a hidden label).
+priv fn shell_icon_only_button(
+    mut v: ui.View<StudioMsg>,
+    key: str,
+    icon: str,
+    variant: ThVariant,
+    box_w: f32,
+    box_h: f32,
+    icon_pt: f32,
+    pad_left: f32,
+    pad_right: f32,
+    enabled: bool,
+    move msg: StudioMsg,
+) {
+    let base = th_vibrancy()
+    let ghost = variant is ThVariant.Ghost
+    // Disabled glass controls use colours precomposited over the vibrancy (the
+    // encoded half-strength composite); node opacity would lighten glyphs.
+    let bg = if ghost {
+        shell_clear()
+    } else if variant is ThVariant.Primary {
+        if enabled { th_brand() } else { th_over(base, 0xF3BA25, 0.5) }
+    } else if variant is ThVariant.Outline {
+        if enabled { th_glass(0xFAFAFA, 0.06) } else { th_over(base, 0xFAFAFA, 0.03) }
+    } else if variant is ThVariant.Secondary {
+        if enabled { th_muted() } else { th_over(base, 0x2A2A2A, 0.5) }
+    } else {
+        shell_clear()
+    }
+    let hover = if variant is ThVariant.Primary {
+        if enabled { th_brand_hover() } else { bg }
+    } else if variant is ThVariant.Outline {
+        if enabled { th_glass(0xFAFAFA, 0.10) } else { bg }
+    } else if variant is ThVariant.Secondary {
+        if enabled { th_secondary_hover() } else { bg }
+    } else if enabled {
+        th_glass(0x2A2A2A, 0.50)
+    } else {
+        shell_clear()
+    }
+    let ink = if !enabled {
+        th_glass_disabled_ink()
+    } else if variant is ThVariant.Primary {
+        th_brand_fg()
+    } else {
+        th_fg()
+    }
+    let id = v.scope_id().child(key)
+    let outer_st = v.style(ui.Style { focus_for: id })
+    // shadcn bg-clip-padding: fill inside the 1pt transparent border.
+    let fill_st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(hover)
+        inherit_hover: true
+        radius: 7.0
+    })
+    let content_st = v.style(ui.Style {
+        border_w: 1.0
+        border: .Some(shell_clear())
+        pad: ui.Insets { left: pad_left, top: 0.0, right: pad_right, bottom: 0.0 }
+    })
+    v.stack(key, ui.Box { w: .Fixed { pt: box_w }, h: .Fixed { pt: box_h }, gap: 0.0, style: outer_st }, |mut v| {
+        v.col("bg-layer", ui.Box { w: .Fill, h: .Fill, gap: 0.0, pad: ui.Insets.all(1.0) }, |mut v| {
+            v.rect("fill", ui.Box { w: .Fill, h: .Fill, style: fill_st })
+            v.decorative()
+        })
+        v.row("content", ui.Box { w: .Fill, h: .Fill, gap: 0.0, align: .Center, style: content_st }, |mut v| {
+            th_icon(mut v, "icon", icon, icon_pt, ink)
+        })
+    })
+    if enabled {
+        v.on_click(move msg)
+    }
+    v.describe(if enabled { 0u8 } else { ui.DISABLED }, icon)
+}
+
+/// A title-bar text button whose icon side uses the dump's 12pt padding (the
+/// Storyboard header's "Agent chat" / "Open in new window" pair).
+priv fn shell_sm_padded_button(
+    mut v: ui.View<StudioMsg>,
+    key: str,
+    label: str,
+    icon: str,
+    variant: ThVariant,
+    enabled: bool,
+    move msg: Option<StudioMsg>,
+) {
+    let base = th_vibrancy()
+    let outline = variant is ThVariant.Outline
+    let bg = if outline {
+        if enabled { th_glass(0xFAFAFA, 0.06) } else { th_over(base, 0xFAFAFA, 0.03) }
+    } else {
+        shell_clear()
+    }
+    let hover = if outline {
+        if enabled { th_glass(0xFAFAFA, 0.10) } else { bg }
+    } else if enabled {
+        th_glass(0x2A2A2A, 0.50)
+    } else {
+        shell_clear()
+    }
+    let ink = if enabled { th_fg() } else { th_glass_disabled_ink() }
+    let id = v.scope_id().child(key)
+    let outer_st = v.style(ui.Style { focus_for: id })
+    let fill_st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(hover)
+        inherit_hover: true
+        radius: 7.0
+    })
+    let content_st = v.style(ui.Style {
+        border_w: 1.0
+        border: .Some(shell_clear())
+        pad: ui.Insets { left: 13.0, top: 0.0, right: 13.0, bottom: 0.0 }
+    })
+    v.stack(key, ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, gap: 0.0, style: outer_st }, |mut v| {
+        v.col("bg-layer", ui.Box { w: .Fill, h: .Fill, gap: 0.0, pad: ui.Insets.all(1.0) }, |mut v| {
+            v.rect("fill", ui.Box { w: .Fill, h: .Fill, style: fill_st })
+            v.decorative()
+        })
+        v.row("content", ui.Box { w: .Hug, h: .Fill, gap: 4.0, align: .Center, style: content_st }, |mut v| {
+            th_icon(mut v, "icon", icon, 16.0, ink)
+            th_text(mut v, "label", label, 13.0, 500u16, ink)
+        })
+    })
+    if enabled {
+        match move msg {
+            .Some(m) => v.on_click(move m)
+            .None => ()
+        }
+    }
+    v.describe(if enabled { 0u8 } else { ui.DISABLED }, label)
+}
+
+priv fn shell_status_select(s: StudioState, mut v: ui.View<StudioMsg>) {
+    let status = match s.selected_summary() {
+        .Some(item) => item.status.clone(),
+        .None => "drafting"
+    }
+    let id = v.scope_id().child("tb-status")
+    let st = v.style(ui.Style {
+        bg: .Some(if s.status_dropdown_open { th_muted() } else { shell_clear() })
+        hover_bg: .Some(th_muted())
+        border_w: 1.0
+        border: .Some(shell_clear())
+        radius: 8.0
+        pad: ui.Insets { left: 13.0, top: 0.0, right: 9.0, bottom: 0.0 }
+        focus_for: id
+    })
+    v.row("tb-status", ui.Box { w: .Fixed { pt: 58.0 }, h: .Fixed { pt: 28.0 }, gap: 4.0, align: .Center, style: st }, |mut v| {
+        th_status_dot(mut v, "tb-status-dot", status.clone(), 16.0)
+        th_icon(mut v, "tb-status-chevron", "chevron-down", 16.0, th_muted_fg())
+    })
+    v.on_click(StudioMsg.Menu("status-menu"))
+    v.describe(ui.SELECTABLE, board_status_label(s.ko, status))
+}
+
+priv fn shell_editor_actions(s: StudioState, mut v: ui.View<StudioMsg>) {
+    let captioning = shell_editing_caption(s)
+    let can_undo = !captioning && shell_edit_can_undo(s)
+    let can_redo = !captioning && shell_edit_can_redo(s)
+    let history = if captioning { Option<StudioMsg>.None } else { shell_edit_history_msg(s) }
+    let history_on = !captioning && history is .Some(_)
+
+    if !captioning {
+        shell_icon_only_button(
+            mut v, "tb-canvas", "panels-top-left", .Ghost, 42.0, 28.0, 16.0, 13.0, 13.0,
+            true, StudioMsg.SetTab(2),
+        )
+        shell_spacer_w(mut v, "tb-gap-canvas", 8.0)
+    }
+    th_icon_button_glass(mut v, "tb-undo", "undo-2", .Ghost, 28.0, 16.0, false, can_undo, StudioMsg.Edit(.Undo))
+    shell_spacer_w(mut v, "tb-gap-undo", 4.0)
+    th_icon_button_glass(mut v, "tb-redo", "redo-2", .Ghost, 28.0, 16.0, false, can_redo, StudioMsg.Edit(.Redo))
+    shell_spacer_w(mut v, "tb-gap-redo", 4.0)
+    let history_msg = match history {
+        .Some(m) => m,
+        .None => StudioMsg.RefreshTick
+    }
+    th_icon_button_glass(mut v, "tb-history", "rotate-ccw-clock", .Ghost, 28.0, 16.0, false, history_on, history_msg)
+    shell_spacer_w(mut v, "tb-gap-history", 4.0)
+    th_icon_button_glass(mut v, "tb-keyboard", "keyboard", .Ghost, 28.0, 16.0, false, true, StudioMsg.Menu("shortcuts"))
+
+    if !captioning {
+        shell_spacer_w(mut v, "tb-gap-keyboard", 8.0)
+        let export_msg = shell_edit_export_msg(s)
+        let export_on = export_msg is .Some(_)
+        let do_export = match export_msg {
+            .Some(m) => m,
+            .None => StudioMsg.RefreshTick
+        }
+        shell_icon_only_button(
+            mut v, "tb-export", "download", .Outline, 38.0, 28.0, 16.0, 9.0, 13.0,
+            export_on, move do_export,
+        )
+    }
+    shell_spacer_w(mut v, "tb-gap-export", 8.0)
+    shell_status_select(s, mut v)
+}
+
+pub fn shell_draw_titlebar(
+    s: StudioState,
+    mut v: ui.View<StudioMsg>,
+    vw: f32,
+    vh: f32,
+    sidebar_visible: bool,
+) {
+    let sep_left: f32 = if sidebar_visible { 40.0 } else { 12.0 }
+    let sep_right: f32 = if sidebar_visible { 23.0 } else { 11.0 }
+    let bar_st = v.style(ui.Style {
+        pad: ui.Insets { left: 0.0, top: 0.0, right: 24.0, bottom: 0.0 }
+    })
+    v.row("titlebar", ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, gap: 0.0, align: .Center, style: bar_st }, |mut v| {
+        shell_spacer_w(mut v, "tl-traffic", 96.0)
+        th_icon_button_glass(mut v, "nav-back", "arrow-left", .Ghost, 28.0, 16.0, false, !s.previous_pages.is_empty(), StudioMsg.Menu("back"))
+        shell_spacer_w(mut v, "tl-gap-1", 2.0)
+        th_icon_button_glass(mut v, "nav-forward", "arrow-right", .Ghost, 28.0, 16.0, false, !s.next_pages.is_empty(), StudioMsg.Menu("forward"))
+        shell_spacer_w(mut v, "tl-gap-2", 2.0)
+        th_icon_button_glass(mut v, "nav-sidebar", "panel-left", .Ghost, 28.0, 16.0, false, true, StudioMsg.Menu("sidebar"))
+        shell_spacer_w(mut v, "tl-sep-left", sep_left)
+        let sep_st = v.style(ui.Style { bg: .Some(th_glass(0xFFFFFF, 0.08)) })
+        v.rect("titlebar-sep", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 16.0 }, style: sep_st })
+        v.decorative()
+        shell_spacer_w(mut v, "tl-sep-right", sep_right)
+
+        v.row("titlebar-lead", ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: .Center }, |mut v| {
+            shell_titlebar_lead(s, mut v)
+        })
+        v.row("titlebar-actions", ui.Box { w: .Hug, h: .Fill, gap: 0.0, align: .Center }, |mut v| {
+            shell_titlebar_actions(s, mut v, vw)
+        })
+    })
+}
+
+priv fn shell_titlebar_lead(s: StudioState, mut v: ui.View<StudioMsg>) {
+    if s.platform.open {
+        shell_h1(mut v, "title-settings", tr(s.ko, "Settings", "설정"), 600u16)
+        return
+    }
+    match s.active_tab {
+        .Board => {
+            if s.board.show_create {
+                th_button_glass(
+                    mut v, "tb-back-videos", tr(s.ko, "Videos", "영상"), "arrow-left",
+                    .Ghost, .Sm, false, true, StudioMsg.Board(.ToggleCreateForm),
+                )
+                shell_h1(mut v, "title-new-video", tr(s.ko, "New video", "새 영상"), 500u16)
+            } else {
+                shell_h1(mut v, "title-videos", tr(s.ko, "Videos", "영상"), 600u16)
+                let count = shell_board_visible_count(s)
+                let label = if count == 1u64 {
+                    tr(s.ko, "1 video", "영상 1개")
+                } else {
+                    tr(s.ko, "$count videos", "영상 $count개")
+                }
+                th_text(mut v, "title-count", label, 13.0, 400u16, th_muted_fg())
+            }
+        }
+        .Brief | .Learn => shell_h1(mut v, "title-brief", tr(s.ko, "Brief", "브리프"), 600u16)
+        .Formats => shell_h1(mut v, "title-templates", tr(s.ko, "Templates", "템플릿"), 600u16)
+        .Settings => shell_h1(mut v, "title-settings", tr(s.ko, "Settings", "설정"), 600u16)
+        .Editor | .Timeline | .Storyboard => {
+            th_button_glass(
+                mut v, "tb-back-videos", tr(s.ko, "Videos", "영상"), "arrow-left",
+                .Ghost, .Sm, false, true, StudioMsg.SetTab(0),
+            )
+            if !s.open_tabs.is_empty() {
+                v.row("titlebar-tabs", ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .Center }, |mut v| {
+                    for id in s.open_tabs {
+                        shell_video_tab(s, mut v, id)
+                    }
+                })
+            }
+        }
+    }
+}
+
+priv fn shell_titlebar_actions(s: StudioState, mut v: ui.View<StudioMsg>, vw: f32) {
+    let _ = vw
+    if s.platform.open {
+        return
+    }
+    match s.active_tab {
+        .Board => {
+            if s.board.show_create {
+                return
+            }
+            v.row("tb-view-toggle", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }, |mut v| {
+                th_toggle_glass(
+                    mut v, "tb-view-gallery", tr(s.ko, "Gallery", "갤러리"), "layout-grid",
+                    s.board.layout == "gallery", StudioMsg.Board(.SetLayout("gallery")),
+                )
+                th_toggle_glass(
+                    mut v, "tb-view-board", tr(s.ko, "Board", "보드"), "kanban",
+                    s.board.layout == "board", StudioMsg.Board(.SetLayout("board")),
+                )
+            })
+            shell_spacer_w(mut v, "tb-gap-view", 8.0)
+            th_toggle_glass(
+                mut v, "tb-archived", tr(s.ko, "Archived", "보관됨"), "archive",
+                s.board.show_archived, StudioMsg.Board(.ToggleArchived),
+            )
+            shell_spacer_w(mut v, "tb-gap-archived", 8.0)
+            th_button_glass(
+                mut v, "tb-new-video", tr(s.ko, "New video", "새 영상"), "plus",
+                .Primary, .Sm, false, true, StudioMsg.Menu("new"),
+            )
+        }
+        .Formats => {
+            th_button_glass(
+                mut v, "tb-add-link", tr(s.ko, "Add from link", "링크에서 추가"), "plus",
+                .Primary, .Sm, false, true, StudioMsg.Board(.ToggleCreateFormatForm),
+            )
+        }
+        .Editor | .Timeline => shell_editor_actions(s, mut v),
+        .Storyboard => {
+            th_button_glass(
+                mut v, "tb-agent-chat", tr(s.ko, "Agent chat", "에이전트 채팅"), "message-square",
+                .Ghost, .Sm, false, true, StudioMsg.SetTab(1),
+            )
+            shell_spacer_w(mut v, "tb-gap-agent", 4.0)
+            shell_sm_padded_button(
+                mut v, "tb-open-window", tr(s.ko, "Open in new window", "새 창에서 열기"),
+                "app-window", .Outline, false, Option<StudioMsg>.None,
+            )
+        }
+        _ => ()
+    }
+}
+
+priv fn shell_video_tab(s: StudioState, mut v: ui.View<StudioMsg>, id: str) {
+    let item_ix: Option<u64> = .None
+    let title = "Video"
+    let status = "drafting"
+    let i: u64 = 0u64
+    while i < s.items.len() {
+        if s.items[i].id == id {
+            item_ix = .Some(i)
+            title = s.items[i].title.clone()
+            status = s.items[i].status.clone()
+            break
+        }
+        i += 1u64
+    }
+    let _ = status
+    let active = id == s.selected_id()
+    let outer_bg = if active { th_muted() } else { th_glass(0x2A2A2A, 0.35) }
+    // Active tab bg is opaque, so its border is an opaque encoded composite; the
+    // inactive tab keeps glass alpha because its fill is translucent (tab border
+    // rings #FAFAFA@0.15 / #FFFFFF@0.08 over #2A2A2A and the vibrancy base).
+    let border = if active { th_over(th_muted(), 0xFAFAFA, 0.15) } else { th_glass(0xFFFFFF, 0.08) }
+    let ink = if active { th_fg() } else { th_muted_fg() }
+    let outer_st = v.style(ui.Style {
+        bg: .Some(outer_bg)
+        hover_bg: .Some(if active { th_muted() } else { th_glass(0x2A2A2A, 0.50) })
+        border_w: 1.0
+        border: .Some(border)
+        radius: 8.0
+        pad: ui.Insets { left: 11.0, top: 1.0, right: 5.0, bottom: 1.0 }
+        shadow_blur: if active { 2.0 } else { 0.0 }
+        shadow_dy: if active { 1.0 } else { 0.0 }
+        shadow_alpha: if active { 0.10 } else { 0.0 }
+    })
+    let key = "item-tab-${id}"
+    v.row(key, ui.Box { w: .Fixed { pt: 168.0 }, h: .Fixed { pt: 28.0 }, gap: 2.0, align: .Center, style: outer_st }, |mut v| {
+        let font = th_font(16.0, 400u16)
+        let fitted = shell_ellipsize(mut v, title.clone(), font, 132.0)
+        let title_st = v.style(ui.Style {
+            font
+            color: .Some(ink)
+        })
+        v.text_box("title", fitted, .Fixed { pt: 132.0 }, .Hug, title_st)
+        shell_tab_close(mut v, id)
+    })
+    if item_ix is .Some(ix) {
+        v.on_click(StudioMsg.SelectItem(ix))
+    }
+    v.describe(if active { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, title)
+}
+
+priv fn shell_tab_close(mut v: ui.View<StudioMsg>, id: str) {
+    let st = v.style(ui.Style {
+        bg: .Some(shell_clear())
+        hover_bg: .Some(th_glass(0xFAFAFA, 0.08))
+        radius: 5.0
+    })
+    v.row("close", ui.Box {
+        w: .Fixed { pt: 18.0 }, h: .Fixed { pt: 18.0 }, gap: 0.0, align: .Center, justify: .Center, style: st
+    }, |mut v| {
+        th_icon(mut v, "x", "x", 12.0, th_muted_fg())
+    })
+    v.on_click(StudioMsg.CloseTab(id.clone()))
+    v.describe(0u8, "Close tab")
+}
+
+// ---------------------------------------------------------------------------
+// Sidebar
+// ---------------------------------------------------------------------------
+
+priv fn shell_side_row_style(mut v: ui.View<StudioMsg>, id: ui.Id, selected: bool) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(if selected { th_glass(0xFFFFFF, 0.10) } else { shell_clear() })
+        hover_bg: .Some(th_glass(0xFFFFFF, 0.10))
+        border_w: 0.0
+        radius: 6.0
+        pad: ui.Insets { left: 10.0, top: 8.0, right: 12.0, bottom: 8.0 }
+        focus_for: id
+    })
+}
+
+priv fn shell_side_icon_row(
+    mut v: ui.View<StudioMsg>,
+    key: str,
+    icon: str,
+    label: str,
+    selected: bool,
+    move msg: StudioMsg,
+) {
+    let id = v.scope_id().child(key)
+    let st = shell_side_row_style(mut v, id, selected)
+    let weight: u16 = if selected { 500u16 } else { 400u16 }
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, gap: 8.0, align: .Center, style: st }, |mut v| {
+        th_icon(mut v, "icon", icon, 16.0, th_fg())
+        shell_fit_text(mut v, "label", label.clone(), 13.0, weight, th_fg(), 162.0)
+    })
+    v.on_click(move msg)
+    v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, label)
+}
+
+priv fn shell_side_item_row(
+    s: StudioState,
+    mut v: ui.View<StudioMsg>,
+    key: str,
+    orig: u64,
+    item_title: str,
+    item_status: str,
+    selected: bool,
+) {
+    let id = v.scope_id().child(key)
+    let st = shell_side_row_style(mut v, id, selected)
+    let weight: u16 = if selected { 500u16 } else { 400u16 }
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, gap: 8.0, align: .Center, style: st }, |mut v| {
+        th_status_dot(mut v, "dot", item_status.clone(), 16.0)
+        shell_fit_text(mut v, "label", item_title.clone(), 13.0, weight, th_fg(), 162.0)
+    })
+    v.on_click(StudioMsg.SelectItem(orig))
+    v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, item_title)
+}
+
+priv fn shell_brand_logo(mut v: ui.View<StudioMsg>) {
+    let tile_st = v.style(ui.Style {
+        radius: 7.0
+        gradient: .Some(ui.Gradient {
+            from: shell_rgb(0x332F2Bu32, 1.0)
+            to: shell_rgb(0x0E0D0Cu32, 1.0)
+            vertical: true
+        })
+    })
+    // #F6F4F1 at 38% over the tile's vertical gradient, precomposited per band.
+    let card1_st = v.style(ui.Style {
+        radius: 3.25
+        gradient: .Some(ui.Gradient {
+            from: shell_rgb(0x777572u32, 1.0)
+            to: shell_rgb(0x6F6D6Au32, 1.0)
+            vertical: true
+        })
+    })
+    let card2_st = v.style(ui.Style {
+        radius: 3.25
+        gradient: .Some(ui.Gradient {
+            from: shell_rgb(0xF4C022u32, 1.0)
+            to: shell_rgb(0xE3A90Fu32, 1.0)
+            vertical: true
+        })
+    })
+    let card3_st = v.style(ui.Style {
+        radius: 3.25
+        gradient: .Some(ui.Gradient {
+            from: shell_rgb(0xFFFEFBu32, 1.0)
+            to: shell_rgb(0xE6E1D8u32, 1.0)
+            vertical: true
+        })
+    })
+    v.stack("ws-logo", ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 }, style: tile_st }, |mut v| {
+        v.col("ws-card-wrap-1", ui.Box {
+            w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 },
+            pad: ui.Insets { left: 6.5, top: 4.0, right: 0.0, bottom: 0.0 }
+        }, |mut v| {
+            v.rect("ws-card-1", ui.Box { w: .Fixed { pt: 12.0 }, h: .Fixed { pt: 18.0 }, style: card1_st })
+        })
+        v.col("ws-card-wrap-2", ui.Box {
+            w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 },
+            pad: ui.Insets { left: 10.0, top: 7.0, right: 0.0, bottom: 0.0 }
+        }, |mut v| {
+            v.rect("ws-card-2", ui.Box { w: .Fixed { pt: 12.0 }, h: .Fixed { pt: 18.0 }, style: card2_st })
+        })
+        v.col("ws-card-wrap-3", ui.Box {
+            w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 },
+            pad: ui.Insets { left: 13.5, top: 10.0, right: 0.0, bottom: 0.0 }
+        }, |mut v| {
+            v.rect("ws-card-3", ui.Box { w: .Fixed { pt: 12.0 }, h: .Fixed { pt: 18.0 }, style: card3_st })
+        })
+    })
+    v.decorative()
+}
+
+priv fn shell_workspace_switcher(s: StudioState, mut v: ui.View<StudioMsg>) {
+    let id = v.scope_id().child("ws-switch")
+    let st = v.style(ui.Style {
+        bg: .Some(shell_clear())
+        hover_bg: .Some(th_glass(0xFFFFFF, 0.10))
+        radius: 6.0
+        pad: ui.Insets { left: 10.0, top: 8.0, right: 10.0, bottom: 8.0 }
+        focus_for: id
+    })
+    let name = if s.workspace_name.is_empty() { app_title() } else { s.workspace_name.clone() }
+    v.row("ws-switch", ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, gap: 8.0, align: .Center, style: st }, |mut v| {
+        shell_brand_logo(mut v)
+        v.col("ws-copy", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }, |mut v| {
+            shell_fit_text(mut v, "ws-name", name.clone(), 13.0, 600u16, th_fg(), 124.0)
+            shell_fit_text(mut v, "ws-app", "Cutfac", 12.0, 400u16, th_muted_fg(), 124.0)
+        })
+        th_icon(mut v, "ws-chevrons", "chevrons-up-down", 16.0, th_fg())
+    })
+    v.on_click(StudioMsg.Menu("workspace-menu"))
+    v.describe(ui.SELECTABLE, name)
+}
+
+priv fn shell_sel_listed(s: StudioState, progress: Vec<u64>, sel_id: str) -> bool {
+    let i = 0u64
+    while i < progress.len() {
+        let ix = progress[i]
+        if ix < s.items.len() && s.items[ix].id == sel_id {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn shell_draw_sidebar(s: StudioState, mut v: ui.View<StudioMsg>) {
+    let side_st = v.style(ui.Style {
+        pad: ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 8.0 }
+    })
+    let progress = shell_progress_indices(s)
+    let editing = s.active_tab.is_video_workspace() || s.active_tab == .Storyboard
+    let sel_id = s.selected_id()
+    let board_active = s.active_tab == .Board && !s.board.show_create
+    let board_lit = board_active || (editing && !sel_id.is_empty() && !shell_sel_listed(s, progress, sel_id))
+    let brief_active = s.active_tab == .Brief || s.active_tab == .Learn
+    let templates_active = s.active_tab == .Formats
+    let setup_active = s.active_tab == .Settings
+    let new_active = s.active_tab == .Board && s.board.show_create
+
+    v.col("sidebar", ui.Box { w: .Fixed { pt: 224.0 }, h: .Fill, gap: 0.0, style: side_st }, |mut v| {
+        shell_workspace_switcher(s, mut v)
+        shell_spacer_h(mut v, "side-gap-new", 2.0)
+        shell_side_icon_row(
+            mut v, "side-new", "plus", tr(s.ko, "New video", "새 영상"),
+            new_active, StudioMsg.Menu("new"),
+        )
+        shell_spacer_h(mut v, "side-gap-nav", 16.0)
+        shell_side_icon_row(
+            mut v, "side-videos", "clapperboard", tr(s.ko, "Videos", "영상"),
+            board_lit, StudioMsg.Navigate("videos"),
+        )
+        shell_spacer_h(mut v, "side-gap-1", 2.0)
+        shell_side_icon_row(
+            mut v, "side-brief", "target", tr(s.ko, "Brief", "브리프"),
+            brief_active, StudioMsg.Navigate("brief"),
+        )
+        shell_spacer_h(mut v, "side-gap-2", 2.0)
+        shell_side_icon_row(
+            mut v, "side-templates", "layout-template", tr(s.ko, "Templates", "템플릿"),
+            templates_active, StudioMsg.Navigate("templates"),
+        )
+        if !progress.is_empty() {
+            shell_spacer_h(mut v, "side-gap-progress", 24.0)
+            let label_row_st = v.style(ui.Style {
+                pad: ui.Insets { left: 12.0, top: 0.0, right: 12.0, bottom: 0.0 }
+            })
+            let label_st = v.style(ui.Style {
+                font: th_font(12.0, 500u16)
+                color: .Some(th_glass(0xFAFAFA, 0.70))
+            })
+            v.row("side-progress-label", ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, gap: 0.0, align: .Center, style: label_row_st }, |mut v| {
+                v.text("label", tr(s.ko, "In progress", "진행 중"), label_st)
+            })
+            let shown = if progress.len() > 6u64 { 6u64 } else { progress.len() }
+            let i = 0u64
+            while i < shown {
+                if i > 0u64 {
+                    v.spacer("side-gap-item-$i", .Fill, .Fixed { pt: 2.0 })
+                }
+                let orig = progress[i]
+                if orig < s.items.len() {
+                    let item = s.items[orig]
+                    let title = item.title.clone()
+                    let status = item.status.clone()
+                    let id = item.id.clone()
+                    let selected = editing && id == s.selected_id()
+                    shell_side_item_row(s, mut v, "side-item-$orig", orig, title, status, selected)
+                }
+                i += 1u64
+            }
+            shell_spacer_h(mut v, "side-gap-all", 2.0)
+            shell_side_icon_row(
+                mut v, "side-all", "arrow-right", tr(s.ko, "All videos", "모든 영상"),
+                false, StudioMsg.Navigate("videos"),
+            )
+        }
+        v.spacer("side-fill", .Fill, .Fill)
+        shell_side_icon_row(
+            mut v, "side-setup", "plug-zap", tr(s.ko, "Setup", "설정"),
+            setup_active, StudioMsg.Navigate("settings"),
+        )
+        shell_spacer_h(mut v, "side-gap-foot-1", 2.0)
+        let lang = if s.ko { "한국어" } else { "English" }
+        shell_side_icon_row(
+            mut v, "side-language", "languages", lang,
+            false, StudioMsg.Menu("language"),
+        )
+        shell_spacer_h(mut v, "side-gap-foot-2", 2.0)
+        shell_side_icon_row(
+            mut v, "side-feedback", "message-square", tr(s.ko, "Send feedback", "의견 보내기"),
+            false, StudioMsg.Menu("feedback"),
+        )
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Overlays
+// ---------------------------------------------------------------------------
+
+pub fn shell_draw_overlays(
+    s: StudioState,
+    mut v: ui.View<StudioMsg>,
+    vw: f32,
+    vh: f32,
+    panel_x: f32,
+    panel_w: f32,
+) {
+    if error_tone(s.status_banner) && !s.status_banner.is_empty() {
+        shell_draw_toast(s, mut v, vw, vh, panel_x, panel_w)
+    }
+    if s.workspace_menu_open {
+        shell_workspace_menu(s, mut v, vw, vh)
+    }
+    if s.language_menu_open {
+        shell_language_menu(s, mut v, vw, vh)
+    }
+    if s.status_dropdown_open {
+        shell_status_menu(s, mut v, vw, vh)
+    }
+    if s.shortcuts_open {
+        shell_shortcuts_dialog(s, mut v, vw, vh)
+    }
+    if s.reviewing_trust {
+        shell_trust_dialog(s, mut v, vw, vh)
+    }
+    if s.commands_open {
+        shell_palette(s, mut v, vw, vh)
+    }
+    // Desktop dialog overlays (send feedback, license, update, privacy, library) sit
+    // above every shell layer.
+    cutfac.ui.draw_platform_overlay(s, mut v, vw, vh)
+}
+
+priv fn shell_draw_toast(
+    s: StudioState,
+    mut v: ui.View<StudioMsg>,
+    vw: f32,
+    vh: f32,
+    panel_x: f32,
+    panel_w: f32,
+) {
+    let _ = vh
+    let toast_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: false
+        pad: ui.Insets {
+            left: panel_x
+            top: 0.0
+            right: vw - panel_x - panel_w
+            bottom: 24.0
+        }
+    })
+    let bg_st = v.style(ui.Style {
+        bg: .Some(th_popover())
+        border_w: 1.0
+        border: .Some(th_over(th_popover(), 0xFAFAFA, 0.10))
+        radius: 10.0
+        pad: ui.Insets { left: 12.0, top: 8.0, right: 12.0, bottom: 8.0 }
+        shadow_blur: 2.0
+        shadow_dy: 1.0
+        shadow_alpha: 0.10
+    })
+    let font = th_font(13.0, 400u16)
+    let text_st = v.style(ui.Style {
+        font
+        color: .Some(th_fg())
+    })
+    v.row("toast-layer", ui.Box {
+        w: .Fill, h: .Fill, gap: 0.0, align: .End, justify: .Center, style: toast_st
+    }, |mut v| {
+        let fitted = shell_ellipsize(mut v, s.status_banner.clone(), font, if panel_w > 120.0 { panel_w - 80.0 } else { 40.0 })
+        v.row("status-toast", ui.Box { w: .Hug, h: .Hug, gap: 0.0, align: .Center, style: bg_st }, |mut v| {
+            v.text("message", fitted, text_st)
+        })
+    })
+}
+
+priv fn shell_workspace_menu(s: StudioState, mut v: ui.View<StudioMsg>, vw: f32, vh: f32) {
+    let _ = (vw, vh)
+    let layer_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(shell_clear())
+        pad: ui.Insets { left: 7.0, top: 99.0, right: 0.0, bottom: 0.0 }
+    })
+    let ring_st = shell_ring_style(mut v, 8.0)
+    let pop_st = shell_popover_style(mut v, 8.0, ui.Insets.all(4.0))
+    v.col("workspace-menu-overlay", ui.Box {
+        w: .Fill, h: .Fill, gap: 0.0, align: .Start, justify: .Start, style: layer_st
+    }, |mut v| {
+        v.key(ui.KeyIn.Escape, ui.Mods {}, StudioMsg.ClosePanel)
+        v.on_click(StudioMsg.ClosePanel)
+        v.col("workspace-menu-frame", ui.Box { w: .Fixed { pt: 226.0 }, h: .Hug, gap: 0.0, style: ring_st }, |mut v| {
+            v.col("workspace-menu", ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: pop_st }, |mut v| {
+                let n = s.workspace_menu_entries.len()
+                if n > 0u64 {
+                    if n > 8u64 {
+                        // Cap the workspace list at eight rows; the rest scroll inside the popover
+                        // so the create/open rows stay reachable.
+                        v.scroll("ws-entries-scroll", ui.Box { w: .Fill, h: .Fixed { pt: 240.0 }, gap: 0.0 }, |mut v| {
+                            let i = 0u64
+                            while i < n {
+                                let entry = s.workspace_menu_entries[i].clone()
+                                let current = entry.path == s.workspace_root
+                                shell_menu_row_workspace(mut v, i, entry.name.clone(), current, entry.path.clone())
+                                i += 1u64
+                            }
+                        })
+                    } else {
+                        let i = 0u64
+                        while i < n {
+                            let entry = s.workspace_menu_entries[i].clone()
+                            let current = entry.path == s.workspace_root
+                            shell_menu_row_workspace(mut v, i, entry.name.clone(), current, entry.path.clone())
+                            i += 1u64
+                        }
+                    }
+                    let sep_st = v.style(ui.Style { bg: .Some(th_over(th_popover(), 0xFAFAFA, 0.04)) })
+                    v.col("ws-menu-sep-wrap", ui.Box {
+                        w: .Fill, h: .Fixed { pt: 9.0 }, gap: 0.0, align: .Center, justify: .Center
+                    }, |mut v| {
+                        let line_st = sep_st
+                        v.col("ws-menu-sep-inset", ui.Box {
+                            w: .Fill, h: .Fixed { pt: 1.0 }, gap: 0.0,
+                            pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 }
+                        }, |mut v| {
+                            v.rect("ws-menu-sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: line_st })
+                        })
+                    })
+                }
+                shell_menu_row_icon(
+                    mut v, "ws-new", "plus", tr(s.ko, "New workspace…", "새 작업공간…"),
+                    StudioMsg.Menu("open"),
+                )
+                shell_menu_row_icon(
+                    mut v, "ws-open", "folder-open", tr(s.ko, "Open a folder…", "폴더 열기…"),
+                    StudioMsg.Menu("open"),
+                )
+            })
+        })
+    })
+}
+
+priv fn shell_menu_row_style(mut v: ui.View<StudioMsg>, id: ui.Id) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(shell_clear())
+        hover_bg: .Some(th_muted())
+        radius: 6.0
+        pad: ui.Insets { left: 8.0, top: 6.0, right: 8.0, bottom: 6.0 }
+        focus_for: id
+    })
+}
+
+priv fn shell_menu_row_icon(
+    mut v: ui.View<StudioMsg>,
+    key: str,
+    icon: str,
+    label: str,
+    move msg: StudioMsg,
+) {
+    let id = v.scope_id().child(key)
+    let st = shell_menu_row_style(mut v, id)
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, gap: 8.0, align: .Center, style: st }, |mut v| {
+        th_icon(mut v, "icon", icon, 16.0, th_fg())
+        shell_fit_text(mut v, "label", label.clone(), 13.0, 400u16, th_fg(), 176.0)
+    })
+    v.on_click(move msg)
+    v.describe(ui.SELECTABLE, label)
+}
+
+priv fn shell_menu_row_workspace(
+    mut v: ui.View<StudioMsg>,
+    ix: u64,
+    name: str,
+    current: bool,
+    path: str,
+) {
+    let key = "ws-entry-$ix"
+    let id = v.scope_id().child(key)
+    let st = shell_menu_row_style(mut v, id)
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, gap: 8.0, align: .Center, style: st }, |mut v| {
+        if current {
+            th_icon(mut v, "check", "check", 16.0, th_fg())
+        } else {
+            v.spacer("check-pad", .Fixed { pt: 16.0 }, .Fixed { pt: 16.0 })
+        }
+        shell_fit_text(mut v, "label", name.clone(), 13.0, 400u16, th_fg(), 176.0)
+    })
+    if !current {
+        v.on_click(StudioMsg.Platform(.SelectWorkspace(ix)))
+    }
+    v.describe(if current { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "$name ($path)")
+}
+
+priv fn shell_language_menu(s: StudioState, mut v: ui.View<StudioMsg>, vw: f32, vh: f32) {
+    let _ = vw
+    // Anchored above the sidebar's language row (side=top, align=start, sideOffset 4).
+    // The footer is three bottom-aligned rows (SPEC: Setup 692, English 726, Feedback 760)
+    // with 8pt bottom padding and 2pt gaps.
+    let row_top = vh - 8.0 - 32.0 - 2.0 - 32.0
+    let top_raw = row_top - 4.0 - 68.0
+    let top = if top_raw < 8.0 { 8.0 } else { top_raw }
+    let layer_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(shell_clear())
+        pad: ui.Insets { left: 7.0, top: top - 1.0, right: 0.0, bottom: 0.0 }
+    })
+    let ring_st = shell_ring_style(mut v, 8.0)
+    let pop_st = shell_popover_style(mut v, 8.0, ui.Insets.all(4.0))
+    v.col("language-menu-overlay", ui.Box {
+        w: .Fill, h: .Fill, gap: 0.0, align: .Start, justify: .Start, style: layer_st
+    }, |mut v| {
+        v.key(ui.KeyIn.Escape, ui.Mods {}, StudioMsg.ClosePanel)
+        v.on_click(StudioMsg.ClosePanel)
+        v.col("language-menu-frame", ui.Box { w: .Fixed { pt: 210.0 }, h: .Hug, gap: 0.0, style: ring_st }, |mut v| {
+            v.col("language-menu", ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: pop_st }, |mut v| {
+                shell_language_row(mut v, "lang-en", "English", !s.ko, false)
+                shell_language_row(mut v, "lang-ko", "한국어", s.ko, true)
+            })
+        })
+    })
+}
+
+priv fn shell_language_row(
+    mut v: ui.View<StudioMsg>,
+    key: str,
+    label: str,
+    selected: bool,
+    move ko: bool,
+) {
+    let id = v.scope_id().child(key)
+    // DropdownMenuRadioItem: py-1.5 pl-2 pr-8 gap-2; the indicator sits at right-2.
+    // The current locale is marked by the check only, not a background fill.
+    let st = v.style(ui.Style {
+        bg: .Some(shell_clear())
+        hover_bg: .Some(th_muted())
+        radius: 6.0
+        pad: ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 0.0 }
+        focus_for: id
+    })
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, gap: 8.0, align: .Center, style: st }, |mut v| {
+        let font = th_font(13.0, 400u16)
+        let fitted = shell_ellipsize(mut v, label.clone(), font, 160.0)
+        let label_st = v.style(ui.Style {
+            font
+            color: .Some(th_fg())
+        })
+        v.text_box("label", fitted, .Fill, .Hug, label_st)
+        if selected {
+            th_icon(mut v, "check", "check", 16.0, th_fg())
+        } else {
+            v.spacer("check-pad", .Fixed { pt: 16.0 }, .Fixed { pt: 16.0 })
+        }
+    })
+    v.on_click(StudioMsg.Board(.SetLocale(move ko)))
+    v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, label)
+}
+
+priv fn shell_status_menu(s: StudioState, mut v: ui.View<StudioMsg>, vw: f32, vh: f32) {
+    let _ = vh
+    // SelectContent under the status trigger (side=bottom, sideOffset 4): the popup
+    // is min 144 wide and shifts to keep 5pt off the window's right edge. Rows have
+    // no container padding, so the highlighted row spans the whole popup width.
+    let frame_x = vw - 150.0
+    let layer_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(shell_clear())
+        pad: ui.Insets { left: frame_x, top: 41.0, right: 0.0, bottom: 0.0 }
+    })
+    let ring_st = shell_ring_style(mut v, 8.0)
+    let pop_st = shell_popover_style(mut v, 8.0, ui.Insets.all(0.0))
+    let id = s.selected_id()
+    let current = match s.selected_summary() {
+        .Some(item) => item.status.clone()
+        .None => "drafting"
+    }
+    v.col("status-menu-overlay", ui.Box {
+        w: .Fill, h: .Fill, gap: 0.0, align: .Start, justify: .Start, style: layer_st
+    }, |mut v| {
+        v.key(ui.KeyIn.Escape, ui.Mods {}, StudioMsg.ClosePanel)
+        v.on_click(StudioMsg.ClosePanel)
+        v.col("status-menu-frame", ui.Box { w: .Fixed { pt: 146.0 }, h: .Hug, gap: 0.0, style: ring_st }, |mut v| {
+            v.col("status-menu", ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: pop_st }, |mut v| {
+                let ix = 0u64
+                while ix < 4u64 {
+                    let status = board_status_at(ix)
+                    shell_status_row(mut v, status, current == status, id.clone(), s.ko)
+                    ix += 1u64
+                }
+            })
+        })
+    })
+}
+
+priv fn shell_status_row(mut v: ui.View<StudioMsg>, status: str, selected: bool, item_id: str, ko: bool) {
+    let key = "status-opt-${status}"
+    let id = v.scope_id().child(key)
+    // SelectItem: min-h-7 py-1.5 pl-2 pr-8, text only (no dot), check at right-2.
+    let st = v.style(ui.Style {
+        bg: .Some(if selected { th_muted() } else { shell_clear() })
+        hover_bg: .Some(th_muted())
+        radius: 6.0
+        pad: ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 0.0 }
+        focus_for: id
+    })
+    let label = board_status_label(ko, status.clone())
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, gap: 8.0, align: .Center, style: st }, |mut v| {
+        let font = th_font(13.0, 400u16)
+        let fitted = shell_ellipsize(mut v, label.clone(), font, 104.0)
+        let label_st = v.style(ui.Style {
+            font
+            color: .Some(th_fg())
+        })
+        v.text_box("label", fitted, .Fill, .Hug, label_st)
+        if selected {
+            th_icon(mut v, "check", "check", 16.0, th_fg())
+        } else {
+            v.spacer("check-pad", .Fixed { pt: 16.0 }, .Fixed { pt: 16.0 })
+        }
+    })
+    v.on_click(StudioMsg.Board(.SetStatus(item_id.clone(), status.clone())))
+    v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, label)
+}
+
+priv fn shell_wrap_lines(mut v: ui.View<StudioMsg>, text: str, font: ui.Font, max_w: f32) -> Vec<str> {
+    let lines: Vec<str> = []
+    let words = text.split(" ")
+    let cur = ""
+    let wi = 0u64
+    while wi < words.len() {
+        let word = words[wi].clone()
+        if !word.is_empty() {
+            let candidate = if cur.is_empty() { word.clone() } else { "$cur $word" }
+            if cur.is_empty() || v.measure_text(candidate.clone(), font) <= max_w {
+                cur = candidate
+            } else {
+                lines.push(cur.clone())
+                cur = word.clone()
+            }
+        }
+        wi += 1u64
+    }
+    if !cur.is_empty() { lines.push(cur.clone()) }
+    lines
+}
+
+/// Kbd chip: h-5 (20pt), rounded-lg (6pt), bg-muted, px-1, min-w-5, 12px/500 muted text.
+priv fn shell_kbd_chip(mut v: ui.View<StudioMsg>, key: str, label: str) {
+    let single = label == "←" || label == "→" || label == "M" || label == "I" || label == "O" ||
+        label == "L" || label == "B" || label == "?"
+    let st = v.style(ui.Style {
+        bg: .Some(th_muted())
+        radius: 6.0
+        pad: ui.Insets { left: 4.0, top: 0.0, right: 4.0, bottom: 0.0 }
+    })
+    if single {
+        v.row(key, ui.Box { w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 20.0 }, gap: 0.0, align: .Center, justify: .Center, style: st }, |mut v| {
+            th_text(mut v, "text", label.clone(), 12.0, 500u16, th_muted_fg())
+        })
+    } else {
+        v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 20.0 }, gap: 0.0, align: .Center, justify: .Center, style: st }, |mut v| {
+            th_text(mut v, "text", label.clone(), 12.0, 500u16, th_muted_fg())
+        })
+    }
+}
+
+/// Section heading: text-xs/500 muted-foreground, 16pt line.
+priv fn shell_sc_header(mut v: ui.View<StudioMsg>, key: str, label: str) {
+    let st = v.style(ui.Style {
+        font: th_font(12.0, 500u16)
+        color: .Some(th_muted_fg())
+    })
+    v.text_box(key, label, .Fill, .Fixed { pt: 16.0 }, st)
+}
+
+/// One shortcut row: justify-between gap-4 py-1, 13pt text, key chips flush right.
+priv fn shell_sc_row(mut v: ui.View<StudioMsg>, key: str, label: str, k1: str, k2: str) {
+    v.row(key, ui.Box {
+        w: .Fixed { pt: 292.0 }, h: .Fixed { pt: 28.0 }, gap: 16.0, align: .Center, justify: .SpaceBetween
+    }, |mut v| {
+        th_text(mut v, "label", label.clone(), 13.0, 400u16, th_fg())
+        v.row("keys", ui.Box { w: .Hug, h: .Fixed { pt: 20.0 }, gap: 4.0, align: .Center }, |mut v| {
+            shell_kbd_chip(mut v, "k0", k1)
+            if !k2.is_empty() {
+                shell_kbd_chip(mut v, "k1", k2)
+            }
+        })
+    })
+}
+
+/// A row whose label wraps in the 292pt column (keeps the 18pt line pitch).
+priv fn shell_sc_wrap_row(mut v: ui.View<StudioMsg>, key: str, label: str, k1: str) {
+    let font = th_font(13.0, 400u16)
+    let lines = shell_wrap_lines(mut v, label.clone(), font, 256.0)
+    let n = lines.len()
+    if n <= 1u64 {
+        shell_sc_row(mut v, key, label, k1, "")
+        return
+    }
+    let h = 8.0 + 18.0 * n.to_f32()
+    let line_st = v.style(ui.Style {
+        font
+        color: .Some(th_fg())
+    })
+    v.row(key, ui.Box {
+        w: .Fixed { pt: 292.0 }, h: .Fixed { pt: h }, gap: 16.0, align: .Center, justify: .SpaceBetween
+    }, |mut v| {
+        v.col("lines", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }, |mut v| {
+            let i = 0u64
+            while i < n {
+                v.text_box("line-$i", lines[i].clone(), .Fill, .Fixed { pt: 18.0 }, line_st)
+                i += 1u64
+            }
+        })
+        v.row("keys", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }, |mut v| {
+            shell_kbd_chip(mut v, "k0", k1)
+        })
+    })
+}
+
+priv fn shell_shortcuts_dialog(s: StudioState, mut v: ui.View<StudioMsg>, vw: f32, vh: f32) {
+    let _ = (vw, vh)
+    let veil_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(th_glass(0x000000u32, 0.40))
+        pad: ui.Insets.all(8.0)
+    })
+    let ring_st = v.style(ui.Style {
+        bg: .Some(th_glass(0xFAFAFA, 0.10))
+        radius: 11.0
+        pad: ui.Insets.all(1.0)
+        shadow_blur: 2.0
+        shadow_dy: 1.0
+        shadow_alpha: 0.10
+    })
+    let dlg_st = v.style(ui.Style {
+        bg: .Some(th_popover())
+        radius: 10.0
+    })
+    let title_st = v.style(ui.Style {
+        font: th_font(16.0, 500u16)
+        color: .Some(th_fg())
+    })
+    let desc_st = v.style(ui.Style {
+        font: th_font(13.0, 400u16)
+        color: .Some(th_muted_fg())
+    })
+    let rule_st = v.style(ui.Style { bg: .Some(th_over(th_popover(), 0xFFFFFF, 0.08)) })
+    let section_w: f32 = 292.0
+    v.col("shortcuts-overlay", ui.Box {
+        w: .Fill, h: .Fill, gap: 0.0, align: .Center, justify: .Center, style: veil_st
+    }, |mut v| {
+        v.key(ui.KeyIn.Escape, ui.Mods {}, StudioMsg.ClosePanel)
+        v.on_click(StudioMsg.ClosePanel)
+        v.col("shortcuts-frame", ui.Box { w: .Fixed { pt: 674.0 }, h: .Hug, gap: 0.0, style: ring_st }, |mut v| {
+            // DialogContent: max-w-2xl (672), rounded-10, p-6, gap-6, fixed height 657
+            // from header 40 + gap 24 + grid 545 + padding 48.
+            v.stack("shortcuts-dialog", ui.Box { w: .Fixed { pt: 672.0 }, h: .Fixed { pt: 657.0 }, gap: 0.0 }, |mut v| {
+                v.col("shortcuts-body", ui.Box {
+                    w: .Fill, h: .Fill, gap: 24.0, pad: ui.Insets.all(24.0), style: dlg_st
+                }, |mut v| {
+                    v.col("shortcuts-header", ui.Box { w: .Fill, h: .Fixed { pt: 40.0 }, gap: 5.0 }, |mut v| {
+                        // 16pt line height; the extra point lets the descender show like CSS leading-none.
+                        v.text_box("shortcuts-title", tr(s.ko, "Keyboard shortcuts", "키보드 단축키"), .Fill, .Fixed { pt: 17.0 }, title_st)
+                        v.text_box("shortcuts-desc", tr(s.ko, "Single keys work whenever you are not typing in a field.", "한 글자 단축키는 입력란에 타이핑하지 않을 때 동작해요."), .Fill, .Fixed { pt: 18.0 }, desc_st)
+                    })
+                    v.col("shortcuts-grid", ui.Box { w: .Fill, h: .Fixed { pt: 545.0 }, gap: 20.0 }, |mut v| {
+                        // Row 1: Playback | Selection (six 28pt rows each: 16 + 4 + 168 = 188).
+                        v.row("shortcuts-row-1", ui.Box { w: .Fill, h: .Fixed { pt: 188.0 }, gap: 40.0, align: .Start }, |mut v| {
+                            v.col("shortcuts-playback", ui.Box { w: .Fixed { pt: section_w }, h: .Fixed { pt: 188.0 }, gap: 0.0 }, |mut v| {
+                                shell_sc_header(mut v, "head", tr(s.ko, "Playback", "재생"))
+shell_spacer_h(mut v, "head-gap", 4.0)
+                                shell_sc_row(mut v, "sc-play", tr(s.ko, "Play or pause", "재생 또는 일시정지"), "Space", "")
+                                shell_sc_row(mut v, "sc-step", tr(s.ko, "Step one frame", "1프레임 이동"), "←", "→")
+                                shell_sc_row(mut v, "sc-step-long", tr(s.ko, "Step ten frames", "10프레임 이동"), "⇧←", "⇧→")
+                                shell_sc_row(mut v, "sc-mute", tr(s.ko, "Mute or unmute", "소리 끄기 또는 켜기"), "M", "")
+                                shell_sc_row(mut v, "sc-start", tr(s.ko, "Go to the start", "맨 앞으로"), "Home", "")
+                                shell_sc_row(mut v, "sc-end", tr(s.ko, "Go to the end", "맨 끝으로"), "End", "")
+                            })
+                            v.col("shortcuts-selection", ui.Box { w: .Fixed { pt: section_w }, h: .Fixed { pt: 188.0 }, gap: 0.0 }, |mut v| {
+                                shell_sc_header(mut v, "head", tr(s.ko, "Selection", "선택"))
+shell_spacer_h(mut v, "head-gap", 4.0)
+                                shell_sc_row(mut v, "sc-in", tr(s.ko, "Start the selection at the playhead", "재생 위치를 선택 시작점으로"), "I", "")
+                                shell_sc_row(mut v, "sc-out", tr(s.ko, "End the selection at the playhead", "재생 위치를 선택 끝점으로"), "O", "")
+                                shell_sc_row(mut v, "sc-to-in", tr(s.ko, "Go to the selection's start", "선택 구간 시작으로"), "⇧I", "")
+                                shell_sc_row(mut v, "sc-to-out", tr(s.ko, "Go to the selection's end", "선택 구간 끝으로"), "⇧O", "")
+                                shell_sc_row(mut v, "sc-loop", tr(s.ko, "Loop the selection", "선택 구간 반복"), "L", "")
+                                shell_sc_row(mut v, "sc-clear", tr(s.ko, "Clear the selection", "선택 해제"), "Esc", "")
+                            })
+                        })
+                        // Row 2: Storyboard (one wrapped row, 64) | Changes (two rows, 76).
+                        v.row("shortcuts-row-2", ui.Box { w: .Fill, h: .Fixed { pt: 76.0 }, gap: 40.0, align: .Start }, |mut v| {
+                            v.col("shortcuts-storyboard", ui.Box { w: .Fixed { pt: section_w }, h: .Hug, gap: 0.0 }, |mut v| {
+                                shell_sc_header(mut v, "head", tr(s.ko, "Storyboard", "콘티"))
+shell_spacer_h(mut v, "head-gap", 4.0)
+                                shell_sc_wrap_row(
+                                    mut v, "sc-compare",
+                                    tr(s.ko, "Compare the storyboard cut under the playhead", "재생 위치의 콘티 컷을 시안과 비교"),
+                                    "B",
+                                )
+                            })
+                            v.col("shortcuts-changes", ui.Box { w: .Fixed { pt: section_w }, h: .Fixed { pt: 76.0 }, gap: 0.0 }, |mut v| {
+                                shell_sc_header(mut v, "head", tr(s.ko, "Changes", "변경"))
+shell_spacer_h(mut v, "head-gap", 4.0)
+                                shell_sc_row(mut v, "sc-undo", tr(s.ko, "Undo the last change", "마지막 변경 실행 취소"), "⌘Z", "")
+                                shell_sc_row(mut v, "sc-redo", tr(s.ko, "Redo", "다시 실행"), "⇧⌘Z", "")
+                            })
+                        })
+                        // Row 3: Request (six rows, 188) | Tabs (three rows, 104).
+                        v.row("shortcuts-row-3", ui.Box { w: .Fill, h: .Fixed { pt: 188.0 }, gap: 40.0, align: .Start }, |mut v| {
+                            v.col("shortcuts-request", ui.Box { w: .Fixed { pt: section_w }, h: .Fixed { pt: 188.0 }, gap: 0.0 }, |mut v| {
+                                shell_sc_header(mut v, "head", tr(s.ko, "Request", "요청"))
+shell_spacer_h(mut v, "head-gap", 4.0)
+                                shell_sc_row(mut v, "sc-dictate", tr(s.ko, "Start or finish dictation in a text box", "입력창에서 녹음 시작 또는 완료"), "⌃⇧M", "")
+                                shell_sc_row(mut v, "sc-steer", tr(s.ko, "Send now or steer the current task", "현재 작업에 바로 전달"), "Enter", "")
+                                shell_sc_row(mut v, "sc-queue", tr(s.ko, "Queue for after the current task", "현재 작업이 끝나면 보내기"), "⌘Enter", "")
+                                shell_sc_row(mut v, "sc-accept", tr(s.ko, "Use suggested prompt", "추천 문구 입력"), "Tab", "")
+                                shell_sc_row(mut v, "sc-dismiss", tr(s.ko, "Dismiss suggestion", "추천 문구 숨기기"), "Esc", "")
+                                shell_sc_row(mut v, "sc-newline", tr(s.ko, "New line", "줄바꿈"), "⇧Enter", "")
+                            })
+                            v.col("shortcuts-tabs", ui.Box { w: .Fixed { pt: section_w }, h: .Hug, gap: 0.0 }, |mut v| {
+                                shell_sc_header(mut v, "head", tr(s.ko, "Tabs", "탭"))
+shell_spacer_h(mut v, "head-gap", 4.0)
+                                shell_sc_row(mut v, "sc-next-tab", tr(s.ko, "Next tab", "다음 탭"), "⌃Tab", "")
+                                shell_sc_row(mut v, "sc-prev-tab", tr(s.ko, "Previous tab", "이전 탭"), "⌃⇧Tab", "")
+                                shell_sc_row(mut v, "sc-nth-tab", tr(s.ko, "Tab 1–8", "1–8번째 탭"), "⌃1–8", "")
+                            })
+                        })
+                        // Footer: border-t pt-3 over the full grid width, help text + ? chip.
+                        v.col("shortcuts-footer", ui.Box { w: .Fill, h: .Fixed { pt: 33.0 }, gap: 0.0 }, |mut v| {
+                            v.rect("shortcuts-footer-rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st })
+                            v.row("shortcuts-footer-row", ui.Box {
+                                w: .Fill, h: .Fixed { pt: 32.0 }, gap: 16.0, align: .Start, justify: .SpaceBetween,
+                                pad: ui.Insets { left: 0.0, top: 12.0, right: 0.0, bottom: 0.0 }
+                            }, |mut v| {
+                                th_text(mut v, "shortcuts-help", tr(s.ko, "Show these shortcuts", "단축키 보기"), 13.0, 400u16, th_muted_fg())
+                                shell_kbd_chip(mut v, "shortcuts-help-key", "?")
+                            })
+                        })
+                    })
+                })
+                // DialogPrimitive.Close: absolute top-4 right-4, icon-sm ghost on bg-secondary.
+                v.col("shortcuts-close-layer", ui.Box {
+                    w: .Fixed { pt: 672.0 }, h: .Fixed { pt: 44.0 }, gap: 0.0, align: .End, justify: .Start,
+                    pad: ui.Insets { left: 0.0, top: 16.0, right: 16.0, bottom: 0.0 }
+                }, |mut v| {
+                    let close_id = v.scope_id().child("shortcuts-close")
+                    let close_st = v.style(ui.Style {
+                        // Button ghost + bg-secondary in the dump: #2A2A2A@0.50 over the dialog.
+                        bg: .Some(th_over(th_popover(), 0x2A2A2A, 0.50))
+                        hover_bg: .Some(th_over(th_popover(), 0x2A2A2A, 0.70))
+                        border_w: 1.0
+                        border: .Some(th_popover())
+                        hover_border: .Some(th_popover())
+                        pressed_border: .Some(th_popover())
+                        radius: 8.0
+                        focus_for: close_id
+                    })
+                    v.row("shortcuts-close", ui.Box {
+                        w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 }, gap: 0.0, align: .Center, justify: .Center, style: close_st
+                    }, |mut v| {
+                        th_icon(mut v, "icon", "x", 16.0, th_fg())
+                    })
+                    v.on_click(StudioMsg.ClosePanel)
+                    v.describe(0u8, tr(s.ko, "Close", "닫기"))
+                })
+            })
+        })
+    })
+}
+
+priv fn shell_trust_dialog(s: StudioState, mut v: ui.View<StudioMsg>, vw: f32, vh: f32) {
+    let _ = vh
+    let veil_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(th_glass(0x000000u32, 0.40))
+        pad: ui.Insets { left: 20.0, top: 20.0, right: 20.0, bottom: 20.0 }
+    })
+    let dialog_w = if vw - 40.0 < 520.0 { vw - 40.0 } else { 520.0 }
+    let dlg_st = v.style(ui.Style {
+        bg: .Some(th_popover())
+        border_w: 1.0
+        border: .Some(th_over(th_popover(), 0xFAFAFA, 0.10))
+        radius: 12.0
+        pad: ui.Insets.all(20.0)
+        shadow_blur: 2.0
+        shadow_dy: 1.0
+        shadow_alpha: 0.10
+    })
+    v.col("trust-overlay", ui.Box {
+        w: .Fill, h: .Fill, gap: 0.0, align: .Center, justify: .Center, style: veil_st
+    }, |mut v| {
+        v.key(ui.KeyIn.Escape, ui.Mods {}, StudioMsg.ClosePanel)
+        v.col("trust-dialog", ui.Box { w: .Fixed { pt: dialog_w }, h: .Hug, gap: 12.0, style: dlg_st }, |mut v| {
+            v.row("trust-head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+                th_text(mut v, "trust-title", tr(s.ko, "Agent trust", "에이전트 신뢰"), 16.0, 500u16, th_fg())
+                th_button_on(mut v, "close", tr(s.ko, "Close", "닫기"), "", .Ghost, .Sm, false, true, StudioMsg.ClosePanel, th_popover())
+            })
+            th_text(mut v, "workspace", s.workspace_root.clone(), 13.0, 400u16, th_muted_fg())
+            if s.trust is .Some(status) {
+                if status.needed {
+                    th_text(
+                        mut v, "risk",
+                        tr(s.ko,
+                            "Claude Code can run commands from this workspace. Review these files before trusting their settings.",
+                            "Claude Code는 이 작업공간의 명령을 실행할 수 있습니다. 설정을 신뢰하기 전에 다음 파일을 확인하세요."),
+                        13.0, 400u16, th_fg(),
+                    )
+                    let i = 0u64
+                    while i < status.items.len() {
+                        th_text(mut v, "risk-$i", status.items[i].clone(), 13.0, 400u16, th_muted_fg())
+                        i += 1u64
+                    }
+                    v.row("trust-actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .End }, |mut v| {
+                        th_button_on(
+                            mut v, "check", tr(s.ko, "Check again", "다시 확인"), "",
+                            .Secondary, .Sm, false, true, StudioMsg.ReviewTrust, th_popover(),
+                        )
+                        th_button_on(
+                            mut v, "grant", tr(s.ko, "Trust these settings", "이 설정 신뢰"), "",
+                            .Primary, .Sm, false, true, StudioMsg.TrustSettings(status.fingerprint.clone()), th_popover(),
+                        )
+                    })
+                } else {
+                    th_text(mut v, "clear", tr(s.ko, "No settings need approval.", "승인이 필요한 설정이 없습니다."), 13.0, 400u16, th_fg())
+                    v.row("trust-actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .End }, |mut v| {
+                        th_button_on(
+                            mut v, "check", tr(s.ko, "Check again", "다시 확인"), "",
+                            .Secondary, .Sm, false, true, StudioMsg.ReviewTrust, th_popover(),
+                        )
+                    })
+                }
+            } else {
+                th_text(mut v, "error", s.status_banner.clone(), 13.0, 400u16, th_fg())
+                v.row("trust-actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .End }, |mut v| {
+                    th_button_on(
+                        mut v, "check", tr(s.ko, "Check again", "다시 확인"), "",
+                        .Secondary, .Sm, false, true, StudioMsg.ReviewTrust, th_popover(),
+                    )
+                })
+            }
+        })
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Command palette
+// ---------------------------------------------------------------------------
+
+priv fn shell_palette(s: StudioState, mut v: ui.View<StudioMsg>, vw: f32, vh: f32) {
+    let _ = vw
+    let top = vh / 3.0 - 1.0
+    let veil_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(th_glass(0x000000u32, 0.40))
+        pad: ui.Insets { left: 0.0, top, right: 0.0, bottom: 0.0 }
+    })
+    let ring_st = shell_ring_style(mut v, 10.0)
+    let dlg_st = v.style(ui.Style {
+        bg: .Some(th_popover())
+        radius: 10.0
+        pad: ui.Insets.all(4.0)
+    })
+    let entries = palette_entries(s)
+    let sel = palette_clamped(s, entries.len())
+    v.col("palette-overlay", ui.Box {
+        w: .Fill, h: .Fill, gap: 0.0, align: .Center, justify: .Start, style: veil_st
+    }, |mut v| {
+        v.key(ui.KeyIn.Escape, ui.Mods {}, StudioMsg.ClosePanel)
+        v.key(ui.KeyIn.Up, ui.Mods {}, StudioMsg.PaletteMove(-1))
+        v.key(ui.KeyIn.Down, ui.Mods {}, StudioMsg.PaletteMove(1))
+        v.key(ui.KeyIn.Enter, ui.Mods {}, StudioMsg.PaletteRun(sel))
+        v.on_click(StudioMsg.ClosePanel)
+        v.col("palette-frame", ui.Box { w: .Fixed { pt: 450.0 }, h: .Hug, gap: 0.0, style: ring_st }, |mut v| {
+            v.col("palette", ui.Box { w: .Fixed { pt: 448.0 }, h: .Fixed { pt: 332.0 }, gap: 0.0, style: dlg_st }, |mut v| {
+                v.col("palette-input-wrapper", ui.Box {
+                    w: .Fill, h: .Fixed { pt: 36.0 }, gap: 0.0,
+                    pad: ui.Insets { left: 4.0, top: 4.0, right: 4.0, bottom: 0.0 }
+                }, |mut v| {
+                    let group_st = v.style(ui.Style {
+                        bg: .Some(th_over(th_popover(), 0xFFFFFF, 0.06))
+                        border_w: 1.0
+                        border: .Some(shell_clear())
+                        radius: 8.0
+                    })
+                    v.row("palette-input-group", ui.Box {
+                        w: .Fill, h: .Fixed { pt: 32.0 }, gap: 0.0, align: .Center, style: group_st
+                    }, |mut v| {
+                        v.spacer("palette-pad-left", .Fixed { pt: 9.0 }, .Fixed { pt: 1.0 })
+                        th_icon(mut v, "palette-search-icon", "search", 16.0, th_muted_fg())
+                        let field_st = v.style(ui.Style {
+                            font: th_font(13.0, 400u16)
+                            color: .Some(th_fg())
+                            bg: .Some(shell_clear())
+                            hover_bg: .Some(shell_clear())
+                            pressed_bg: .Some(shell_clear())
+                            border_w: 0.0
+                            radius: 0.0
+                            pad: ui.Insets { left: 6.0, top: 0.0, right: 0.0, bottom: 0.0 }
+                        })
+                        let spec = ui.FieldSpec {
+                            w: .Fill
+                            h: .Fixed { pt: 18.0 }
+                            font: .Some(th_font(13.0, 400u16))
+                            style: field_st
+                        }
+                        v.field(
+                            "palette-input",
+                            tr(s.ko, "Search videos and commands…", "영상과 명령 검색…"),
+                            s.palette_query.clone(),
+                            spec,
+                            |move val| StudioMsg.PaletteQuery(move val),
+                        )
+                    })
+                })
+                v.scroll("palette-scroll", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }, |mut v| {
+                    let gi = 0u64
+                    let i = 0u64
+                    while i < entries.len() {
+                        let group_name = entries[i].group.clone()
+                        v.col("palette-group-$gi", ui.Box {
+                            w: .Fill, h: .Hug, gap: 0.0, pad: ui.Insets.all(4.0)
+                        }, |mut v| {
+                            let head_row_st = v.style(ui.Style {
+                                pad: ui.Insets { left: 8.0, top: 6.0, right: 8.0, bottom: 6.0 }
+                            })
+                            let head_st = v.style(ui.Style {
+                                font: th_font(12.0, 500u16)
+                                color: .Some(th_muted_fg())
+                            })
+                            v.row("palette-group-head", ui.Box {
+                                w: .Fill, h: .Fixed { pt: 28.0 }, gap: 0.0, align: .Center, style: head_row_st
+                            }, |mut v| {
+                                v.text("label", group_name.clone(), head_st)
+                            })
+                            while i < entries.len() && entries[i].group == group_name {
+                                let entry = entries[i].clone()
+                                shell_palette_row(mut v, i, sel, entry, 432.0)
+                                i += 1u64
+                            }
+                        })
+                        gi += 1u64
+                    }
+                })
+            })
+        })
+    })
+}
+
+priv fn shell_palette_row(
+    mut v: ui.View<StudioMsg>,
+    ix: u64,
+    sel: u64,
+    entry: PaletteEntry,
+    row_w: f32,
+) {
+    let key = "palette-item-$ix"
+    let id = v.scope_id().child(key)
+    let highlighted = ix == sel
+    let st = v.style(ui.Style {
+        bg: .Some(if highlighted { th_muted() } else { shell_clear() })
+        hover_bg: .Some(th_muted())
+        radius: 8.0
+        pad: ui.Insets { left: 8.0, top: 6.0, right: 8.0, bottom: 6.0 }
+        focus_for: id
+    })
+    let icon_color = if entry.status.is_empty() { th_fg() } else { th_fg() }
+    let label_color = th_fg()
+    let trailing_color = th_muted_fg()
+    let shortcut_color = if highlighted { th_fg() } else { th_muted_fg() }
+    let has_trailing = !entry.shortcut.is_empty() || !entry.trailing.is_empty()
+    let label_max = row_w - 16.0 - if has_trailing { 78.0 } else { 16.0 }
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, gap: 8.0, align: .Center, style: st }, |mut v| {
+        if !entry.status.is_empty() {
+            th_status_dot(mut v, "status", entry.status.clone(), 16.0)
+        } else {
+            th_icon(mut v, "icon", entry.icon.clone(), 16.0, icon_color)
+        }
+        shell_fit_text(mut v, "label", entry.label.clone(), 13.0, 400u16, label_color, label_max)
+        if has_trailing {
+            v.spacer("fill", .Fill, .Fixed { pt: 1.0 })
+            if !entry.shortcut.is_empty() {
+                th_text(mut v, "shortcut", entry.shortcut.clone(), 12.0, 400u16, shortcut_color)
+            } else {
+                th_text(mut v, "trailing", entry.trailing.clone(), 12.0, 400u16, trailing_color)
+            }
+        }
+    })
+    v.on_click(StudioMsg.PaletteRun(ix))
+    v.describe(if highlighted { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, entry.label)
+}

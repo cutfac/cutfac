@@ -1,0 +1,1247 @@
+namespace cutfac.ui
+
+priv fn sh_ws() -> (cutfac.core.Workspace, str, str, str)
+    needs { std.sys.Fs, std.sys.Clock } fails { cutfac.core.WorkspaceError } {
+    let _ = cutfac.core.init_workspace("/shell-redesign", "Sample Studio", "claude")?
+    let ws = cutfac.core.open_workspace("/shell-redesign")?
+    let (a, _) = cutfac.core.create_item(ws, "Morning pour-over in 20 seconds", "bold", "hook a", "")?
+    let _ = cutfac.core.update_item(ws, a, .None, .Some("review"), .None, .None)?
+    let (b, _) = cutfac.core.create_item(ws, "Three brewing mistakes", "calm", "hook b", "")?
+    let (c, _) = cutfac.core.create_item(ws, "New beans launch teaser", "bold", "hook c", "")?
+    (ws, a, b, c)
+}
+
+priv fn sh_index(s: StudioState, id: str) -> u64 {
+    let i: u64 = 0u64
+    while i < s.items.len() {
+        if s.items[i].id == id {
+            return i
+        }
+        i += 1u64
+    }
+    s.items.len()
+}
+
+priv fn sh_present(mut w: ui.Scene<StudioMsg>, mut sh: ui.Window, s: StudioState) {
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_studio)
+}
+
+priv fn sh_input(
+    ws: cutfac.core.Workspace,
+    mut w: ui.Scene<StudioMsg>,
+    mut s: StudioState,
+    ev: ui.Input,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, cutfac.desktop.DesktopHost } {
+    let sent: Option<StudioMsg> = .None
+    w.input_with(mut sent, ev, |_, mut v| draw_studio(s, mut v), |mut out, move msg, move cmds| {
+        out = .Some(move msg)
+        move cmds
+    })
+    if move sent is .Some(msg) {
+        update_studio(ws, mut s, move msg)
+    }
+}
+
+priv fn sh_click(
+    ws: cutfac.core.Workspace,
+    mut w: ui.Scene<StudioMsg>,
+    mut s: StudioState,
+    id: ui.Id,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, cutfac.desktop.DesktopHost } {
+    let r = w.rect_of(id) ?? ui.Rect.zero()
+    assert r.w > 0.0 && r.h > 0.0
+    let x = r.x + r.w * 0.5
+    let y = r.y + r.h * 0.5
+    sh_input(ws, mut w, mut s, .Move { x, y })
+    sh_input(ws, mut w, mut s, .Down { x, y })
+    sh_input(ws, mut w, mut s, .Up { x, y })
+}
+
+priv fn sh_key(
+    ws: cutfac.core.Workspace,
+    mut w: ui.Scene<StudioMsg>,
+    mut s: StudioState,
+    key: ui.KeyIn,
+    mods: ui.Mods,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, cutfac.desktop.DesktopHost } {
+    sh_input(ws, mut w, mut s, .Key { key, mods })
+}
+
+priv fn sh_rect(w: ui.Scene<StudioMsg>, id: ui.Id) -> ui.Rect {
+    w.rect_of(id) ?? ui.Rect.zero()
+}
+
+priv fn sh_close_to(a: f32, b: f32) -> bool {
+    a >= b - 0.05 && a <= b + 0.05
+}
+
+priv fn sh_titlebar() -> ui.Id { ui.key("root").child("frame").child("titlebar") }
+priv fn sh_sidebar() -> ui.Id { ui.key("root").child("frame").child("body").child("sidebar") }
+priv fn sh_content() -> ui.Id {
+    ui.key("root").child("frame").child("body").child("content-slot").child("content")
+}
+priv fn sh_stage() -> ui.Id {
+    ui.key("root").child("frame").child("body").child("content-slot").child("content").child("stage")
+}
+
+test "shell layout matches the videos dump geometry and hides the sidebar cleanly" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let (ws, a, b, c) = sh_ws()?
+            let s = build_initial_state(ws)
+            update_studio(ws, mut s, .Navigate("videos"))
+            let w = ui.Scene.open<StudioMsg>(4096, 1280.0, 800.0)
+            defer w.close()
+            let sh = ui.Window.headless(.Dark)
+            sh_present(mut w, mut sh, s)
+
+            let titlebar = sh_rect(w, sh_titlebar())
+            assert titlebar.x == 0.0 && titlebar.y == 0.0 && titlebar.w == 1280.0 && titlebar.h == 48.0
+            let content = sh_rect(w, sh_content())
+            assert content.x == 224.0 && content.y == 48.0 && content.w == 1050.0 && content.h == 746.0
+            let stage = sh_rect(w, sh_stage())
+            assert stage.x == content.x && stage.y == content.y && stage.w == content.w && stage.h == content.h
+            let sb = sh_rect(w, sh_sidebar())
+            assert sb.x == 0.0 && sb.y == 48.0 && sb.w == 224.0 && sb.h == 752.0
+
+            // Title bar fixed geometry.
+            assert sh_rect(w, sh_titlebar().child("nav-back")).x == 96.0
+            assert sh_rect(w, sh_titlebar().child("nav-back")).y == 10.0
+            assert sh_rect(w, sh_titlebar().child("nav-forward")).x == 126.0
+            assert sh_rect(w, sh_titlebar().child("nav-sidebar")).x == 156.0
+            let sep = sh_rect(w, sh_titlebar().child("titlebar-sep"))
+            assert sep.x == 224.0 && sep.y == 16.0 && sep.w == 1.0 && sep.h == 16.0
+            let lead = sh_titlebar().child("titlebar-lead")
+            assert sh_rect(w, lead.child("title-videos")).x == 248.0
+            let actions = sh_titlebar().child("titlebar-actions")
+            let gallery = sh_rect(w, actions.child("tb-view-toggle").child("tb-view-gallery"))
+            let board = sh_rect(w, actions.child("tb-view-toggle").child("tb-view-board"))
+            let archived = sh_rect(w, actions.child("tb-archived"))
+            let new_btn = sh_rect(w, actions.child("tb-new-video"))
+            assert gallery.x > 800.0 && board.x == gallery.right() + 4.0
+            assert archived.x == board.right() + 8.0
+            assert new_btn.x == archived.right() + 8.0
+            assert sh_close_to(new_btn.right(), 1256.0)
+            assert gallery.y == 10.0 && gallery.h == 28.0 && archived.h == 28.0 && new_btn.h == 28.0
+
+            // Sidebar rows use the dump's exact vertical rhythm.
+            let side = sh_sidebar()
+            assert sh_rect(w, side.child("ws-switch")).y == 48.0
+            assert sh_rect(w, side.child("ws-switch")).h == 48.0
+            assert sh_rect(w, side.child("side-new")).y == 98.0
+            assert sh_rect(w, side.child("side-videos")).y == 146.0
+            assert sh_rect(w, side.child("side-brief")).y == 180.0
+            assert sh_rect(w, side.child("side-templates")).y == 214.0
+            let glabel = sh_rect(w, side.child("side-progress-label"))
+            assert glabel.x == 8.0 && glabel.y == 270.0 && glabel.w == 208.0 && glabel.h == 32.0
+            let order = shell_progress_indices(s)
+            assert order.len() == 3u64
+            let ia = order[0]
+            let ib = order[1]
+            let ic = order[2]
+            assert sh_rect(w, side.child("side-item-$ia")).y == 302.0
+            assert sh_rect(w, side.child("side-item-$ib")).y == 336.0
+            assert sh_rect(w, side.child("side-item-$ic")).y == 370.0
+            assert sh_rect(w, side.child("side-all")).y == 404.0
+            assert sh_rect(w, side.child("side-setup")).y == 692.0
+            assert sh_rect(w, side.child("side-language")).y == 726.0
+            assert sh_rect(w, side.child("side-feedback")).y == 760.0
+            assert sh_rect(w, side.child("ws-switch")).x == 8.0
+            assert sh_rect(w, side.child("ws-switch")).w == 208.0
+
+            // Hiding the sidebar moves the panel to x=6 and the title lead to x=208.
+            update_studio(ws, mut s, .Menu("sidebar"))
+            assert s.sidebar_hidden
+            sh_present(mut w, mut sh, s)
+            let hidden = sh_rect(w, sh_content())
+            assert hidden.x == 6.0 && hidden.y == 48.0 && hidden.w == 1268.0 && hidden.h == 746.0
+            assert w.rect_of(sh_sidebar()).is_none()
+            assert sh_rect(w, sh_titlebar().child("titlebar-sep")).x == 196.0
+            assert sh_rect(w, sh_titlebar().child("titlebar-lead").child("title-videos")).x == 208.0
+            assert sh_rect(w, sh_titlebar().child("nav-back")).x == 96.0
+            assert sh_close_to(sh_rect(w, sh_titlebar().child("titlebar-actions").child("tb-new-video")).right(), 1256.0)
+
+            // Storyboard hides the sidebar regardless of the toggle.
+            update_studio(ws, mut s, .Menu("sidebar"))
+            update_studio(ws, mut s, .SetTab(2u8))
+            assert s.active_tab == .Storyboard
+            sh_present(mut w, mut sh, s)
+            let story = sh_rect(w, sh_content())
+            assert story.x == 6.0 && story.w == 1268.0 && story.h == 746.0
+            assert w.rect_of(sh_sidebar()).is_none()
+        }
+    }
+}
+
+test "shell item routing opens Storyboard without media and Editor once media exists" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let (ws, a, b, _c) = sh_ws()?
+            let s = build_initial_state(ws)
+            update_studio(ws, mut s, .Navigate("videos"))
+            let ia = sh_index(s, a)
+            let ib = sh_index(s, b)
+            // Opening from the board (gallery/column card) without media or composition
+            // lands on the Storyboard, as ItemView does in ref 30.
+            update_studio(ws, mut s, .Board(.OpenVideo(ia)))
+            assert s.active_tab == .Storyboard && s.selected_id() == a
+            assert s.open_tabs.len() == 1u64
+            update_studio(ws, mut s, .Menu("back"))
+            assert s.active_tab == .Board
+            // An item with media opens the Editor.
+            ws.write_text("items/$b/clip.mp4", "media")?
+            update_studio(ws, mut s, .Refresh)
+            update_studio(ws, mut s, .Board(.OpenVideo(ib)))
+            assert s.active_tab == .Editor && s.selected_id() == b
+            // SetTab still switches the selected item manually to the Storyboard.
+            update_studio(ws, mut s, .SetTab(2u8))
+            assert s.active_tab == .Storyboard
+            // Switching from Storyboard to an item with media lands on the Editor.
+            update_studio(ws, mut s, .SelectItem(ib))
+            assert s.selected_id() == b && s.active_tab == .Editor
+            // Switching from the Editor to an item without media lands on the Storyboard.
+            update_studio(ws, mut s, .Board(.OpenVideo(ia)))
+            assert s.selected_id() == a && s.active_tab == .Storyboard
+            // Title-bar tab click also routes to the item's natural page.
+            update_studio(ws, mut s, .SelectItem(ib))
+            update_studio(ws, mut s, .SelectItem(ia))
+            assert s.active_tab == .Storyboard
+            // Palette video rows use the same natural-page routing.
+            update_studio(ws, mut s, .Menu("palette"))
+            update_studio(ws, mut s, .PaletteQuery("Three brewing"))
+            let video_ix = 0u64
+            let found: Option<u64> = .None
+            let entries = palette_entries(s)
+            let ei = 0u64
+            while ei < entries.len() {
+                if entries[ei].code == "video" { found = .Some(ei) }
+                ei += 1u64
+            }
+            if found is .Some(ix) { video_ix = ix } else { assert false }
+            update_studio(ws, mut s, .PaletteRun(video_ix))
+            assert s.selected_id() == b && s.active_tab == .Editor
+            update_studio(ws, mut s, .Menu("palette"))
+            update_studio(ws, mut s, .PaletteQuery("Morning pour"))
+            let video_ix2 = 0u64
+            let found2: Option<u64> = .None
+            let entries2 = palette_entries(s)
+            let ej = 0u64
+            while ej < entries2.len() {
+                if entries2[ej].code == "video" { found2 = .Some(ej) }
+                ej += 1u64
+            }
+            if found2 is .Some(ix) { video_ix2 = ix } else { assert false }
+            update_studio(ws, mut s, .PaletteRun(video_ix2))
+            assert s.selected_id() == a && s.active_tab == .Storyboard
+        }
+    }
+}
+
+test "shell editor title bar renders tabs, closes neighbors and hides caption-only actions" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let (ws, a, b, _c) = sh_ws()?
+            // Items with media open the Editor naturally.
+            ws.write_text("items/$a/clip.mp4", "media-a")?
+            ws.write_text("items/$b/clip.mp4", "media-b")?
+            let s = build_initial_state(ws)
+            let ia = sh_index(s, a)
+            let ib = sh_index(s, b)
+            update_studio(ws, mut s, .SelectItem(ia))
+            assert s.active_tab == .Editor
+            update_studio(ws, mut s, .SelectItem(ib))
+            assert s.active_tab == .Editor
+            assert s.open_tabs.len() == 2u64 && s.open_tabs[0] == a && s.open_tabs[1] == b
+            let w = ui.Scene.open<StudioMsg>(4096, 1280.0, 800.0)
+            defer w.close()
+            let sh = ui.Window.headless(.Dark)
+            sh_present(mut w, mut sh, s)
+
+            let lead = sh_titlebar().child("titlebar-lead")
+            let tabs = lead.child("titlebar-tabs")
+            let tab_a = sh_rect(w, tabs.child("item-tab-$a"))
+            let tab_b = sh_rect(w, tabs.child("item-tab-$b"))
+            assert tab_a.x >= 332.0 && tab_a.w == 168.0 && tab_a.h == 28.0 && tab_a.y == 10.0
+            assert tab_b.x == tab_a.right() + 2.0 && tab_b.w == 168.0
+            let close_a = sh_rect(w, tabs.child("item-tab-$a").child("close"))
+            assert close_a.w == 18.0 && close_a.h == 18.0
+            assert close_a.x > tab_a.x && close_a.right() <= tab_a.right()
+
+            let actions = sh_titlebar().child("titlebar-actions")
+            let canvas = sh_rect(w, actions.child("tb-canvas"))
+            let undo = sh_rect(w, actions.child("tb-undo"))
+            let redo = sh_rect(w, actions.child("tb-redo"))
+            let history = sh_rect(w, actions.child("tb-history"))
+            let keyboard = sh_rect(w, actions.child("tb-keyboard"))
+            let export = sh_rect(w, actions.child("tb-export"))
+            let status = sh_rect(w, actions.child("tb-status"))
+            assert canvas.w == 42.0 && canvas.h == 28.0
+            assert undo.w == 28.0 && redo.w == 28.0 && history.w == 28.0 && keyboard.w == 28.0
+            assert export.w == 38.0 && export.h == 28.0
+            assert status.w == 58.0 && status.h == 28.0
+            assert undo.x == canvas.right() + 8.0
+            assert redo.x == undo.right() + 4.0
+            assert history.x == redo.right() + 4.0
+            assert keyboard.x == history.right() + 4.0
+            assert export.x == keyboard.right() + 8.0
+            assert status.x == export.right() + 8.0
+            assert sh_close_to(status.right(), 1256.0)
+
+            // Clicking the other tab selects its item.
+            sh_click(ws, mut w, mut s, tabs.child("item-tab-$a"))
+            assert s.selected_id() == a && s.active_tab == .Editor
+            sh_present(mut w, mut sh, s)
+            // Closing the inactive tab keeps selection.
+            sh_click(ws, mut w, mut s, tabs.child("item-tab-$b").child("close"))
+            assert s.open_tabs.len() == 1u64 && s.open_tabs[0] == a && s.selected_id() == a
+            sh_present(mut w, mut sh, s)
+            // Reopen b and close the active b: selection moves to neighbor a.
+            update_studio(ws, mut s, .SelectItem(ib))
+            assert s.selected_id() == b && s.open_tabs.len() == 2u64
+            sh_present(mut w, mut sh, s)
+            sh_click(ws, mut w, mut s, tabs.child("item-tab-$b").child("close"))
+            assert s.open_tabs.len() == 1u64 && s.open_tabs[0] == a
+            assert s.selected_id() == a && s.active_tab == .Editor
+            sh_present(mut w, mut sh, s)
+            // Closing the last tab returns to Videos.
+            sh_click(ws, mut w, mut s, tabs.child("item-tab-$a").child("close"))
+            assert s.open_tabs.is_empty() && s.active_tab == .Board && !s.board.show_create
+            sh_present(mut w, mut sh, s)
+            assert sh_rect(w, sh_content()).x == 224.0
+            assert w.rect_of(sh_titlebar().child("titlebar-lead").child("title-videos")).is_some()
+
+            // Caption editing hides the planning canvas and export, keeping history and status.
+            update_studio(ws, mut s, .SelectItem(ia))
+            update_studio(ws, mut s, .SetTab(1u8))
+            s.edit.caption_new = true
+            sh_present(mut w, mut sh, s)
+            let cap_actions = sh_titlebar().child("titlebar-actions")
+            assert w.rect_of(cap_actions.child("tb-canvas")).is_none()
+            assert w.rect_of(cap_actions.child("tb-export")).is_none()
+            assert w.rect_of(cap_actions.child("tb-undo")).is_some()
+            assert w.rect_of(cap_actions.child("tb-keyboard")).is_some()
+            let cap_keyboard = sh_rect(w, cap_actions.child("tb-keyboard"))
+            let cap_status = sh_rect(w, cap_actions.child("tb-status"))
+            assert cap_status.x == cap_keyboard.right() + 8.0
+            assert sh_close_to(cap_status.right(), 1256.0)
+            s.edit.caption_new = false
+        }
+    }
+}
+
+test "shell palette opens from the shortcut, filters, moves and runs commands" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let (ws, _a, _b, _c) = sh_ws()?
+            let s = build_initial_state(ws)
+            update_studio(ws, mut s, .Navigate("videos"))
+            let w = ui.Scene.open<StudioMsg>(4096, 1280.0, 800.0)
+            defer w.close()
+            let sh = ui.Window.headless(.Dark)
+            sh_present(mut w, mut sh, s)
+            sh_key(ws, mut w, mut s, .Char { ch: 107u32 }, ui.Mods { cmd: true })
+            assert s.commands_open
+            sh_present(mut w, mut sh, s)
+
+            let overlay = ui.key("root").child("palette-overlay")
+            let palette = overlay.child("palette-frame").child("palette")
+            let pr = sh_rect(w, palette)
+            assert sh_close_to(pr.x, 416.0) && sh_close_to(pr.y, 800.0 / 3.0)
+            assert pr.w == 448.0 && pr.h == 332.0
+            let field = sh_rect(w, shell_palette_input_id())
+            assert field.h == 18.0
+            let group = palette.child("palette-scroll").child("palette-group-0")
+            let head = sh_rect(w, group.child("palette-group-head"))
+            let item0 = sh_rect(w, group.child("palette-item-0"))
+            assert sh_close_to(head.x, 424.0) && sh_close_to(head.y, 310.6667) && head.h == 28.0
+            assert sh_close_to(item0.x, 424.0) && sh_close_to(item0.y, 338.6667)
+            assert item0.w == 432.0 && item0.h == 30.0
+            assert palette_count(s) == 15u64
+
+            // Query filters entries down to matching videos.
+            update_studio(ws, mut s, .PaletteQuery("brew"))
+            assert palette_count(s) == 1u64
+            sh_present(mut w, mut sh, s)
+            let g0 = palette.child("palette-scroll").child("palette-group-0")
+            assert w.rect_of(g0.child("palette-item-0")).is_some()
+            assert w.rect_of(g0.child("palette-item-1")).is_none()
+
+            // Arrow keys move the highlighted row.
+            update_studio(ws, mut s, .PaletteQuery(""))
+            sh_present(mut w, mut sh, s)
+            sh_key(ws, mut w, mut s, .Down, ui.Mods {})
+            assert s.palette_index == 1u64
+            sh_present(mut w, mut sh, s)
+            sh_key(ws, mut w, mut s, .Up, ui.Mods {})
+            assert s.palette_index == 0u64
+
+            // Enter runs the highlighted command (New video -> new video page).
+            sh_present(mut w, mut sh, s)
+            sh_key(ws, mut w, mut s, .Enter, ui.Mods {})
+            assert !s.commands_open && s.active_tab == .Board && s.board.show_create
+            assert s.palette_query.is_empty()
+
+            // Clicking a filtered row navigates.
+            update_studio(ws, mut s, .Menu("palette"))
+            update_studio(ws, mut s, .PaletteQuery("Templates"))
+            assert palette_count(s) == 1u64
+            sh_present(mut w, mut sh, s)
+            let row = palette.child("palette-scroll").child("palette-group-0").child("palette-item-0")
+            sh_click(ws, mut w, mut s, row)
+            assert !s.commands_open && s.active_tab == .Formats
+
+            // Escape closes the palette.
+            update_studio(ws, mut s, .Menu("palette"))
+            assert s.commands_open
+            sh_present(mut w, mut sh, s)
+            sh_key(ws, mut w, mut s, .Escape, ui.Mods {})
+            assert !s.commands_open
+        }
+    }
+}
+
+test "shell titlebar and sidebar controls route clicks and open panels" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let (ws, _a, _b, _c) = sh_ws()?
+            let s = build_initial_state(ws)
+            update_studio(ws, mut s, .Navigate("videos"))
+            let w = ui.Scene.open<StudioMsg>(4096, 1280.0, 800.0)
+            defer w.close()
+            let sh = ui.Window.headless(.Dark)
+            sh_present(mut w, mut sh, s)
+
+            let actions = sh_titlebar().child("titlebar-actions")
+            sh_click(ws, mut w, mut s, actions.child("tb-view-toggle").child("tb-view-board"))
+            assert s.board.layout == "board"
+            sh_present(mut w, mut sh, s)
+            sh_click(ws, mut w, mut s, actions.child("tb-view-toggle").child("tb-view-gallery"))
+            assert s.board.layout == "gallery"
+            sh_present(mut w, mut sh, s)
+            sh_click(ws, mut w, mut s, actions.child("tb-archived"))
+            assert s.board.show_archived
+            sh_present(mut w, mut sh, s)
+            sh_click(ws, mut w, mut s, actions.child("tb-new-video"))
+            assert s.active_tab == .Board && s.board.show_create
+            sh_present(mut w, mut sh, s)
+            sh_click(ws, mut w, mut s, sh_titlebar().child("titlebar-lead").child("tb-back-videos"))
+            assert !s.board.show_create
+            sh_present(mut w, mut sh, s)
+
+            // Sidebar navigation rows route and close the New video page.
+            sh_click(ws, mut w, mut s, sh_sidebar().child("side-new"))
+            assert s.board.show_create
+            sh_present(mut w, mut sh, s)
+            sh_click(ws, mut w, mut s, sh_sidebar().child("side-brief"))
+            assert s.active_tab == .Brief
+            sh_present(mut w, mut sh, s)
+            sh_click(ws, mut w, mut s, sh_sidebar().child("side-templates"))
+            assert s.active_tab == .Formats
+            sh_present(mut w, mut sh, s)
+            sh_click(ws, mut w, mut s, sh_sidebar().child("side-setup"))
+            assert s.active_tab == .Settings
+            sh_present(mut w, mut sh, s)
+            sh_click(ws, mut w, mut s, sh_sidebar().child("side-videos"))
+            assert s.active_tab == .Board && !s.board.show_create
+            sh_present(mut w, mut sh, s)
+
+            // Sidebar toggle hides and restores the sidebar.
+            sh_click(ws, mut w, mut s, sh_titlebar().child("nav-sidebar"))
+            assert s.sidebar_hidden
+            sh_present(mut w, mut sh, s)
+            assert w.rect_of(sh_sidebar()).is_none()
+            sh_click(ws, mut w, mut s, sh_titlebar().child("nav-sidebar"))
+            assert !s.sidebar_hidden
+            sh_present(mut w, mut sh, s)
+            assert w.rect_of(sh_sidebar()).is_some()
+        }
+    }
+}
+
+test "shell platform dialogs render in a full-window overlay above the shell" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let (ws, _a, _b, _c) = sh_ws()?
+            let s = build_initial_state(ws)
+            update_studio(ws, mut s, .Navigate("videos"))
+            let w = ui.Scene.open<StudioMsg>(4096, 1280.0, 800.0)
+            defer w.close()
+            let sh = ui.Window.headless(.Dark)
+            // Open the feedback section through the shell menu: the platform overlay
+            // must sit at the root layer and cover sidebar and title bar.
+            update_studio(ws, mut s, .Menu("feedback"))
+            assert s.platform.open
+            sh_present(mut w, mut sh, s)
+            let ov = sh_rect(w, ui.key("root").child("platform-overlay"))
+            assert ov.x == 0.0 && ov.y == 0.0 && ov.w == 1280.0 && ov.h == 800.0
+            assert w.rect_of(sh_titlebar()).is_some()
+            assert w.rect_of(sh_sidebar()).is_some()
+            // The panel beneath still draws the board page while the dialog is open.
+            assert w.rect_of(sh_stage().child("board-root")).is_some()
+            update_studio(ws, mut s, .Platform(.Close))
+            assert !s.platform.open
+            sh_present(mut w, mut sh, s)
+            assert w.rect_of(ui.key("root").child("platform-overlay")).is_none()
+        }
+    }
+}
+
+test "shell navigation to Settings requests agent detection" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let (ws, _a, _b, _c) = sh_ws()?
+            let s = build_initial_state(ws)
+            assert !s.platform.agents.loaded
+            update_studio(ws, mut s, .Navigate("settings"))
+            assert s.active_tab == .Settings && s.platform.agents.loaded
+
+            s.platform.agents.loaded = false
+            s.active_tab = .Board
+            update_studio(ws, mut s, .Menu("settings"))
+            assert s.active_tab == .Settings && s.platform.agents.loaded
+
+            s.platform.agents.loaded = false
+            s.active_tab = .Board
+            update_studio(ws, mut s, .Menu("palette"))
+            update_studio(ws, mut s, .PaletteQuery("Setup"))
+            let ix = 0u64
+            let hit: Option<u64> = .None
+            let entries = palette_entries(s)
+            while ix < entries.len() {
+                if entries[ix].code == "settings" { hit = .Some(ix) }
+                ix += 1u64
+            }
+            let .Some(row_ix) = hit else { assert false; return }
+            update_studio(ws, mut s, .PaletteRun(row_ix))
+            assert s.active_tab == .Settings && s.platform.agents.loaded
+        }
+    }
+}
+
+test "shell workspace menu, language menu, status menu, trust dialog and toast render" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let (ws, a, _b, _c) = sh_ws()?
+            let s = build_initial_state(ws)
+            let w = ui.Scene.open<StudioMsg>(4096, 1280.0, 800.0)
+            defer w.close()
+            let sh = ui.Window.headless(.Dark)
+
+            update_studio(ws, mut s, .Navigate("videos"))
+            update_studio(ws, mut s, .Menu("workspace-menu"))
+            assert s.workspace_menu_open
+            sh_present(mut w, mut sh, s)
+            let ws_menu = ui.key("root").child("workspace-menu-overlay").child("workspace-menu-frame").child("workspace-menu")
+            let m = sh_rect(w, ws_menu)
+            assert m.x == 8.0 && m.y == 100.0 && m.w == 224.0 && m.h == 68.0
+            assert sh_rect(w, ws_menu.child("ws-new")).x == 12.0 && sh_rect(w, ws_menu.child("ws-new")).y == 104.0
+            assert sh_rect(w, ws_menu.child("ws-new")).w == 216.0 && sh_rect(w, ws_menu.child("ws-new")).h == 30.0
+            assert sh_rect(w, ws_menu.child("ws-open")).y == 134.0
+            sh_key(ws, mut w, mut s, .Escape, ui.Mods {})
+            assert !s.workspace_menu_open
+
+            // Language menu anchors above the footer trigger and switches locale.
+            sh_present(mut w, mut sh, s)
+            update_studio(ws, mut s, .Menu("language"))
+            assert s.language_menu_open
+            sh_present(mut w, mut sh, s)
+            let lang = ui.key("root").child("language-menu-overlay").child("language-menu-frame").child("language-menu")
+            let lm = sh_rect(w, lang)
+            assert lm.x == 8.0 && lm.y == 654.0 && lm.w == 208.0 && lm.h == 68.0
+            let lang_row_en = sh_rect(w, lang.child("lang-en"))
+            assert lang_row_en.x == 12.0 && lang_row_en.y == 658.0 && lang_row_en.w == 200.0 && lang_row_en.h == 30.0
+            sh_click(ws, mut w, mut s, lang.child("lang-ko"))
+            assert s.ko && !s.language_menu_open
+            update_studio(ws, mut s, .Board(.SetLocale(false)))
+            assert !s.ko
+
+            // Editor status dropdown sets status and closes.
+            let ia = sh_index(s, a)
+            update_studio(ws, mut s, .SelectItem(ia))
+            update_studio(ws, mut s, .SetTab(1u8))
+            sh_present(mut w, mut sh, s)
+            let status_btn = sh_titlebar().child("titlebar-actions").child("tb-status")
+            sh_click(ws, mut w, mut s, status_btn)
+            assert s.status_dropdown_open
+            sh_present(mut w, mut sh, s)
+            let status_menu = ui.key("root").child("status-menu-overlay").child("status-menu-frame").child("status-menu")
+            let smr = sh_rect(w, status_menu)
+            assert smr.x == 1131.0 && smr.y == 42.0 && smr.w == 144.0 && smr.h == 120.0
+            let opt0 = sh_rect(w, status_menu.child("status-opt-drafting"))
+            assert opt0.x == 1131.0 && opt0.y == 42.0 && opt0.w == 144.0 && opt0.h == 30.0
+            sh_click(ws, mut w, mut s, status_menu.child("status-opt-done"))
+            assert !s.status_dropdown_open
+            assert cutfac.core.get_item(ws, a)?.status == "done"
+
+            // Trust becomes a centered dialog with its actions intact.
+            update_studio(ws, mut s, .ReviewTrust)
+            assert s.reviewing_trust
+            sh_present(mut w, mut sh, s)
+            let trust = ui.key("root").child("trust-overlay").child("trust-dialog")
+            let tr = sh_rect(w, trust)
+            assert tr.w == 520.0 && sh_close_to(tr.x, 380.0)
+            assert w.rect_of(trust.child("trust-head").child("close")).is_some()
+            assert w.rect_of(trust.child("trust-actions").child("check")).is_some()
+            sh_click(ws, mut w, mut s, trust.child("trust-head").child("close"))
+            assert !s.reviewing_trust
+
+            // Shortcuts overlay opens from the editor keyboard button and closes with Escape.
+            update_studio(ws, mut s, .Menu("shortcuts"))
+            assert s.shortcuts_open
+            sh_present(mut w, mut sh, s)
+            let sc = ui.key("root").child("shortcuts-overlay").child("shortcuts-frame").child("shortcuts-dialog")
+            let scr = sh_rect(w, sc)
+            assert sh_close_to(scr.x, 304.0)
+            assert sh_close_to(scr.y, 71.5)
+            assert scr.w == 672.0
+            assert scr.h == 657.0
+            assert w.rect_of(sc.child("shortcuts-body").child("shortcuts-header").child("shortcuts-title")).is_some()
+            let sc_body = sc.child("shortcuts-body")
+            let sc_grid = sc_body.child("shortcuts-grid")
+            let sc_play = sc_grid.child("shortcuts-row-1").child("shortcuts-playback")
+            let sc_row1 = sh_rect(w, sc_play.child("sc-play"))
+            assert sh_close_to(sc_row1.y, 179.5) && sc_row1.h == 28.0
+            let sc_row2 = sh_rect(w, sc_play.child("sc-step"))
+            assert sh_close_to(sc_row2.y, 207.5) && sc_row2.h == 28.0
+            let sc_row6 = sh_rect(w, sc_play.child("sc-end"))
+            assert sh_close_to(sc_row6.y, 319.5) && sc_row6.h == 28.0
+            let sc_sel = sc_grid.child("shortcuts-row-1").child("shortcuts-selection")
+            assert sh_close_to(sh_rect(w, sc_sel.child("head")).y, 159.5)
+            assert sh_close_to(sh_rect(w, sc_sel.child("head")).h, 16.0)
+            assert sh_close_to(sh_rect(w, sc_sel.child("sc-in")).y, 179.5)
+            let sc_footer = sh_rect(w, sc_grid.child("shortcuts-footer"))
+            assert sh_close_to(sc_footer.y, 671.5) && sh_close_to(sc_footer.h, 33.0)
+            assert w.rect_of(sc.child("shortcuts-close-layer").child("shortcuts-close")).is_some()
+            sh_key(ws, mut w, mut s, .Escape, ui.Mods {})
+            assert !s.shortcuts_open
+
+            // Column rows: compare wraps to two 18pt lines inside the 292pt column.
+            update_studio(ws, mut s, .Menu("shortcuts"))
+            sh_present(mut w, mut sh, s)
+            let sc2 = ui.key("root").child("shortcuts-overlay").child("shortcuts-frame").child("shortcuts-dialog")
+            let grid2 = sc2.child("shortcuts-body").child("shortcuts-grid")
+            let compare = sh_rect(w, grid2.child("shortcuts-row-2").child("shortcuts-storyboard").child("sc-compare"))
+            assert compare.x == 328.0 && sh_close_to(compare.y, 387.5) && compare.h == 44.0 && compare.w == 292.0
+            let changes = sh_rect(w, grid2.child("shortcuts-row-2").child("shortcuts-changes"))
+            assert changes.x == 660.0 && sh_close_to(changes.y, 367.5) && changes.h == 76.0
+            let req1 = sh_rect(w, grid2.child("shortcuts-row-3").child("shortcuts-request").child("sc-dictate"))
+            assert sh_close_to(req1.y, 483.5) && req1.h == 28.0
+            let tabs_first = sh_rect(w, grid2.child("shortcuts-row-3").child("shortcuts-tabs").child("sc-next-tab"))
+            assert sh_close_to(tabs_first.y, 483.5)
+            // The two keys of Step one frame sit side by side, gap 4, flush to column right.
+            let step_keys = grid2.child("shortcuts-row-1").child("shortcuts-playback").child("sc-step").child("keys")
+            let k0 = sh_rect(w, step_keys.child("k0"))
+            let k1 = sh_rect(w, step_keys.child("k1"))
+            assert k0.h == 20.0 && k1.h == 20.0 && sh_close_to(k1.right(), 620.0)
+            assert sh_close_to(k0.right() + 4.0, k1.x)
+            let play_keys = sh_rect(w, grid2.child("shortcuts-row-1").child("shortcuts-playback").child("sc-play").child("keys"))
+            assert sh_close_to(play_keys.y, 183.5) && sh_close_to(play_keys.right(), 620.0)
+            let close_btn = sh_rect(w, sc2.child("shortcuts-close-layer").child("shortcuts-close"))
+            assert sh_close_to(close_btn.x, 932.0) && sh_close_to(close_btn.y, 87.5) && close_btn.w == 28.0 && close_btn.h == 28.0
+            update_studio(ws, mut s, .ClosePanel)
+            assert !s.shortcuts_open
+
+            // A large library keeps the create/open rows visible and scrolls the list at 8 rows.
+            s.workspace_menu_open = true
+            let lib: Vec<cutfac.desktop.LibraryEntry> = []
+            let li = 0u64
+            while li < 10u64 {
+                lib.push(cutfac.desktop.LibraryEntry { name: "Workspace $li", path: "/lib/ws-$li" })
+                li += 1u64
+            }
+            s.workspace_menu_entries = lib.clone()
+            sh_present(mut w, mut sh, s)
+            let ws2 = ui.key("root").child("workspace-menu-overlay").child("workspace-menu-frame").child("workspace-menu")
+            let wm2 = sh_rect(w, ws2)
+            assert wm2.x == 8.0 && wm2.y == 100.0 && wm2.w == 224.0 && wm2.h == 317.0
+            assert sh_rect(w, ws2.child("ws-new")).y == 353.0
+            assert sh_rect(w, ws2.child("ws-open")).y == 383.0
+            let scroll_box = sh_rect(w, ws2.child("ws-entries-scroll"))
+            assert scroll_box.x == 12.0 && scroll_box.y == 104.0 && scroll_box.w == 216.0 && scroll_box.h == 240.0
+            s.workspace_menu_entries = []
+            update_studio(ws, mut s, .ClosePanel)
+
+            // Error-tone banners appear as a bottom-center toast; normal banners do not.
+            s.status_banner = "Refresh failed: boom"
+            sh_present(mut w, mut sh, s)
+            let toast = sh_rect(w, ui.key("root").child("toast-layer").child("status-toast"))
+            assert toast.w > 0.0 && toast.h > 0.0
+            assert sh_close_to(toast.x + toast.w * 0.5, 224.0 + 1050.0 * 0.5)
+            assert sh_close_to(toast.bottom(), 800.0 - 24.0)
+            s.status_banner = "Loaded 3 items"
+            sh_present(mut w, mut sh, s)
+            assert w.rect_of(ui.key("root").child("toast-layer").child("status-toast")).is_none()
+        }
+    }
+}
+
+priv fn sh_no_adjacent_dups(pages: Vec<str>) -> bool {
+    let i = 1u64
+    while i < pages.len() {
+        if pages[i] == pages[i - 1u64] { return false }
+        i += 1u64
+    }
+    true
+}
+
+test "shell closing tabs keeps the page and refuses when a draft blocks the switch" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let (ws, a, b, _c) = sh_ws()?
+            ws.write_text("items/$a/a.mp4", "media-a")?
+            ws.write_text("items/$b/b.mp4", "media-b")?
+            let s = build_initial_state(ws)
+            let ia = sh_index(s, a)
+            let ib = sh_index(s, b)
+            update_studio(ws, mut s, .Navigate("videos"))
+            update_studio(ws, mut s, .SelectItem(ia))
+            update_studio(ws, mut s, .SelectItem(ib))
+            assert s.active_tab == .Editor && s.open_tabs.len() == 2u64 && s.selected_id() == b
+
+            // On Brief, closing the selected item's tab only removes the tab; the page stays.
+            update_studio(ws, mut s, .Navigate("brief"))
+            assert s.active_tab == .Brief
+            update_studio(ws, mut s, .CloseTab(b.clone()))
+            assert s.active_tab == .Brief && s.selected_id() == b
+            assert s.open_tabs.len() == 1u64 && s.open_tabs[0] == a
+
+            // SetTab back to the item page reopens the selected item's tab.
+            update_studio(ws, mut s, .SetTab(1u8))
+            assert s.active_tab == .Editor && s.selected_id() == b && s.open_tabs.len() == 2u64
+
+            // With an unsaved chat draft the neighbor switch is refused, so the tab stays.
+            s.chat.draft_conflict = true
+            update_studio(ws, mut s, .CloseTab(b.clone()))
+            assert s.open_tabs.len() == 2u64 && s.open_tabs[1] == b
+            assert s.active_tab == .Editor && s.selected_id() == b
+
+            // On Settings the selected item's tab is removed without switching pages either.
+            s.chat.draft_conflict = false
+            update_studio(ws, mut s, .Navigate("settings"))
+            assert s.active_tab == .Settings
+            update_studio(ws, mut s, .CloseTab(b.clone()))
+            assert s.active_tab == .Settings && s.open_tabs.len() == 1u64 && s.open_tabs[0] == a
+
+            // Back on the Editor without a conflict, closing the active tab moves to its neighbor.
+            update_studio(ws, mut s, .SetTab(1u8))
+            assert s.selected_id() == b && s.open_tabs.len() == 2u64
+            update_studio(ws, mut s, .CloseTab(b.clone()))
+            assert s.open_tabs.len() == 1u64 && s.open_tabs[0] == a
+            assert s.active_tab == .Editor && s.selected_id() == a
+
+            // Closing the last active tab returns to Videos and leaves no tabs.
+            update_studio(ws, mut s, .CloseTab(a.clone()))
+            assert s.open_tabs.is_empty() && s.active_tab == .Board
+        }
+    }
+}
+
+test "shell Back at launch is a harmless no-op and history never repeats a page" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let (ws, a, _b, _c) = sh_ws()?
+            ws.write_text("items/$a/a.mp4", "media-a")?
+            let s = build_initial_state(ws)
+            // One blank Electron-style history entry sits behind the first page.
+            assert s.previous_pages.len() == 1u64 && s.previous_pages[0].is_empty()
+            assert s.next_pages.is_empty()
+            assert sh_no_adjacent_dups(s.previous_pages)
+            let w = ui.Scene.open<StudioMsg>(4096, 1280.0, 800.0)
+            defer w.close()
+            let sh = ui.Window.headless(.Dark)
+            sh_present(mut w, mut sh, s)
+            // Back is enabled at launch and clicking it pops the blank entry: no page change
+            // and no Forward history.
+            sh_click(ws, mut w, mut s, sh_titlebar().child("nav-back"))
+            assert s.previous_pages.is_empty() && s.next_pages.is_empty() && s.active_tab == .Board
+            // Forward is now disabled and a click sends nothing.
+            sh_present(mut w, mut sh, s)
+            sh_click(ws, mut w, mut s, sh_titlebar().child("nav-forward"))
+            assert s.active_tab == .Board && s.next_pages.is_empty()
+
+            // Normal navigation still records each page once, with no adjacent duplicates.
+            update_studio(ws, mut s, .Navigate("brief"))
+            assert s.previous_pages.len() == 1u64 && s.previous_pages[0] == "#/new"
+            update_studio(ws, mut s, .Navigate("templates"))
+            assert s.previous_pages.len() == 2u64 && s.previous_pages[1] == "#/brief"
+            assert sh_no_adjacent_dups(s.previous_pages)
+            update_studio(ws, mut s, .Menu("back"))
+            assert s.active_tab == .Brief && s.previous_pages.len() == 1u64
+            assert s.next_pages.len() == 1u64 && s.next_pages[0] == "#/templates"
+            assert sh_no_adjacent_dups(s.previous_pages) && sh_no_adjacent_dups(s.next_pages)
+            update_studio(ws, mut s, .Menu("back"))
+            assert s.active_tab == .Board && s.previous_pages.is_empty()
+            assert sh_no_adjacent_dups(s.next_pages)
+            update_studio(ws, mut s, .Menu("forward"))
+            assert s.active_tab == .Brief && s.previous_pages.len() == 1u64
+            assert sh_no_adjacent_dups(s.previous_pages)
+            update_studio(ws, mut s, .Menu("forward"))
+            assert s.active_tab == .Formats && s.previous_pages.len() == 2u64
+            assert sh_no_adjacent_dups(s.previous_pages)
+            // A further Forward at the end of history is a no-op.
+            update_studio(ws, mut s, .Menu("forward"))
+            assert s.active_tab == .Formats && s.next_pages.is_empty()
+        }
+    }
+}
+
+test "shell disabled Open in new window sends no message" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let (ws, a, _b, _c) = sh_ws()?
+            // No media: opening the item lands on the Storyboard, whose title bar carries the
+            // disabled "Open in new window" button.
+            let s = build_initial_state(ws)
+            let ia = sh_index(s, a)
+            update_studio(ws, mut s, .Navigate("videos"))
+            update_studio(ws, mut s, .SelectItem(ia))
+            assert s.active_tab == .Storyboard
+            let w = ui.Scene.open<StudioMsg>(4096, 1280.0, 800.0)
+            defer w.close()
+            let sh = ui.Window.headless(.Dark)
+            sh_present(mut w, mut sh, s)
+            let btn = sh_titlebar().child("titlebar-actions").child("tb-open-window")
+            let r = sh_rect(w, btn)
+            assert r.w > 100.0 && r.h == 28.0
+            let sent: Option<StudioMsg> = .None
+            let x = r.x + r.w * 0.5
+            let y = r.y + r.h * 0.5
+            for ev in [ui.Input.Move { x, y }, ui.Input.Down { x, y }, ui.Input.Up { x, y }] {
+                w.input_with(mut sent, ev, |_, mut v| draw_studio(s, mut v), |mut out, move msg, move cmds| {
+                    out = .Some(move msg)
+                    move cmds
+                })
+            }
+            assert sent is .None
+            // Clicking the enabled Agent chat button in the same title bar does send a message.
+            let chat = sh_rect(w, sh_titlebar().child("titlebar-actions").child("tb-agent-chat"))
+            let cx = chat.x + chat.w * 0.5
+            let cy = chat.y + chat.h * 0.5
+            w.input_with(mut sent, .Move { x: cx, y: cy }, |_, mut v| draw_studio(s, mut v), |mut out, move msg, move cmds| {
+                out = .Some(move msg)
+                move cmds
+            })
+            w.input_with(mut sent, .Down { x: cx, y: cy }, |_, mut v| draw_studio(s, mut v), |mut out, move msg, move cmds| {
+                out = .Some(move msg)
+                move cmds
+            })
+            w.input_with(mut sent, .Up { x: cx, y: cy }, |_, mut v| draw_studio(s, mut v), |mut out, move msg, move cmds| {
+                out = .Some(move msg)
+                move cmds
+            })
+            assert sent is .Some(_)
+        }
+    }
+}
+
+test "shell palette More offers sample and privacy entries and hides the sample inside a practice copy" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let (ws, _a, _b, _c) = sh_ws()?
+            let s = build_initial_state(ws)
+            // With no desktop profile attached "Try a sample video" is not offered.
+            let detached = palette_entries(s)
+            let di = 0u64
+            while di < detached.len() {
+                assert detached[di].code != "sample"
+                di += 1u64
+            }
+            s.platform.profile = cutfac.desktop.Profile {
+                dir: "/shell-palette-profile"
+                workspace: ws.root.clone()
+                library: "/shell-palette-library"
+            }
+            // Normal item: both entries are present in the More group.
+            let entries = palette_entries(s)
+            let sample_ix = 0u64
+            let privacy_ix = 0u64
+            let saw_sample = false
+            let saw_privacy = false
+            let i = 0u64
+            while i < entries.len() {
+                if entries[i].code == "sample" {
+                    saw_sample = true
+                    sample_ix = i
+                    assert entries[i].group == "More" && entries[i].label == "Try a sample video"
+                }
+                if entries[i].code == "privacy" {
+                    saw_privacy = true
+                    privacy_ix = i
+                    assert entries[i].group == "More" && entries[i].label == "Privacy & sharing"
+                }
+                i += 1u64
+            }
+            assert saw_sample && saw_privacy
+
+            // Running "Try a sample video" opens the practice picker as its own modal.
+            update_studio(ws, mut s, .Menu("palette"))
+            update_studio(ws, mut s, .PaletteQuery("sample"))
+            let ents = palette_entries(s)
+            assert ents.len() >= 1u64 && ents[0].code == "sample"
+            // Entry 0 of the filtered list is the sample command.
+            update_studio(ws, mut s, .PaletteRun(0u64))
+            assert !s.commands_open && s.platform.open
+            update_studio(ws, mut s, .Platform(.Close))
+            assert !s.platform.open
+
+            // Running "Privacy & sharing" opens the Privacy section dialog.
+            update_studio(ws, mut s, .Menu("palette"))
+            update_studio(ws, mut s, .PaletteQuery("Privacy"))
+            let ents2 = palette_entries(s)
+            assert ents2.len() == 1u64 && ents2[0].code == "privacy"
+            update_studio(ws, mut s, .PaletteRun(0u64))
+            assert !s.commands_open && s.platform.open && s.platform.section == .Privacy
+            update_studio(ws, mut s, .Platform(.Close))
+            assert !s.platform.open
+
+            // Inside a practice copy the sample entry is hidden; privacy remains.
+            let pr = cutfac.desktop.Profile {}
+            let _ = pr
+            let si = s.selected_index
+            let old_id = s.items[si].id.clone()
+            s.items[si].id = "sample-bold"
+            update_studio(ws, mut s, .Menu("palette"))
+            update_studio(ws, mut s, .PaletteQuery("sample"))
+            let ents3 = palette_entries(s)
+            let has_sample = false
+            let j = 0u64
+            while j < ents3.len() {
+                if ents3[j].code == "sample" { has_sample = true }
+                j += 1u64
+            }
+            assert !has_sample
+            update_studio(ws, mut s, .PaletteQuery(""))
+            let entries3 = palette_entries(s)
+            let has_privacy = false
+            let k = 0u64
+            while k < entries3.len() {
+                if entries3[k].code == "privacy" { has_privacy = true }
+                k += 1u64
+            }
+            assert has_privacy
+            update_studio(ws, mut s, .ClosePanel)
+            s.items[si].id = old_id
+            let _ = (sample_ix, privacy_ix)
+        }
+    }
+}
+
+priv fn sh_palette_run_code(ws: cutfac.core.Workspace, mut s: StudioState, query: str, code: str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, cutfac.desktop.DesktopHost } {
+    update_studio(ws, mut s, .Menu("palette"))
+    update_studio(ws, mut s, .PaletteQuery(query.clone()))
+    let entries = palette_entries(s)
+    let found: Option<u64> = .None
+    let i = 0u64
+    while i < entries.len() {
+        if entries[i].code == code { found = .Some(i) }
+        i += 1u64
+    }
+    let .Some(ix) = found else { assert false; return }
+    update_studio(ws, mut s, .PaletteRun(ix))
+}
+
+test "shell item switches and page changes commit dirty Details first" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let (ws, a, b, c) = sh_ws()?
+            let s = build_initial_state(ws)
+            let ia = sh_index(s, a)
+            let ib = sh_index(s, b)
+            let ic = sh_index(s, c)
+            update_studio(ws, mut s, .Navigate("videos"))
+            update_studio(ws, mut s, .SelectItem(ia))
+            assert s.selected_id() == a
+
+            // (1) Dirty Details hook -> SelectItem(other) saves the hook to the old item on disk.
+            update_studio(ws, mut s, .Chat(.DetailsField(1u8, "Saved hook A")))
+            assert s.chat.details_hook_dirty
+            update_studio(ws, mut s, .SelectItem(ib))
+            assert s.selected_id() == b
+            assert cutfac.core.get_item(ws, a.clone())?.hook == "Saved hook A"
+            assert !s.chat.details_hook_dirty
+
+            // (2) Dirty Details -> Navigate page saves before leaving the item.
+            update_studio(ws, mut s, .Chat(.DetailsField(1u8, "Saved hook B")))
+            assert s.chat.details_hook_dirty
+            update_studio(ws, mut s, .Navigate("brief"))
+            assert s.active_tab == .Brief
+            assert cutfac.core.get_item(ws, b.clone())?.hook == "Saved hook B"
+
+            // (3) Dirty Details -> Menu page change (settings) saves.
+            update_studio(ws, mut s, .Navigate("videos"))
+            update_studio(ws, mut s, .SelectItem(ic))
+            update_studio(ws, mut s, .Chat(.DetailsField(1u8, "Saved hook C")))
+            update_studio(ws, mut s, .Menu("settings"))
+            assert s.active_tab == .Settings
+            assert cutfac.core.get_item(ws, c.clone())?.hook == "Saved hook C"
+
+            // (4) Dirty Details -> Back leaves the item and saves first.
+            update_studio(ws, mut s, .Navigate("videos"))
+            update_studio(ws, mut s, .SelectItem(ia))
+            update_studio(ws, mut s, .Chat(.DetailsField(1u8, "Back hook A")))
+            update_studio(ws, mut s, .Menu("back"))
+            assert s.active_tab != .Storyboard && s.active_tab.is_video_workspace() == false
+            assert cutfac.core.get_item(ws, a.clone())?.hook == "Back hook A"
+
+            // (5) Dirty Details -> CloseTab neighbor switch saves the closing item's hook.
+            update_studio(ws, mut s, .Navigate("videos"))
+            update_studio(ws, mut s, .SelectItem(ia))
+            update_studio(ws, mut s, .SelectItem(ib))
+            assert s.selected_id() == b && s.open_tabs.contains(a.clone()) && s.open_tabs.contains(b.clone())
+            update_studio(ws, mut s, .Chat(.DetailsField(1u8, "Tab hook B")))
+            update_studio(ws, mut s, .CloseTab(b.clone()))
+            // Tabs were [a, b, c]; closing b moves to its neighbor c.
+            assert s.selected_id() == c && s.open_tabs.contains(a.clone()) && !s.open_tabs.contains(b.clone())
+            assert cutfac.core.get_item(ws, b.clone())?.hook == "Tab hook B"
+
+            // (6) Dirty Details -> palette video entry saves the old item.
+            update_studio(ws, mut s, .Chat(.DetailsField(1u8, "Palette hook C")))
+            sh_palette_run_code(ws, mut s, "Three brewing", "video")
+            assert s.selected_id() == b
+            assert cutfac.core.get_item(ws, c.clone())?.hook == "Palette hook C"
+
+            // (7) Dirty Details -> palette page entry saves.
+            update_studio(ws, mut s, .Chat(.DetailsField(1u8, "Palette page B")))
+            sh_palette_run_code(ws, mut s, "Templates", "templates")
+            assert s.active_tab == .Formats
+            assert cutfac.core.get_item(ws, b.clone())?.hook == "Palette page B"
+
+            // (8) Dirty Details -> SetTab to a non-item page (Videos back button) saves.
+            update_studio(ws, mut s, .Navigate("videos"))
+            update_studio(ws, mut s, .SelectItem(ia))
+            update_studio(ws, mut s, .Chat(.DetailsField(1u8, "Tabbed away A")))
+            update_studio(ws, mut s, .SetTab(0u8))
+            assert s.active_tab == .Board
+            assert cutfac.core.get_item(ws, a.clone())?.hook == "Tabbed away A"
+
+            // (9) Dirty Details -> workspace switch request saves before the platform handler.
+            s.platform.profile = cutfac.desktop.Profile {
+                dir: "/shell-details-profile"
+                workspace: ws.root.clone()
+                library: "/shell-details-library"
+            }
+            update_studio(ws, mut s, .SelectItem(ia))
+            update_studio(ws, mut s, .Chat(.DetailsField(1u8, "Switch hook A")))
+            update_studio(ws, mut s, .Platform(.SelectWorkspace(0u64)))
+            assert cutfac.core.get_item(ws, a.clone())?.hook == "Switch hook A"
+        }
+    }
+}
+
+test "shell refused Details commit blocks item switches and navigation with D's banner" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let (ws, a, b, _c) = sh_ws()?
+            let s = build_initial_state(ws)
+            let ia = sh_index(s, a)
+            let ib = sh_index(s, b)
+            update_studio(ws, mut s, .Navigate("videos"))
+            update_studio(ws, mut s, .SelectItem(ia))
+            update_studio(ws, mut s, .SelectItem(ib))
+            update_studio(ws, mut s, .SelectItem(ia))
+            assert s.selected_id() == a && s.open_tabs.contains(a.clone()) && s.open_tabs.contains(b.clone())
+            update_studio(ws, mut s, .Chat(.DetailsField(1u8, "Stale draft hook")))
+            assert s.chat.details_hook_dirty
+            // A newer external write makes the loaded revision stale.
+            let _ = cutfac.core.update_item(ws, a.clone(), .None, .None, .Some("External hook"), .None)?
+
+            // Item switch is refused, D's banner is shown and the Details tab surfaces
+            // the conflicting fields with the two recovery buttons.
+            update_studio(ws, mut s, .SelectItem(ib))
+            assert s.selected_id() == a && s.chat.details_hook_dirty
+            assert s.status_banner.contains("changed on disk")
+            assert s.chat.tab == 1u8 && cutfac.ui.chat_details_conflict(s)
+            assert cutfac.core.get_item(ws, a.clone())?.hook == "External hook"
+            let tab_before = s.active_tab
+
+            // Page navigation (Navigate / Menu / new video / SetTab to Videos) is refused.
+            update_studio(ws, mut s, .Navigate("brief"))
+            assert s.active_tab == tab_before && s.selected_id() == a && s.chat.details_hook_dirty
+            update_studio(ws, mut s, .Menu("settings"))
+            assert s.active_tab == tab_before && s.chat.details_hook_dirty
+            update_studio(ws, mut s, .Menu("new"))
+            assert s.active_tab == tab_before && !s.board.show_create && s.chat.details_hook_dirty
+            update_studio(ws, mut s, .SetTab(0u8))
+            assert s.active_tab == tab_before && s.chat.details_hook_dirty
+
+            // Back is refused before popping history.
+            let prev_len = s.previous_pages.len()
+            let next_len = s.next_pages.len()
+            update_studio(ws, mut s, .Menu("back"))
+            assert s.active_tab == tab_before && s.chat.details_hook_dirty
+            assert s.previous_pages.len() == prev_len && s.next_pages.len() == next_len
+
+            // Palette video entry is refused (routed through the item switch).
+            sh_palette_run_code(ws, mut s, "Three brewing", "video")
+            assert s.selected_id() == a && s.chat.details_hook_dirty
+
+            // CloseTab neighbor switch is refused, so the tab stays too.
+            update_studio(ws, mut s, .CloseTab(a.clone()))
+            assert s.selected_id() == a && s.open_tabs.contains(a.clone()) && s.open_tabs.contains(b.clone())
+            assert s.chat.details_hook_dirty
+
+            // Workspace switch request is refused before the platform handler runs.
+            s.platform.profile = cutfac.desktop.Profile {
+                dir: "/shell-details-profile"
+                workspace: ws.root.clone()
+                library: "/shell-details-library"
+            }
+            update_studio(ws, mut s, .Platform(.SelectWorkspace(0u64)))
+            assert s.platform.switch_to.is_empty() && s.chat.details_hook_dirty
+            assert s.chat.tab == 1u8
+            assert cutfac.core.get_item(ws, a.clone())?.hook == "External hook"
+
+            // Recovery: Keep mine saves the draft over the newer disk value; navigation then succeeds.
+            update_studio(ws, mut s, .Chat(.DetailsKeepMine))
+            assert !s.chat.details_hook_dirty && !cutfac.ui.chat_details_conflict(s)
+            update_studio(ws, mut s, .Navigate("brief"))
+            assert s.active_tab == .Brief
+            assert cutfac.core.get_item(ws, a.clone())?.hook == "Stale draft hook"
+
+            // Repeat the setup and recover with Use disk: navigation succeeds and disk keeps
+            // the external value.
+            update_studio(ws, mut s, .Navigate("videos"))
+            update_studio(ws, mut s, .SelectItem(ia))
+            assert s.selected_id() == a
+            update_studio(ws, mut s, .Chat(.DetailsField(1u8, "Second stale draft")))
+            let _ = cutfac.core.update_item(ws, a.clone(), .None, .None, .Some("Second external hook"), .None)?
+            update_studio(ws, mut s, .Navigate("brief"))
+            assert s.active_tab != .Brief && s.chat.details_hook_dirty && s.chat.tab == 1u8
+            update_studio(ws, mut s, .Chat(.DetailsUseDisk))
+            assert !s.chat.details_hook_dirty && !cutfac.ui.chat_details_conflict(s)
+            update_studio(ws, mut s, .Navigate("brief"))
+            assert s.active_tab == .Brief
+            assert cutfac.core.get_item(ws, a.clone())?.hook == "Second external hook"
+        }
+    }
+}
+
+test "shell leaving the Editor page clears chat typing and editor field focus" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let (ws, a, b, _c) = sh_ws()?
+            let s = build_initial_state(ws)
+            let ia = sh_index(s, a)
+            let ib = sh_index(s, b)
+            update_studio(ws, mut s, .Navigate("videos"))
+            update_studio(ws, mut s, .SelectItem(ia))
+            update_studio(ws, mut s, .SetTab(1u8))
+            assert s.active_tab == .Editor
+
+            // Navigate page change clears every chat focus flag and the editor field focus.
+            s.chat.composer_focus = true
+            s.chat.source_focus = true
+            s.chat.answer_focus = true
+            s.chat.details_focus = 2u8
+            s.edit.field_focus = true
+            update_studio(ws, mut s, .Navigate("brief"))
+            assert s.active_tab == .Brief
+            assert !s.chat.composer_focus && !s.chat.source_focus && !s.chat.answer_focus
+            assert s.chat.details_focus == 0u8 && !s.edit.field_focus
+
+            // SetTab leaving Editor for Videos clears them too.
+            update_studio(ws, mut s, .SetTab(1u8))
+            assert s.active_tab == .Editor
+            s.chat.composer_focus = true
+            s.chat.source_focus = true
+            s.chat.answer_focus = true
+            s.chat.details_focus = 1u8
+            s.edit.field_focus = true
+            update_studio(ws, mut s, .SetTab(0u8))
+            assert s.active_tab == .Board
+            assert !s.chat.composer_focus && !s.chat.source_focus && !s.chat.answer_focus
+            assert s.chat.details_focus == 0u8 && !s.edit.field_focus
+
+            // Menu page change (New video) clears them.
+            update_studio(ws, mut s, .SetTab(1u8))
+            assert s.active_tab == .Editor
+            s.chat.composer_focus = true
+            s.chat.source_focus = true
+            s.chat.answer_focus = true
+            s.chat.details_focus = 2u8
+            s.edit.field_focus = true
+            update_studio(ws, mut s, .Menu("new"))
+            assert s.active_tab == .Board && s.board.show_create
+            assert !s.chat.composer_focus && !s.chat.source_focus && !s.chat.answer_focus
+            assert s.chat.details_focus == 0u8 && !s.edit.field_focus
+
+            // Palette page entry clears them.
+            update_studio(ws, mut s, .SetTab(1u8))
+            assert s.active_tab == .Editor
+            s.chat.composer_focus = true
+            s.chat.source_focus = true
+            s.chat.answer_focus = true
+            s.chat.details_focus = 2u8
+            s.edit.field_focus = true
+            sh_palette_run_code(ws, mut s, "Templates", "templates")
+            assert s.active_tab == .Formats
+            assert !s.chat.composer_focus && !s.chat.source_focus && !s.chat.answer_focus
+            assert s.chat.details_focus == 0u8 && !s.edit.field_focus
+
+            // Switching to another item from the Editor clears them as well.
+            update_studio(ws, mut s, .Navigate("videos"))
+            update_studio(ws, mut s, .SelectItem(ia))
+            update_studio(ws, mut s, .SetTab(1u8))
+            assert s.active_tab == .Editor
+            s.chat.composer_focus = true
+            s.chat.source_focus = true
+            s.chat.answer_focus = true
+            s.chat.details_focus = 2u8
+            s.edit.field_focus = true
+            update_studio(ws, mut s, .SelectItem(ib))
+            assert s.selected_id() == b
+            assert !s.chat.composer_focus && !s.chat.source_focus && !s.chat.answer_focus
+            assert s.chat.details_focus == 0u8 && !s.edit.field_focus
+        }
+    }
+}
+
+test "shell session exit saves dirty Details and never blocks quit" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let (ws, a, _b, _c) = sh_ws()?
+            let s = build_initial_state(ws)
+            let ia = sh_index(s, a)
+            update_studio(ws, mut s, .Navigate("videos"))
+            update_studio(ws, mut s, .SelectItem(ia))
+            update_studio(ws, mut s, .Chat(.DetailsField(1u8, "Exit hook A")))
+            studio_exit_save(ws, mut s)
+            assert !s.chat.details_hook_dirty
+            assert cutfac.core.get_item(ws, a.clone())?.hook == "Exit hook A"
+
+            // A stale draft at exit is not blocked: the session saves nothing, keeps the draft
+            // and its banner, and quitting proceeds (resume memory holds no Details drafts).
+            update_studio(ws, mut s, .Chat(.DetailsField(1u8, "Stale exit hook")))
+            let _ = cutfac.core.update_item(ws, a.clone(), .None, .None, .Some("External exit hook"), .None)?
+            studio_exit_save(ws, mut s)
+            assert s.chat.details_hook_dirty
+            assert s.status_banner.contains("changed on disk")
+            assert cutfac.core.get_item(ws, a.clone())?.hook == "External exit hook"
+        }
+    }
+}
+
+test "shell first-frame init runs auto-connect and Settings refresh once" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let (ws, _a, _b, _c) = sh_ws()?
+            let s = build_initial_state(ws)
+            s.platform.profile = cutfac.desktop.Profile {
+                dir: "/shell-first-frame-profile"
+                workspace: ws.root.clone()
+                library: "/shell-first-frame-library"
+            }
+            s.active_tab = .Settings
+            assert !s.platform.agents.loaded
+            studio_first_frame_init(ws, mut s, true)
+            assert s.platform.agents.loaded
+            // The readiness list from the single probe is cached for later Settings visits.
+            assert s.platform.agents.readiness.len() == 4u64
+            // A later Settings refresh reuses the cache instead of probing again.
+            on_platform(ws, mut s, .RefreshAgents)
+            assert s.platform.agents.loaded && s.platform.agents.readiness.len() == 4u64
+        }
+    }
+}
