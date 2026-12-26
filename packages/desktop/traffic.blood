@@ -1,0 +1,63 @@
+namespace cutfac.desktop
+
+@derive(Copy)
+@repr(transparent)
+priv struct TrafficObject { priv raw: u64 }
+
+@repr(C)
+@derive(Copy)
+priv struct TrafficPoint {
+    x: f64
+    y: f64
+}
+
+@repr(C)
+@derive(Copy)
+priv struct TrafficRect {
+    x: f64
+    y: f64
+    width: f64
+    height: f64
+}
+
+pub extern service TrafficKit {
+    fn push() -> u64 = "objc_autoreleasePoolPush"
+    fn pop(pool: u64) = "objc_autoreleasePoolPop"
+    @objc_class("NSApplication") fn application() -> TrafficObject
+    @objc("sharedApplication") fn shared(cls: TrafficObject) -> TrafficObject
+    @objc("mainWindow") fn main_window(app: TrafficObject) -> Option<TrafficObject>
+    @objc("standardWindowButton:") fn button(window: TrafficObject, kind: u64) -> Option<TrafficObject>
+    @objc("frame") fn frame(obj: TrafficObject) -> TrafficRect
+    @objc("setFrameOrigin:") fn set_origin(obj: TrafficObject, move p: TrafficPoint)
+    @objc("superview") fn superview(obj: TrafficObject) -> Option<TrafficObject>
+    @objc("isFlipped") fn flipped(obj: TrafficObject) -> bool
+}
+
+// The original app places the close/minimize/zoom cluster at (18,18) from the
+// window's top-left (centers x=25/48/71, y=25; 23pt spacing). With a unified
+// toolbar macOS starts the 14pt buttons at (19,19); move them one point up and
+// left so the rendered circles match. No-op when the window is not found.
+pub fn align_traffic_lights() needs { TrafficKit } {
+    let pool = TrafficKit.push()
+    defer TrafficKit.pop(pool)
+    let app = TrafficKit.shared(TrafficKit.application())
+    let .Some(window) = TrafficKit.main_window(app) else { return }
+    let i = 0u64
+    while i < 3u64 {
+        if TrafficKit.button(window, i) is .Some(btn) {
+            let frame = TrafficKit.frame(btn)
+            let top = 18.0
+            let y = if TrafficKit.superview(btn) is .Some(sv) {
+                if TrafficKit.flipped(sv) {
+                    top
+                } else {
+                    TrafficKit.frame(sv).height - top - frame.height
+                }
+            } else {
+                top
+            }
+            TrafficKit.set_origin(btn, TrafficPoint { x: 18.0 + 23.0 * i.to_f64(), y })
+        }
+        i += 1u64
+    }
+}

@@ -9,7 +9,7 @@ priv struct HostObject { priv raw: u64 }
 pub bundle DesktopWorker = { HostNative, LicenseKit, PrivacyKit, QuotaKit, UpdateKit }
 pub bundle DesktopHost = {
     DesktopWorker, AppleKit, SpeechKit, LifecycleKit, MenuKit,
-    PlacementKit, ExportKit, std.os.Libc
+    PlacementKit, TrafficKit, ExportKit, std.os.Libc
 }
 
 // Release builders set this to the public ten-character Apple Team ID before
