@@ -4138,6 +4138,9 @@ priv fn draw_edit_stage(s: StudioState, mut v: ui.View<StudioMsg>, inner_w: f32,
                     edit_paint_overlay(s, vw, vh, mut c)
                 })
             }
+            if visible && edit_stage_shows_source_captions(s) {
+                draw_edit_saved_captions(s, mut v, vw, vh)
+            }
             if caption_mode {
                 draw_edit_caption_on_video(s, mut v, vw, vh)
             }
@@ -4153,8 +4156,89 @@ priv fn draw_edit_stage(s: StudioState, mut v: ui.View<StudioMsg>, inner_w: f32,
     }
 }
 
-priv fn draw_edit_caption_on_video(s: StudioState, mut v: ui.View<StudioMsg>, vw: f32, vh: f32) {
-    let text = s.edit.caption_draft.clone()
+/// True when the stage shows source footage of a composition rather than a render
+/// of the current revision, so saved captions must be overlaid in the view.
+fn edit_stage_shows_source_captions(s: StudioState) -> bool {
+    let .Some(comp) = s.selected_composition else { return false }
+    if edit_file_mode(s) || !s.chat.preview_feedback.is_empty() {
+        return false
+    }
+    if edit_preview_current(s, s.edit.revision) {
+        return false
+    }
+    if s.edit.published && cutfac.core.fm_get_str(comp.film, "output") == .Some(s.media.clone()) {
+        return false
+    }
+    cutfac.core.film_sources(comp.film.clone()).contains(s.media.clone())
+}
+
+/// Draw saved captions active at the playhead in the current scene. A draft that
+/// replaces an existing caption hides that saved caption (the draft is drawn separately).
+priv fn draw_edit_saved_captions(s: StudioState, mut v: ui.View<StudioMsg>, vw: f32, vh: f32) {
+    let .Some(comp) = s.selected_composition.clone() else { return }
+    let total = comp.total_frames()
+    if total == 0u64 {
+        return
+    }
+    let dur = edit_track_duration(s)
+    let raw_frame = if dur > 0.0 {
+        cutfac.core.frame_start(comp, edit_clamp_f64(s.playhead, 0.0, dur))
+    } else {
+        0u64
+    }
+    let frame = if raw_frame >= total { total - 1u64 } else { raw_frame }
+    let ix = edit_clip_at_frame(comp, frame)
+    if ix < 0 || ix.to_u64() >= comp.scenes.len() {
+        return
+    }
+    let .Some((sf, ef)) = edit_scene_range(comp, ix) else { return }
+    if frame < sf || frame >= ef {
+        return
+    }
+    let rel = frame - sf
+    let scene = comp.scenes[ix.to_u64()]
+    let editing_here = edit_has_caption_draft(s) && s.edit.caption_scene == ix
+    let skip_ix = if editing_here && !s.edit.caption_new { s.edit.caption_ix } else { -1i64 }
+    let i = 0u64
+    while i < scene.captions.len() {
+        let cap = scene.captions[i].clone()
+        let end = if cap.until == 0u64 { scene.frames } else { cap.until }
+        let active = rel >= cap.from && rel < end
+        let replaced = skip_ix >= 0 && i == skip_ix.to_u64()
+        if active && !replaced && !cap.text.trim().is_empty() {
+            let overlay_key = "edit-caption-saved-$i"
+            let text_key = "cap-text-saved-$i"
+            draw_edit_caption_overlay(
+                s,
+                mut v,
+                vw,
+                vh,
+                cap.text.clone(),
+                cap.font_size,
+                cap.color.clone(),
+                cap.x,
+                cap.y,
+                overlay_key,
+                text_key,
+            )
+        }
+        i += 1
+    }
+}
+
+priv fn draw_edit_caption_overlay(
+    s: StudioState,
+    mut v: ui.View<StudioMsg>,
+    vw: f32,
+    vh: f32,
+    text: str,
+    size: u64,
+    color_hex: str,
+    cx_in: f64,
+    cy_in: f64,
+    overlay_key: str,
+    text_key: str,
+) {
     if text.trim().is_empty() {
         return
     }
@@ -4164,15 +4248,15 @@ priv fn draw_edit_caption_on_video(s: StudioState, mut v: ui.View<StudioMsg>, vw
     } else if s.player.width > 0 && s.player.height > 0 {
         cw = s.player.width.to_f64()
     }
-    let font_px = edit_parse_font_size(s.edit.caption_size).to_f64()
+    let font_px = size.to_f64()
     if font_px <= 0.0 { font_px = 48.0 }
     let pt = (font_px * (vw.to_f64() / cw)).to_f32()
     if !(pt > 4.0) {
         return
     }
     let font_pt = if pt > 120.0 { 120.0 } else { pt }
-    let cx = edit_clamp_f64(s.edit.caption_x, 0.02, 0.98)
-    let cy = edit_clamp_f64(s.edit.caption_y, 0.02, 0.98)
+    let cx = edit_clamp_f64(cx_in, 0.02, 0.98)
+    let cy = edit_clamp_f64(cy_in, 0.02, 0.98)
     let font = th_font(font_pt, 600u16)
     let max_w = vw.to_f64() * 0.94
     let lines = text.split("\n")
@@ -4203,7 +4287,7 @@ priv fn draw_edit_caption_on_video(s: StudioState, mut v: ui.View<StudioMsg>, vw
     if my < 2.0 { my = 2.0 }
     if my + th > vh.to_f64() - 2.0 { my = vh.to_f64() - 2.0 - th }
     if my < 0.0 { my = 0.0 }
-    let ink = edit_parse_color(edit_caption_color_hex(s))
+    let ink = edit_parse_color(color_hex)
     let st = v.style(ui.Style {
         font: font
         color: .Some(ink)
@@ -4212,13 +4296,29 @@ priv fn draw_edit_caption_on_video(s: StudioState, mut v: ui.View<StudioMsg>, vw
         shadow_dy: 1.0
         shadow_alpha: 0.55
     })
-    v.col("edit-caption-overlay", ui.Box { w: .Fixed { pt: vw }, h: .Fixed { pt: vh }, gap: 0.0 }) { mut v =>
+    v.col(overlay_key, ui.Box { w: .Fixed { pt: vw }, h: .Fixed { pt: vh }, gap: 0.0 }) { mut v =>
         edit_space(mut v, "cap-top", my.to_f32())
         v.row("cap-line", ui.Box { w: .Fill, h: .Fixed { pt: th.to_f32() }, gap: 0.0 }) { mut v =>
             edit_gap_x(mut v, "cap-left", mx.to_f32())
-            v.text_box("cap-text", text, .Fixed { pt: tw.to_f32() }, .Fixed { pt: th.to_f32() }, st)
+            v.text_box(text_key, text.clone(), .Fixed { pt: tw.to_f32() }, .Fixed { pt: th.to_f32() }, st)
         }
     }
+}
+
+priv fn draw_edit_caption_on_video(s: StudioState, mut v: ui.View<StudioMsg>, vw: f32, vh: f32) {
+    draw_edit_caption_overlay(
+        s,
+        mut v,
+        vw,
+        vh,
+        s.edit.caption_draft.clone(),
+        edit_parse_font_size(s.edit.caption_size),
+        edit_caption_color_hex(s),
+        s.edit.caption_x,
+        s.edit.caption_y,
+        "edit-caption-overlay",
+        "cap-text",
+    )
 }
 
 priv fn draw_edit_range_overlay(s: StudioState, mut v: ui.View<StudioMsg>, inner_w: f32, h: f32, from: f64, until: f64) {

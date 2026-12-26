@@ -1870,3 +1870,139 @@ test "ruler press clears a caption range and new captions follow the selected ra
         }
     }
 }
+
+test "saved captions show on the source stage and the draft replaces only its caption" {
+    provide { std.sys.Host, cutfac.desktop.DesktopHost } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+            let ws = edit_test_ws()?
+            let id = edit_test_item(ws, "Stage captions")?
+            ws.write_bytes("items/$id/render.mp4", [1u8, 2u8])?
+            let s = edit_test_state(ws, id)
+            s.media = "render.mp4"
+            s.duration = 14.0
+            s.player.width = 1080
+            s.player.height = 1920
+            s.player.meta = PlayerMedia { fps: 30.0, duration: 14.0 }
+            s.playhead = 5.0
+            on_edit(ws, mut s, .Split)
+            s.playhead = 5.0
+            on_edit(ws, mut s, .AddCaption)
+            assert s.edit.caption_new && s.edit.caption_scene == 1
+            on_edit(ws, mut s, .CaptionText("아침 커피 20초"))
+            on_edit(ws, mut s, .ApplyCaption)
+            assert s.edit.load_error.is_empty()
+            assert !s.edit.caption_new
+            assert !s.edit.revision.is_empty()
+
+            // Render the stage with an external decoded source frame.
+            let .Some(slot) = ui.ExternalSlot.new(1u32) else { assert false; return }
+            let img = ui.ImageId.external(slot)
+            let st = s.clone()
+            st.media = "render.mp4"
+            st.duration = 14.0
+            st.player.frame = img
+            st.player.width = 1080
+            st.player.height = 1920
+            let scene = ui.Scene.open<StudioMsg>(512, 629.0, 746.0)
+            defer scene.close()
+            let sh = ui.Window.headless(.Dark)
+            let root = ui.key("edit-root")
+            let stage = root.child("edit-stage-row").child("edit-stage")
+            let saved0 = stage.child("edit-caption-saved-0").child("cap-line").child("cap-text-saved-0")
+            let draft = stage.child("edit-caption-overlay").child("cap-line").child("cap-text")
+            let times = [5.0f64, 7.9, 8.0, 9.0, 4.9]
+            let expect_saved = [true, true, false, false, false]
+            for i in 0..times.len() {
+                let probe = st.clone()
+                probe.playhead = times[i]
+                scene.invalidate()
+                let _ = scene.step_with(probe, mut sh, ui.OutlineText {}, edit_test_draw)
+                let seen = scene.rect_of(saved0)
+                assert seen.is_some() == expect_saved[i]
+                if seen is .Some(r) {
+                    assert r.w > 0.0 && r.h > 0.0
+                }
+                // No caption draft is open, so the draft overlay never shows.
+                assert scene.rect_of(draft).is_none()
+            }
+
+            // Re-editing the caption hides its saved copy and draws only the draft.
+            let editing = st.clone()
+            editing.playhead = 5.0
+            on_edit(ws, mut editing, .SelectCaption(1, 0))
+            assert editing.edit.caption_scene == 1 && editing.edit.caption_ix == 0
+            editing.edit.caption_draft = "아침 커피 20초!"
+            scene.invalidate()
+            let _ = scene.step_with(editing, mut sh, ui.OutlineText {}, edit_test_draw)
+            assert scene.rect_of(saved0).is_none()
+            assert scene.rect_of(draft).is_some()
+            // At a later time the replaced caption is still hidden, and the draft shows.
+            let editing_late = editing.clone()
+            editing_late.playhead = 7.9
+            scene.invalidate()
+            let _ = scene.step_with(editing_late, mut sh, ui.OutlineText {}, edit_test_draw)
+            assert scene.rect_of(saved0).is_none()
+            assert scene.rect_of(draft).is_some()
+
+            // Another saved caption in the same scene still shows while editing the first.
+            let with_other = editing.clone()
+            with_other.playhead = 6.5
+            let .Some(other_comp) = with_other.selected_composition.clone() else { assert false; return }
+            other_comp.scenes[1].captions.push(cutfac.core.CaptionLayer {
+                id: "cap-2",
+                text: "둘째 자막",
+                x: 0.5,
+                y: 0.3,
+                font_size: 30,
+                color: "#FFFFFF",
+                from: 30,
+                until: 60,
+            })
+            with_other.selected_composition = .Some(other_comp)
+            let other_saved = stage.child("edit-caption-saved-1").child("cap-line").child("cap-text-saved-1")
+            scene.invalidate()
+            let _ = scene.step_with(with_other, mut sh, ui.OutlineText {}, edit_test_draw)
+            assert scene.rect_of(saved0).is_none()
+            assert scene.rect_of(other_saved).is_some()
+            assert scene.rect_of(draft).is_some()
+
+            // A current preview already contains the rendered captions: no extra overlay.
+            let preview = st.clone()
+            preview.playhead = 5.0
+            preview.edit.preview_status = "ready"
+            preview.edit.preview_revision = preview.edit.revision.clone()
+            preview.edit.preview_item = id.clone()
+            preview.edit.preview_file = preview.media.clone()
+            scene.invalidate()
+            let _ = scene.step_with(preview, mut sh, ui.OutlineText {}, edit_test_draw)
+            assert scene.rect_of(saved0).is_none()
+            assert scene.rect_of(draft).is_none()
+
+            // The published output is also a render of the current revision: no overlay.
+            let published = st.clone()
+            published.playhead = 5.0
+            published.edit.published = true
+            let .Some(pub_comp) = published.selected_composition.clone() else { assert false; return }
+            let output = cutfac.core.fm_get_str(pub_comp.film, "output") ?? ""
+            assert !output.is_empty()
+            published.media = output.clone()
+            published.edit.source_file = ""
+            scene.invalidate()
+            let _ = scene.step_with(published, mut sh, ui.OutlineText {}, edit_test_draw)
+            assert scene.rect_of(saved0).is_none()
+            assert scene.rect_of(draft).is_none()
+
+            // An earlier render (not one of the film's sources) already has its pixels: no overlay.
+            let earlier = st.clone()
+            earlier.playhead = 5.0
+            earlier.media = "draft-v1.mp4"
+            let .Some(earlier_comp) = earlier.selected_composition.clone() else { assert false; return }
+            assert !cutfac.core.film_sources(earlier_comp.film).contains(earlier.media.clone())
+            scene.invalidate()
+            let _ = scene.step_with(earlier, mut sh, ui.OutlineText {}, edit_test_draw)
+            assert scene.rect_of(stage.child("edit-stage-frame")).is_some()
+            assert scene.rect_of(saved0).is_none()
+            assert scene.rect_of(draft).is_none()
+        }
+    }
+}
