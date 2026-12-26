@@ -184,7 +184,7 @@ priv fn imp_stream_copy(src_fd: std.os.Fd, dst_fd: std.os.Fd, expected_len: u64)
 }
 
 /// Stream the source into a new staged file with default (unlocked) attributes.
-priv fn imp_write_stage(ws: Workspace, item_rel: str, real_source: str, expected_len: u64) -> Option<str> needs { std.sys.Fs } fails { WorkspaceError } {
+priv fn imp_write_stage_stream(ws: Workspace, item_rel: str, real_source: str, expected_len: u64) -> Option<str> needs { std.sys.Fs } fails { WorkspaceError } {
     let (stage_rel, stage_abs, dst_fd) = imp_create_stage(ws, item_rel)?
     let src_fd_opt: Option<std.os.Fd> = try {
         .Some(std.sys.Fs.open(real_source.clone(), std.sys.OpenHow.Read)?)
@@ -211,6 +211,114 @@ priv fn imp_write_stage(ws: Workspace, item_rel: str, real_source: str, expected
     }
     let _ = stage_rel
     .Some(stage_abs)
+}
+
+/// Clone the source into the staged file with `/bin/cp -c` (APFS clone, ordinary copy when the
+/// filesystem cannot clone), then strip inherited flags and keep the staged mode at 0600.
+/// Returns `.None` when cloning is unavailable or the staged file does not verify, so the caller
+/// falls back to the stream copy.
+priv fn imp_try_clone_stage(ws: Workspace, item_rel: str, real_source: str, expected_len: u64) -> Option<str> needs { std.sys.Fs, std.sys.Process } fails { WorkspaceError } {
+    let (_stage_rel, stage_abs, reserved) = imp_create_stage(ws, item_rel)?
+    std.sys.Fs.close_quiet(move reserved)
+
+    let before: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(real_source.clone())?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(initial) = before else {
+        imp_remove_staged(stage_abs.clone())
+        return .None
+    }
+    if initial.kind != .File || initial.len != expected_len {
+        imp_remove_staged(stage_abs.clone())
+        return .None
+    }
+
+    let cloned: bool = try {
+        let cmd = std.sys.command("/bin/cp")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, real_source.clone())
+        std.sys.arg(mut cmd, stage_abs.clone())
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+        std.sys.Nonzero { .. } => false
+    }
+    if !cloned {
+        imp_remove_staged(stage_abs.clone())
+        return .None
+    }
+
+    let verified = try {
+        let source_after = std.sys.Fs.stat(real_source.clone())?
+        let staged = std.sys.Fs.lstat(stage_abs.clone())?
+        source_after.kind == .File && source_after.len == expected_len &&
+            staged.kind == .File && staged.len == expected_len
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !verified {
+        imp_remove_staged(stage_abs.clone())
+        return .None
+    }
+
+    let cleared: bool = try {
+        let cmd = std.sys.command("/usr/bin/chflags")
+        std.sys.arg(mut cmd, "nouchg")
+        std.sys.arg(mut cmd, stage_abs.clone())
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+        std.sys.Nonzero { .. } => false
+    }
+    if !cleared {
+        imp_remove_staged(stage_abs.clone())
+        return .None
+    }
+
+    let opened: Option<std.os.Fd> = try {
+        .Some(std.sys.Fs.open(stage_abs.clone(), std.sys.OpenHow.ReadWriteNoFollow)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(stage_fd) = opened else {
+        imp_remove_staged(stage_abs.clone())
+        return .None
+    }
+    let mode_ok: bool = try {
+        let st = std.sys.Fs.stat_fd(stage_fd)?
+        let lst = std.sys.Fs.lstat(stage_abs.clone())?
+        let same = match (lst.file_id(), st.file_id()) {
+            (.Some(left), .Some(right)) => left == right
+            _ => false
+        }
+        if st.kind != .File || st.len != expected_len || !same {
+            false
+        } else {
+            std.sys.set_file_mode(stage_fd, 384u32)?
+            true
+        }
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    std.sys.Fs.close_quiet(move stage_fd)
+    if !mode_ok {
+        imp_remove_staged(stage_abs.clone())
+        return .None
+    }
+    .Some(stage_abs)
+}
+
+/// Copy the source into a new staged file, preferring an APFS clone and falling back to a
+/// bounded stream copy.
+priv fn imp_write_stage(ws: Workspace, item_rel: str, real_source: str, expected_len: u64) -> Option<str> needs { std.sys.Fs, std.sys.Process } fails { WorkspaceError } {
+    match imp_try_clone_stage(ws, item_rel.clone(), real_source.clone(), expected_len)? {
+        .Some(stage_abs) => .Some(stage_abs)
+        .None => imp_write_stage_stream(ws, item_rel, real_source, expected_len)?
+    }
 }
 
 /// Copy a local video or image file into an item folder and return its workspace-relative path.

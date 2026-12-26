@@ -140,6 +140,46 @@ test "import resolves a symlinked source to the real file" {
     }
 }
 
+test "import clones a large sparse source without streaming it and keeps mode 0600" {
+    provide { std.sys.Host } {
+        if !std.os.macos() { return }
+        let t = std.test.TempDir.with_prefix("cutfac-import-sparse-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let base = std.test.TempDir.path(t)
+        let root = "$base/studio"
+        let _ = init_workspace(root, "Sparse", "queue")?
+        let ws = open_workspace(root)?
+        let (id, _) = create_item(ws, "Sparse clip", "", "", "")?
+        let source = "$base/large.mp4"
+        let created = std.sys.Fs.open(source.clone(), std.sys.OpenHow.ReadWriteCreate)?
+        let truncated: bool = try {
+            std.sys.Fs.truncate(created, 2147483648)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        std.sys.Fs.close_quiet(move created)
+        assert truncated
+        let started = std.sys.Clock.now()
+        let rel = import_item_media(ws, id.clone(), source.clone())?
+        let elapsed_ns = std.sys.Clock.now() - started
+        assert rel == "items/$id/large.mp4"
+        let copied = ws.stat(rel.clone())?
+        assert copied.len == 2147483648
+        assert (copied.mode & 511) == 384
+        // Streaming 2 GB takes seconds; an APFS clone with its guards stays well under a second.
+        assert elapsed_ns < 200_000_000
+        let entries = ws.list_dir("items/$id")?
+        let staged = false
+        for entry in entries {
+            if entry.name.starts_with(".staged-import-") {
+                staged = true
+            }
+        }
+        assert !staged
+    }
+}
+
 priv fn imi_test_chflags(path: str, lock: bool) -> bool needs { std.sys.Process } {
     let cmd = std.sys.command("chflags")
     std.sys.arg(mut cmd, if lock { "uchg" } else { "nouchg" })
