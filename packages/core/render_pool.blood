@@ -212,10 +212,19 @@ priv fn pool_run_blocking(
     move tasks: Vec<RenderTask>,
     stop_rel: str,
     tool: str,
-    nice: bool,
     on_frames: u64 -> (),
 ) -> Vec<RenderTaskDone> needs { std.sys.Fs, std.sys.Process } fails { WorkspaceError, MediaError } {
     let count = tasks.len()
+    let pending: Vec<Option<RenderTask>> = []
+    let outputs: Vec<str> = []
+    let ids: Vec<str> = []
+    let frames: Vec<u64> = []
+    for task in move tasks {
+        ids.push(task.id.clone())
+        outputs.push(task.output.clone())
+        frames.push(task.frames)
+        pending.push(.Some(task))
+    }
     let results: Vec<RenderTaskDone> = []
     ws.mkdir(RP_LOCK_DIR)?
     let done_frames: u64 = 0
@@ -224,21 +233,17 @@ priv fn pool_run_blocking(
         if pool_stop_requested(ws, stop_rel) {
             fail MediaError.CommandFailed { tool: "render", message: "Render cancelled" }
         }
-        let _ = nice
-        let lane = tasks[i].lane
+        let opt_task = std.mem.take(mut pending[i])
+        let .Some(task) = opt_task else {
+            fail MediaError.CommandFailed { tool: tool.clone(), message: "Missing render task" }
+        }
+        let lane = task.lane
         let lock_opt: Option<std.os.Fd> = if lane is .Picture | .Sound {
             .Some(pool_acquire_wait(ws, lane, i, stop_rel)?)
         } else {
             .None
         }
-        let cmd = pool_command(tool, move RenderTask {
-            id: tasks[i].id.clone(),
-            lane,
-            args: tasks[i].args.clone(),
-            output: tasks[i].output.clone(),
-            frames: tasks[i].frames,
-            progress: false,
-        }, false)
+        let cmd = pool_command(tool, move task, false)
         let out = match try std.sys.Process.run_status(cmd) {
             .Ok(out) => out,
             .Err(e) => {
@@ -254,8 +259,8 @@ priv fn pool_run_blocking(
         if code != 0 {
             let r = 0u64
             while r < count {
-                if tasks[r].output != "" && r >= i {
-                    pool_remove_output(ws, tasks[r].output)
+                if outputs[r] != "" && r >= i {
+                    pool_remove_output(ws, outputs[r].clone())
                 }
                 r += 1
             }
@@ -267,11 +272,11 @@ priv fn pool_run_blocking(
             }
             fail MediaError.CommandFailed { tool: tool.clone(), message }
         }
-        if tasks[i].frames > 0 {
-            done_frames += tasks[i].frames
+        if frames[i] > 0 {
+            done_frames += frames[i]
             on_frames(done_frames)
         }
-        results.push(RenderTaskDone { id: tasks[i].id.clone(), code })
+        results.push(RenderTaskDone { id: ids[i].clone(), code })
         i += 1
     }
     results
@@ -389,14 +394,15 @@ priv fn pool_finish(move active: PoolActive) -> (i64, str) needs { std.sys.Fs, s
     let _ = index
     let _ = line
     let _ = frames
-    pool_release_lock(move lock)
     let err_text = pool_bytes_text(move err)
+    // Reap before unlocking so a waiting job never starts beside this child.
     let code = try {
         let exit = std.sys.IoChild.close_exit(move child)?
         pool_exit_code(exit)
     } catch {
         std.sys.IoError { .. } => -1
     }
+    pool_release_lock(move lock)
     (code, err_text)
 }
 
@@ -406,8 +412,9 @@ priv fn pool_abort(move active: PoolActive) needs { std.sys.Fs, std.sys.Process 
     let _ = line
     let _ = err
     let _ = frames
-    pool_release_lock(move lock)
+    // Kill and reap first; the slot stays held until the child is gone.
     std.sys.IoChild.abort(move child)
+    pool_release_lock(move lock)
 }
 
 priv fn pool_release_lock(move slot: Option<std.os.Fd>) needs { std.sys.Fs } {
@@ -442,10 +449,19 @@ pub fn render_pool_run(
         return results
     }
     if !std.sys.allows_native_spawn() {
-        return pool_run_blocking(ws, move tasks, stop_rel, tool, nice, on_frames)?
+        return pool_run_blocking(ws, move tasks, stop_rel, tool, on_frames)?
     }
     ws.mkdir(RP_LOCK_DIR)?
-    let jobs = tasks
+    let pending: Vec<Option<RenderTask>> = []
+    let task_ids: Vec<str> = []
+    let task_outputs: Vec<str> = []
+    let task_frames: Vec<u64> = []
+    for task in move tasks {
+        task_ids.push(task.id.clone())
+        task_outputs.push(task.output.clone())
+        task_frames.push(task.frames)
+        pending.push(.Some(task))
+    }
     let state: Vec<u64> = [] // 0 waiting, 1 running, 2 done, 3 failed
     let frames: Vec<u64> = []
     let children = std.Vec.new_linear<PoolActive>()
@@ -478,7 +494,12 @@ pub fn render_pool_run(
         while k < count && !failed && !stopped {
             let idx = (k + pass) % count
             if state[idx] == 0 {
-                let lane = jobs[idx].lane
+                let opt_task = std.mem.take(mut pending[idx])
+                let .Some(task) = opt_task else {
+                    k += 1
+                    continue
+                }
+                let lane = task.lane
                 let mut_ready = true
                 let lock_fd: Option<std.os.Fd> = if lane is .Picture | .Sound {
                     match try pool_acquire(ws, lane, idx) {
@@ -501,14 +522,6 @@ pub fn render_pool_run(
                     .None
                 }
                 if mut_ready && !failed {
-                    let task = RenderTask {
-                        id: jobs[idx].id.clone(),
-                        lane,
-                        args: jobs[idx].args.clone(),
-                        output: jobs[idx].output.clone(),
-                        frames: jobs[idx].frames,
-                        progress: jobs[idx].progress,
-                    }
                     match pool_spawn(tool, move task, nice) {
                         .Ok(child) => {
                             let line = std.bytes.Bytes.with_capacity(64)
@@ -532,6 +545,7 @@ pub fn render_pool_run(
                     }
                 } else {
                     pool_release_lock(move lock_fd)
+                    pending[idx] = .Some(task)
                 }
             }
             k += 1
@@ -554,7 +568,7 @@ pub fn render_pool_run(
                 return
             }
             let idx = item.index
-            let polled = pool_poll(mut item, mut chunk, RP_SLICE_NS, jobs[idx].frames)
+            let polled = pool_poll(mut item, mut chunk, RP_SLICE_NS, task_frames[idx])
             match polled {
                 .Alive => {
                     if item.frames > frames[idx] {
@@ -566,7 +580,7 @@ pub fn render_pool_run(
                     let (code, err_text) = pool_finish(move item)
                     if code == 0 {
                         state[idx] = 2
-                        frames[idx] = jobs[idx].frames
+                        frames[idx] = task_frames[idx]
                         finished += 1
                     } else {
                         state[idx] = 3
@@ -624,7 +638,7 @@ pub fn render_pool_run(
     let r: u64 = 0
     while r < count {
         if stopped || (failed && state[r] != 2) {
-            pool_remove_output(ws, jobs[r].output)
+            pool_remove_output(ws, task_outputs[r].clone())
         }
         r += 1
     }
@@ -647,7 +661,7 @@ pub fn render_pool_run(
     }
     let q: u64 = 0
     while q < count {
-        results.push(RenderTaskDone { id: jobs[q].id.clone(), code: 0 })
+        results.push(RenderTaskDone { id: task_ids[q].clone(), code: 0 })
         q += 1
     }
     results

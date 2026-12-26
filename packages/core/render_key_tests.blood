@@ -1,0 +1,255 @@
+namespace cutfac.core
+
+// Picture-part cache key tests: every visible field (including unknown fields
+// and scene3d contents/GLB bytes) changes the key; id/originId/audio/volume and
+// field order do not.
+
+priv const RK_AUDIO: str = "{\"src\":\"references/a.wav\",\"volume\":0.5,\"speed\":1.5,\"offset\":2}"
+priv const RK_CLIPAUDIO: str = "{\"src\":\"references/b.wav\",\"volume\":0.25,\"speed\":1.25}"
+priv const RK_VIDEO: str = "{\"src\":\"references/clip.mp4\",\"offset\":12,\"phase\":0.375,\"speed\":1.25,\"volume\":0.5,\"futureWarp\":3.5}"
+
+priv fn rk_info() -> ReFilmInfo {
+    ReFilmInfo {
+        width: 320,
+        height: 240,
+        num: 24,
+        den: 1,
+        total: 24,
+        scene_count: 1,
+        output: "out.mp4",
+    }
+}
+
+priv fn rk_assets() -> Vec<FilmAsset> {
+    [
+        FilmAsset { src: "references/clip.mp4", digest: "clip-digest-1" },
+        FilmAsset { src: "references/alt.mp4", digest: "clip-digest-2" },
+        FilmAsset { src: "references/img.png", digest: "img-digest-1" },
+        FilmAsset { src: "references/img2.png", digest: "img-digest-2" },
+        FilmAsset { src: "references/model.glb", digest: "glb-digest-1" },
+        FilmAsset { src: "references/model2.glb", digest: "glb-digest-2" },
+    ]
+}
+
+priv fn rk_assets_with(src: str, digest: str) -> Vec<FilmAsset> {
+    let out: Vec<FilmAsset> = []
+    for asset in rk_assets() {
+        if asset.src == src {
+            out.push(FilmAsset { src: src.clone(), digest: digest.clone() })
+        } else {
+            out.push(asset.clone())
+        }
+    }
+    out
+}
+
+priv fn rk_assets_without(src: str) -> Vec<FilmAsset> {
+    let out: Vec<FilmAsset> = []
+    for asset in rk_assets() {
+        if asset.src != src {
+            out.push(asset.clone())
+        }
+    }
+    out
+}
+
+priv fn rk_key(scene_json: str, assets: Vec<FilmAsset>) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { std.json.Bad, WorkspaceError, MediaError } {
+    let value = std.json.Value.parse(scene_json)?
+    let cache = ReCache { engine: "rk-engine", files: [], fonts: .Some("rk-font") }
+    re_cache_picture_key(mut cache, value, 0, 24, rk_info(), assets)?
+}
+
+priv fn rk_scene(layer_json: str, extra_fields: str, video_json: str) -> str {
+    let out = "{\"id\":\"s\",\"frames\":24,\"background\":\"#101010\","
+    if !extra_fields.is_empty() {
+        out.push(extra_fields)
+        out.push(",")
+    }
+    out.push("\"layers\":[")
+    out.push(layer_json)
+    out.push("],\"video\":")
+    out.push(video_json)
+    out.push("}")
+    out
+}
+
+priv fn rk_expect_changes(
+    base: str,
+    base_key: str,
+    cases: Vec<(str, str)>,
+    assets: Vec<FilmAsset>,
+) -> () needs { std.sys.Fs, std.sys.Process } fails { std.json.Bad, WorkspaceError, MediaError } {
+    for pair in cases {
+        let old = pair.0
+        let replacement = pair.1
+        let mutated = base.replace(old, replacement.clone())
+        assert mutated != base
+        let key = rk_key(mutated.clone(), assets)?
+        assert key != base_key
+    }
+}
+
+priv fn rk_expect_unchanged(
+    base: str,
+    base_key: str,
+    cases: Vec<(str, str)>,
+    assets: Vec<FilmAsset>,
+) -> () needs { std.sys.Fs, std.sys.Process } fails { std.json.Bad, WorkspaceError, MediaError } {
+    for pair in cases {
+        let old = pair.0
+        let replacement = pair.1
+        let mutated = base.replace(old, replacement.clone())
+        assert mutated != base
+        let key = rk_key(mutated.clone(), assets)?
+        assert key == base_key
+    }
+}
+
+test "layer keys cover every visible field and scene3d GLB bytes" {
+    provide { std.sys.Host } {
+        let assets = rk_assets()
+        let video = "{\"src\":\"references/clip.mp4\"}"
+
+        let text = r##"{"kind":"text","id":"layer-id","originId":"origin-id","text":"HELLO","size":20,"color":"#123456","x":101.25,"y":202.5,"toX":303.75,"toY":404.5,"from":0,"until":24,"motion":{"from":-2,"until":26},"easing":"easeIn","opacity":0.75,"scaleX":1.1,"scaleY":1.2,"toScaleX":1.3,"toScaleY":1.4,"rotation":7.25,"toRotation":8.25,"anchorX":0.25,"anchorY":0.7,"linked":false}"##
+        let text_scene = rk_scene(text, "", video)
+        let text_key = rk_key(text_scene.clone(), assets.clone())?
+        rk_expect_changes(text_scene.clone(), text_key.clone(), [
+            ("HELLO", "HELLO2"), ("\"x\":101.25", "\"x\":102.25"), ("\"y\":202.5", "\"y\":202.6"),
+            ("\"toX\":303.75", "\"toX\":303.8"), ("\"toY\":404.5", "\"toY\":404.6"),
+            ("\"from\":-2", "\"from\":-1.5"), ("\"until\":26", "\"until\":27"),
+            ("\"easeIn\"", "\"easeOut\""), ("\"opacity\":0.75", "\"opacity\":0.8"),
+            ("\"scaleX\":1.1", "\"scaleX\":1.15"), ("\"scaleY\":1.2", "\"scaleY\":1.25"),
+            ("\"toScaleX\":1.3", "\"toScaleX\":1.35"), ("\"toScaleY\":1.4", "\"toScaleY\":1.45"),
+            ("\"rotation\":7.25", "\"rotation\":7.3"), ("\"toRotation\":8.25", "\"toRotation\":8.3"),
+            ("\"anchorX\":0.25", "\"anchorX\":0.3"), ("\"anchorY\":0.7", "\"anchorY\":0.8"),
+            ("\"linked\":false", "\"linked\":true"),
+            ("\"linked\":false}", "\"linked\":false,\"futureFx\":1}"),
+        ], assets.clone())?
+        rk_expect_changes(text_scene.clone(), text_key.clone(), [
+            ("\"size\":20", "\"size\":21"), ("\"#123456\"", "\"#654321\""),
+            ("\"from\":0", "\"from\":1"), ("\"until\":24", "\"until\":23"),
+        ], assets.clone())?
+        rk_expect_unchanged(text_scene.clone(), text_key.clone(), [
+            ("layer-id", "layer-id-2"), ("origin-id", "origin-id-2"),
+        ], assets.clone())?
+
+        let box = r##"{"kind":"box","id":"box-id","originId":"box-origin","x":110,"y":120,"width":50.5,"height":40.25,"color":"#112233","radius":7.5,"gradient":{"to":"#445566","angle":33.5},"border":{"color":"#778899","width":2.5},"shadow":{"color":"#000000","blur":3.5,"offsetX":4.5,"offsetY":-5.5,"opacity":0.6},"opacity":0.9,"from":0,"until":24}"##
+        let box_scene = rk_scene(box, "", video)
+        let box_key = rk_key(box_scene.clone(), assets.clone())?
+        rk_expect_changes(box_scene.clone(), box_key.clone(), [
+            ("110", "111"), ("120", "121"), ("50.5", "50.6"), ("40.25", "40.3"),
+            ("\"#112233\"", "\"#332211\""), ("7.5", "7.6"), ("\"#445566\"", "\"#665544\""),
+            ("33.5", "33.6"), ("\"#778899\"", "\"#998877\""), ("2.5", "2.6"),
+            ("3.5", "3.6"), ("4.5", "4.6"), ("-5.5", "-5.4"), ("0.6", "0.7"),
+            ("0.9", "0.95"), ("\"from\":0", "\"from\":1"),
+            ("\"until\":24", "\"until\":23"),
+        ], assets.clone())?
+        rk_expect_unchanged(box_scene.clone(), box_key.clone(), [
+            ("box-id", "box-id-2"), ("box-origin", "box-origin-2"),
+        ], assets.clone())?
+
+        let image = r##"{"kind":"image","id":"img-id","originId":"img-origin","src":"references/img.png","width":120,"height":80,"x":150,"y":140,"fit":"cover","radius":4.5,"opacity":0.8,"from":0,"until":24}"##
+        let image_scene = rk_scene(image, "", video)
+        let image_key = rk_key(image_scene.clone(), assets.clone())?
+        rk_expect_changes(image_scene.clone(), image_key.clone(), [
+            ("120", "121"), ("80", "81"), ("150", "151"), ("140", "141"),
+            ("\"cover\"", "\"contain\""), ("4.5", "4.6"), ("0.8", "0.85"),
+            ("\"from\":0", "\"from\":1"), ("\"until\":24", "\"until\":23"),
+        ], assets.clone())?
+        rk_expect_unchanged(image_scene.clone(), image_key.clone(), [
+            ("img-id", "img-id-2"), ("img-origin", "img-origin-2"),
+        ], assets.clone())?
+        let image_bytes_key = rk_key(image_scene.clone(), rk_assets_with("references/img.png", "img-digest-2"))?
+        assert image_bytes_key != image_key
+        assert image_key == rk_key(image_scene.clone(), rk_assets_with("references/img.png", "img-digest-1"))?
+        let after_src = image_scene.replace("references/img.png", "references/img2.png")
+        assert rk_key(after_src, assets.clone())? != image_key
+        let unpinned = try {
+            let _ = rk_key(image_scene.clone(), rk_assets_without("references/img.png"))?
+            false
+        } catch {
+            WorkspaceError.InvalidConfig { message } => message.contains("Unpinned picture source")
+            err => fail err
+        }
+        assert unpinned
+
+        let stage3d = r##"{"kind":"scene3d","id":"stage","originId":"stage-origin","x":210,"y":160,"width":64,"height":64,"from":0,"until":24,"motion":{"from":-3,"until":25},"easing":"easeOut","opacity":0.82,"background":"#0a0b0c","environment":"studio","toneMappingExposure":1.15,"futureLight":0.5,"camera":{"fov":45.5,"position":[0.5,1.25,4.75],"target":[0.25,0.5,0.75],"near":0.2,"far":120.5},"lights":[{"kind":"ambient","color":"#8899aa","intensity":81.5},{"kind":"directional","color":"#ffeedd","intensity":82.5,"position":[11.5,12.5,13.5],"target":[14.5,15.5,16.5]}],"objects":[{"kind":"glb","id":"toy","src":"references/model.glb","clipName":"Idle","clipSpeed":1.5,"clipOffset":0.75,"clipLoop":true,"normalizeHeight":1.75,"castShadow":true,"receiveShadow":false,"position":[21.5,22.5,23.5],"rotation":[24.5,25.5,26.5],"scale":[27.5,28.5,29.5],"toPosition":[31.5,32.5,33.5],"toRotation":[34.5,35.5,36.5],"toScale":[37.5,38.5,39.5],"visible":true}]}"##
+        let stage_scene = rk_scene(stage3d, "", video)
+        let stage_key = rk_key(stage_scene.clone(), assets.clone())?
+        rk_expect_changes(stage_scene.clone(), stage_key.clone(), [
+            ("210", "211"), ("160", "161"), ("\"studio\"", "\"none\""),
+            ("\"width\":64", "\"width\":65"), ("\"height\":64", "\"height\":65"),
+            ("\"from\":0", "\"from\":1"), ("\"until\":24", "\"until\":23"),
+            ("1.15", "1.16"), ("0.5", "0.6"), ("45.5", "45.6"),
+            ("0.5,1.25,4.75", "0.6,1.25,4.75"), ("0.2", "0.21"), ("120.5", "120.6"),
+            ("81.5", "81.6"), ("82.5", "82.6"), ("11.5", "11.6"), ("12.5", "12.6"),
+            ("13.5", "13.6"), ("14.5", "14.6"), ("15.5", "15.6"), ("16.5", "16.6"),
+            ("\"Idle\"", "\"Walk\""), ("1.5", "1.6"), ("0.75", "0.76"),
+            ("\"clipLoop\":true", "\"clipLoop\":false"), ("1.75", "1.76"),
+            ("\"castShadow\":true", "\"castShadow\":false"),
+            ("\"receiveShadow\":false", "\"receiveShadow\":true"),
+            ("21.5", "21.6"), ("22.5", "22.6"), ("23.5", "23.6"),
+            ("24.5", "24.6"), ("25.5", "25.6"), ("26.5", "26.6"),
+            ("27.5", "27.6"), ("28.5", "28.6"), ("29.5", "29.6"),
+            ("31.5", "31.6"), ("32.5", "32.6"), ("33.5", "33.6"),
+            ("34.5", "34.6"), ("35.5", "35.6"), ("36.5", "36.6"),
+            ("37.5", "37.6"), ("38.5", "38.6"), ("39.5", "39.6"),
+            ("\"visible\":true", "\"visible\":false"), ("-3", "-2.5"), ("25}", "26}"),
+            ("\"easeOut\"", "\"easeIn\""), ("#0a0b0c", "#0d0e0f"), ("0.82", "0.83"),
+            ("references/model.glb", "references/model2.glb"),
+        ], assets.clone())?
+        rk_expect_unchanged(stage_scene.clone(), stage_key.clone(), [
+            ("\"id\":\"stage\"", "\"id\":\"stage2\""), ("stage-origin", "stage-origin-2"),
+        ], assets.clone())?
+        let glb_bytes_key = rk_key(stage_scene.clone(), rk_assets_with("references/model.glb", "glb-digest-2"))?
+        assert glb_bytes_key != stage_key
+        let unpinned_glb = try {
+            let _ = rk_key(stage_scene.clone(), rk_assets_without("references/model.glb"))?
+            false
+        } catch {
+            WorkspaceError.InvalidConfig { message } => message.contains("Unpinned picture source")
+            err => fail err
+        }
+        assert unpinned_glb
+    }
+}
+
+test "scene and video keys hash denylisted fields and key order does not matter" {
+    provide { std.sys.Host } {
+        let assets = rk_assets()
+        let video = "{\"src\":\"references/clip.mp4\",\"offset\":12,\"phase\":0.375,\"speed\":1.25,\"volume\":0.5,\"futureWarp\":3.5}"
+        let extra = "\"grade\":{\"exposure\":0.25,\"contrast\":1.25,\"saturation\":1.15,\"temperature\":0.125,\"tint\":-0.25,\"vignette\":0.35},\"blur\":{\"radius\":1.75},\"futureLook\":{\"strength\":0.5},\"clip\":{\"id\":\"clip-id\",\"from\":0,\"until\":24},\"fadeIn\":4,\"fadeInOffset\":1,\"fadeOut\":6,\"fadeOutOffset\":2,\"audio\":{\"src\":\"references/a.wav\",\"volume\":0.5,\"speed\":1.5,\"offset\":2},\"clipAudio\":{\"src\":\"references/b.wav\",\"volume\":0.25,\"speed\":1.25}"
+        let base = rk_scene("", extra, video)
+        let base_key = rk_key(base.clone(), assets.clone())?
+        rk_expect_changes(base.clone(), base_key.clone(), [
+            ("#101010", "#121212"), ("0.25", "0.3"), ("1.25", "1.3"),
+            ("1.15", "1.2"), ("0.125", "0.13"), ("-0.25", "-0.2"),
+            ("0.35", "0.4"), ("1.75", "1.8"), ("0.5}", "0.6}"),
+            ("\"fadeIn\":4", "\"fadeIn\":5"), ("\"fadeOut\":6", "\"fadeOut\":7"),
+            ("\"fadeInOffset\":1", "\"fadeInOffset\":2"),
+            ("\"fadeOutOffset\":2", "\"fadeOutOffset\":3"),
+            ("\"offset\":12", "\"offset\":13"), ("\"phase\":0.375", "\"phase\":0.4"),
+            ("\"speed\":1.25", "\"speed\":1.5"), ("3.5", "3.6"),
+            ("references/clip.mp4", "references/alt.mp4"),
+        ], assets.clone())?
+        rk_expect_unchanged(base.clone(), base_key.clone(), [
+            ("\"id\":\"s\"", "\"id\":\"s2\""), ("\"clip-id\"", "\"clip-id-2\""),
+            ("\"from\":0,\"until\":24", "\"from\":1,\"until\":23"),
+            ("\"volume\":0.5,\"speed\":1.5,\"offset\":2", "\"volume\":0.7,\"speed\":1.7,\"offset\":3"),
+            ("\"volume\":0.25,\"speed\":1.25", "\"volume\":0.4,\"speed\":1.1"),
+            ("\"volume\":0.5,\"futureWarp\"", "\"volume\":0.75,\"futureWarp\""),
+        ], assets.clone())?
+        let clip_bytes = rk_key(base.clone(), rk_assets_with("references/clip.mp4", "clip-digest-9"))?
+        assert clip_bytes != base_key
+
+        // Reordering object keys at any depth must not change the key.
+        let reordered_layer = r##"{"linked":false,"anchorY":0.75,"anchorX":0.25,"toRotation":8.25,"rotation":7.25,"toScaleY":1.4,"toScaleX":1.3,"scaleY":1.2,"scaleX":1.1,"opacity":0.75,"easing":"easeIn","motion":{"until":26,"from":-2},"until":24,"from":0,"toY":404.5,"toX":303.75,"y":202.5,"x":101.25,"color":"#123456","size":20,"text":"HELLO","originId":"origin-id","id":"layer-id","kind":"text"}"##
+        let reordered_video = "{\"futureWarp\":3.5,\"volume\":0.5,\"speed\":1.25,\"phase\":0.375,\"offset\":12,\"src\":\"references/clip.mp4\"}"
+        let reordered_extra = "\"clipAudio\":{\"speed\":1.25,\"volume\":0.25,\"src\":\"references/b.wav\"},\"audio\":{\"offset\":2,\"speed\":1.5,\"volume\":0.5,\"src\":\"references/a.wav\"},\"fadeOutOffset\":2,\"fadeOut\":6,\"fadeInOffset\":1,\"fadeIn\":4,\"clip\":{\"until\":24,\"from\":0,\"id\":\"clip-id\"},\"futureLook\":{\"strength\":0.5},\"blur\":{\"radius\":1.75},\"grade\":{\"vignette\":0.35,\"tint\":-0.25,\"temperature\":0.125,\"saturation\":1.15,\"contrast\":1.25,\"exposure\":0.25}"
+        let original_layer = r##"{"kind":"text","id":"layer-id","originId":"origin-id","text":"HELLO","size":20,"color":"#123456","x":101.25,"y":202.5,"toX":303.75,"toY":404.5,"from":0,"until":24,"motion":{"from":-2,"until":26},"easing":"easeIn","opacity":0.75,"scaleX":1.1,"scaleY":1.2,"toScaleX":1.3,"toScaleY":1.4,"rotation":7.25,"toRotation":8.25,"anchorX":0.25,"anchorY":0.75,"linked":false}"##
+        let original_scene = rk_scene(original_layer, extra, video)
+        let reordered_scene = rk_scene(reordered_layer, reordered_extra, reordered_video)
+        assert rk_key(reordered_scene, assets.clone())? == rk_key(original_scene, assets)?
+    }
+}

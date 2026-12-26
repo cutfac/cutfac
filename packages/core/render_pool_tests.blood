@@ -6,7 +6,9 @@ priv const RP_FAKE: str = r#"
 import sys, time, os, fcntl, json
 mode = sys.argv[1]
 if mode == "slot":
-    lane, idx, secs, state, out = sys.argv[2:7]
+    lane, idx, secs, state, out, pidfile = sys.argv[2:8]
+    with open(pidfile, "w") as fh:
+        fh.write(str(os.getpid()))
     def upd(delta):
         f = open(state, "a+")
         fcntl.flock(f, fcntl.LOCK_EX)
@@ -84,18 +86,26 @@ test "render pool enforces global picture and sound slots" {
         ws.mkdir("out")?
         let state = std.path.join(base.clone(), "slots.json")
         let tasks: Vec<RenderTask> = []
+        let pids: Vec<str> = []
+        let base_dir = base.clone()
+        let script_run = script.clone()
+        let state_run = state.clone()
         let i = 0u64
         while i < 8 {
             let rel = "out/pic-$i.mp4"
             let abs = ws.checked_path(rel.clone())?
-            tasks.push(rp_task("pic-$i", RenderLane.Picture, [script.clone(), "slot", "p", "$i", "0.25", state.clone(), abs], rel, 0))
+            let pidfile = std.path.join(base_dir, "slot-pic-$i.pid")
+            tasks.push(rp_task("pic-$i", RenderLane.Picture, [script_run.clone(), "slot", "p", "$i", "0.25", state_run.clone(), abs, pidfile.clone()], rel, 0))
+            pids.push(pidfile)
             i += 1
         }
         let s = 0u64
         while s < 3 {
             let rel = "out/snd-$s.mp4"
             let abs = ws.checked_path(rel.clone())?
-            tasks.push(rp_task("snd-$s", RenderLane.Sound, [script.clone(), "slot", "s", "$s", "0.15", state.clone(), abs], rel, 0))
+            let pidfile = std.path.join(base_dir, "slot-snd-$s.pid")
+            tasks.push(rp_task("snd-$s", RenderLane.Sound, [script_run.clone(), "slot", "s", "$s", "0.15", state_run.clone(), abs, pidfile.clone()], rel, 0))
+            pids.push(pidfile)
             s += 1
         }
         let done = render_pool_run(ws, tasks, "", "/usr/bin/python3", false, { _ => () })?
@@ -106,6 +116,13 @@ test "render pool enforces global picture and sound slots" {
         assert c.field("sm")?.as_u64()? == RENDER_SOUND_SLOTS
         assert ws.exists("out/pic-7.mp4")?
         assert ws.exists("out/snd-2.mp4")?
+        // A slot is freed only after its child has exited and been reaped.
+        let k = 0u64
+        while k < pids.len() {
+            let pid = std.num.parse_u64(std.sys.Fs.read_text(pids[k].clone())?.trim()) ?? 0
+            assert pid > 0 && !run_host_alive(pid)
+            k += 1
+        }
     }
 }
 

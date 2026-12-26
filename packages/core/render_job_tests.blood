@@ -281,3 +281,351 @@ test "pictureParts follows the 3s grid, sparse text edges, and wholeShot rule" {
     assert whole[0].until == 150 && whole[1].until == 150
     assert whole[1].scene_index == 1
 }
+
+priv fn rj_gen_long_colors(path: str) -> () needs { std.sys.Process } fails { MediaError } {
+    rt_run_tool("ffmpeg", [
+        "-hide_banner", "-loglevel", "error", "-y",
+        "-f", "lavfi", "-i", "color=c=red:s=320x240:r=24:d=10",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "ultrafast",
+        path.clone(),
+    ])?
+}
+
+priv fn rj_part_keys(
+    ws: Workspace,
+    item_id: str,
+    film: std.json.Value,
+    info: ReFilmInfo,
+    parts: Vec<RePart>,
+) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { WorkspaceError, MediaError } {
+    let cache = re_cache_open(ws, item_id)?
+    let assets = re_live_assets(ws, item_id, film)
+    let .Some(scenes) = film.get_view("scenes") else { return [] }
+    let keys: Vec<str> = []
+    for part in parts {
+        let scene_val = if part.joined is .Some(syn) {
+            syn.clone()
+        } else {
+            match scenes.at_view(part.scene_index) {
+                .Some(sc) => sc.to_owned(),
+                .None => continue,
+            }
+        }
+        let scene = scene_val
+        keys.push(re_cache_picture_key(mut cache, scene, part.from, part.until, info, assets)?)
+    }
+    keys
+}
+
+test "joinPictures merges a split clip before grid splitting and keeps part keys" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("cutfac-join-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = std.path.join(std.test.TempDir.path(t), "studio")
+        let _ = init_workspace(root, "Join", "claude")?
+        let ws = open_workspace(root)?
+        let (id, _) = create_item(ws, "Join Film", "", "Hook", "")?
+        ws.mkdir("items/$id/references")?
+        rj_gen_long_colors(ws.resolve("items/$id/references/long.mp4")?)?
+        let film = r##"{"version":1,"output":"master.mp4","width":320,"height":240,"fps":{"num":24,"den":1},"scenes":[{"id":"whole","frames":240,"background":"#000000","layers":[],"video":{"src":"references/long.mp4"}}]}"##
+        let saved = compose_json(ws, id, "{\"film\":$film}")?
+        let rev1 = std.json.Cursor.new(saved).field("composition")?.field("revision")?.as_str()?
+        let comp1 = decode_composition(ws.read_text("items/$id/composition.json")?)?
+        let film1 = film_normalized(comp1)?
+        let info1 = re_validate_film(id, film1)?
+        let parts1 = re_picture_parts(film1, info1)
+        assert parts1.len() == 4
+        assert parts1[0].from == 0 && parts1[0].until == 72
+        assert parts1[3].from == 216 && parts1[3].until == 240
+        let keys1 = rj_part_keys(ws, id, film1, info1, parts1)?
+        keys1.sort()
+
+        let split = compose_json(ws, id, "{\"revision\":\"$rev1\",\"command\":{\"kind\":\"split\",\"at\":120}}")?
+        let rev2 = std.json.Cursor.new(split).field("updated")?.field("revision")?.as_str()?
+        let comp2 = decode_composition(ws.read_text("items/$id/composition.json")?)?
+        let film2 = film_normalized(comp2)?
+        let info2 = re_validate_film(id, film2)?
+        let parts2 = re_picture_parts(film2, info2)
+        assert parts2.len() == 4
+        assert parts2[0].joined is .Some(_)
+        assert parts2[0].from == 0 && parts2[0].until == 72
+        assert parts2[1].from == 72 && parts2[1].until == 144
+        assert parts2[2].from == 144 && parts2[2].until == 216
+        assert parts2[3].from == 216 && parts2[3].until == 240
+        let keys2 = rj_part_keys(ws, id, film2, info2, parts2.clone())?
+        keys2.sort()
+        assert keys2 == keys1
+
+        let reply = render_job_json(ws, id, "{\"composition\":\"$rev2\",\"publish\":true}")?
+        let rc = std.json.Cursor.new(reply)
+        assert rc.field("reuse")?.field("encoded")?.as_u64()? == 240
+        let out = rc.field("path")?.as_str()?
+        let probe = probe_media(out.clone())?
+        assert probe.frame_count == 240
+        assert probe.fps_num == 24 && probe.fps_den == 1
+        assert probe.duration_seconds >= 9.95 && probe.duration_seconds <= 10.05
+        assert probe.video_time_base == "1/24"
+    }
+}
+
+
+// Slow fake encoder for join tests: every picture encode logs a line and
+// sleeps before delegating to the real ffmpeg. Custom Process layers use the
+// pool's run_status fallback, so two test threads can exercise joining.
+priv layer RjSlowFfmpeg(move log: str, move delay: str): std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.program == "ffmpeg" && cmd.args.contains("libx264") {
+            let sh = std.sys.command("/bin/sh")
+            std.sys.arg(mut sh, "-c")
+            std.sys.arg(mut sh, "echo x >> $log")
+            let _ = std.sys.Process.run_status(sh)?
+            let sl = std.sys.command("/bin/sleep")
+            std.sys.arg(mut sl, delay.clone())
+            let _ = std.sys.Process.run_status(sl)?
+        }
+        std.sys.Process.run_status(cmd)?
+    }
+    ..
+}
+
+priv fn rj_join_worker(root: str, id: str, req: str, result_path: str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let msg = try {
+        let ws = open_workspace(root)?
+        render_job_json(ws, id, req)?
+    } catch {
+        MediaError.ToolUnavailable { tool } => "ERR tool $tool"
+        MediaError.CommandFailed { tool, message } => "ERR $tool $message"
+        MediaError.ParseFailed { message } => "ERR parse $message"
+        WorkspaceError.NotFound { message } | WorkspaceError.InvalidConfig { message } | WorkspaceError.Io { message } => "ERR ws $message"
+        WorkspaceError.PathEscape { path } => "ERR path $path"
+        CompositionError.InvalidFps { fps } => "ERR fps $fps"
+        CompositionError.InvalidRange { from, until } => "ERR range $from $until"
+        CompositionError.SceneNotFound { id } => "ERR scene $id"
+        CompositionError.StaleRevision { expected, actual } => "ERR stale $expected $actual"
+    }
+    match try std.sys.write_text(result_path, msg) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+priv fn rj_join_stop_worker(
+    root: str,
+    id: str,
+    req: str,
+    state_abs: str,
+    marker_abs: str,
+    result_path: str,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let waited: u64 = 0
+    let state_path = state_abs.clone()
+    while waited < 800 {
+        let text = std.sys.Fs.read_text(state_path) ?? ""
+        if text.contains("\"jobId\":\"longjob\"") && text.contains("\"status\":\"running\"") {
+            break
+        }
+        let sl = std.sys.command("/bin/sleep")
+        std.sys.arg(mut sl, "0.005")
+        match try std.sys.Process.run_status(sl) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+        waited += 1
+    }
+    let empty: Vec<u8> = []
+    match try std.sys.Fs.write(marker_abs, empty) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+    let msg = try {
+        let ws = open_workspace(root)?
+        render_job_json(ws, id, req)?
+    } catch {
+        MediaError.ToolUnavailable { tool } => "ERR tool $tool"
+        MediaError.CommandFailed { tool, message } => "ERR $tool $message"
+        MediaError.ParseFailed { message } => "ERR parse $message"
+        WorkspaceError.NotFound { message } | WorkspaceError.InvalidConfig { message } | WorkspaceError.Io { message } => "ERR ws $message"
+        WorkspaceError.PathEscape { path } => "ERR path $path"
+        CompositionError.InvalidFps { fps } => "ERR fps $fps"
+        CompositionError.InvalidRange { from, until } => "ERR range $from $until"
+        CompositionError.SceneNotFound { id } => "ERR scene $id"
+        CompositionError.StaleRevision { expected, actual } => "ERR stale $expected $actual"
+    }
+    match try std.sys.write_text(result_path, msg) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+test "render_job_json joins the same full render and honors its own stop marker" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("cutfac-joinjob-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let base = std.test.TempDir.path(t)
+        let root = std.path.join(base.clone(), "studio")
+        let _ = init_workspace(root.clone(), "Join Job", "claude")?
+        let ws = open_workspace(root.clone())?
+        let (id, _) = create_item(ws, "Join Job Film", "", "Hook", "")?
+        let _ = run_tool("ffmpeg", ["-nostdin", "-v", "error", "-f", "lavfi", "-i",
+            "sine=frequency=440:duration=2", ws.checked_path("items/$id/tone.wav")?])?
+        let film = r##"{"version":1,"output":"master.mp4","width":96,"height":64,"fps":{"num":24,"den":1},"music":{"src":"tone.wav","volume":1},"scenes":[{"id":"a","frames":24,"background":"#ff0000","layers":[]}]}"##
+        let saved = compose_json(ws, id, "{\"film\":$film}")?
+        let rev = std.json.Cursor.new(saved).field("composition")?.field("revision")?.as_str()?
+        let log = std.path.join(base.clone(), "encodes.log")
+        std.sys.Fs.write(log.clone(), [])?
+        let res_a = std.path.join(base.clone(), "res-a.txt")
+        let res_b = std.path.join(base.clone(), "res-b.txt")
+        let req_a = "{\"composition\":\"$rev\",\"publish\":true,\"jobId\":\"join-a\"}"
+        let req_b = "{\"composition\":\"$rev\",\"publish\":true,\"jobId\":\"join-b\"}"
+        let a_path = res_a.clone()
+        let b_path = res_b.clone()
+        let root_a = root.clone()
+        let root_b = root.clone()
+        let id_a = id.clone()
+        let id_b = id.clone()
+        let req_a_c = req_a.clone()
+        let req_b_c = req_b.clone()
+        provide { std.tasks.PoolTasks, RjSlowFfmpeg(log.clone(), "0.8") } {
+            let _ = std.tasks.for_n_bounded(2, 2, { idx => {
+                if idx == 0 {
+                    rj_join_worker(root_a.clone(), id_a.clone(), req_a_c.clone(), a_path.clone())
+                } else {
+                    rj_join_worker(root_b.clone(), id_b.clone(), req_b_c.clone(), b_path.clone())
+                }
+                ()
+            } })
+        }
+        let answer_a = std.sys.Fs.read_text(res_a.clone())?
+        let answer_b = std.sys.Fs.read_text(res_b.clone())?
+        assert answer_a.starts_with("{") && answer_b == answer_a
+        let ra = std.json.Cursor.new(answer_a.clone())
+        assert ra.field("reuse")?.field("encoded")?.as_u64()? == 24
+        assert ra.field("reuse")?.field("reused")?.as_u64()? == 0
+        let encodes = std.sys.Fs.read_text(log.clone())?.lines()
+        assert encodes.len() == 1
+        let .Some(view1) = render_progress_read(ws, id.clone()) else {
+            assert false
+            return
+        }
+        assert view1.status == "done"
+
+        // A second revision starts a new slow render; a joining caller with its
+        // own stop marker cancels only itself, never the running job.
+        let changed = film.replace("#ff0000", "#00ff00")
+        let updated = compose_json(ws, id, "{\"revision\":\"$rev\",\"film\":$changed}")?
+        let rev2 = std.json.Cursor.new(updated).field("composition")?.field("revision")?.as_str()?
+        let state_abs = ws.checked_path(".cutfac/renders/${file_key(id)}.json")?
+        let marker_rel = ".cutfac/renders/${file_key(id)}-${file_key("joiner-stop")}.stop"
+        let marker_abs = ws.checked_path(marker_rel.clone())?
+        let res_long = std.path.join(base.clone(), "res-long.txt")
+        let res_joiner = std.path.join(base.clone(), "res-joiner.txt")
+        let req_long = "{\"composition\":\"$rev2\",\"publish\":true,\"jobId\":\"longjob\"}"
+        let req_joiner = "{\"composition\":\"$rev2\",\"publish\":true,\"jobId\":\"joiner-stop\"}"
+        let rl = res_long.clone()
+        let rj = res_joiner.clone()
+        let root_l = root.clone()
+        let root_j = root.clone()
+        let id_l = id.clone()
+        let id_j = id.clone()
+        let req_l_c = req_long.clone()
+        let req_j_c = req_joiner.clone()
+        let state_c = state_abs.clone()
+        let marker_c = marker_abs.clone()
+        provide { std.tasks.PoolTasks, RjSlowFfmpeg(log.clone(), "0.8") } {
+            let _ = std.tasks.for_n_bounded(2, 2, { idx => {
+                if idx == 0 {
+                    rj_join_worker(root_l.clone(), id_l.clone(), req_l_c.clone(), rl.clone())
+                } else {
+                    rj_join_stop_worker(root_j.clone(), id_j.clone(), req_j_c.clone(), state_c.clone(), marker_c.clone(), rj.clone())
+                }
+                ()
+            } })
+        }
+        let answer_long = std.sys.Fs.read_text(res_long.clone())?
+        let answer_joiner = std.sys.Fs.read_text(res_joiner.clone())?
+        assert answer_long.starts_with("{")
+        assert answer_joiner.contains("Render cancelled")
+        let .Some(view2) = render_progress_read(ws, id.clone()) else {
+            assert false
+            return
+        }
+        assert view2.status == "done" && view2.job_id == "longjob"
+        let encodes2 = std.sys.Fs.read_text(log.clone())?.lines()
+        assert encodes2.len() == 2
+    }
+}
+
+priv fn rj_gen_gray_mp4(path: str) -> () needs { std.sys.Process } fails { MediaError } {
+    rt_run_tool("ffmpeg", [
+        "-hide_banner", "-loglevel", "error", "-y",
+        "-f", "lavfi", "-i", "color=c=0x808080:s=320x240:r=24:d=2",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "ultrafast",
+        path.clone(),
+    ])?
+}
+
+test "graded or blurred split halves are never joined and keep different looks" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("cutfac-gradejoin-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let base = std.test.TempDir.path(t)
+        let root = std.path.join(base.clone(), "studio")
+        let _ = init_workspace(root.clone(), "Grade Join", "claude")?
+        let ws = open_workspace(root.clone())?
+        let (id, _) = create_item(ws, "Grade Join Film", "", "Hook", "")?
+        ws.mkdir("items/$id/references")?
+        rj_gen_gray_mp4(ws.resolve("items/$id/references/gray.mp4")?)?
+        let plain = r##"{"version":1,"output":"master.mp4","width":320,"height":240,"fps":{"num":24,"den":1},"scenes":[{"id":"a","frames":24,"background":"#808080","layers":[],"clip":{"id":"c","from":0,"until":24},"video":{"src":"references/gray.mp4","offset":0}},{"id":"b","frames":24,"background":"#808080","layers":[],"clip":{"id":"c","from":24,"until":48},"video":{"src":"references/gray.mp4","offset":24}GRADE_EXTRA}]}"##
+        // Without grade/blur the two clip halves join into one 48-frame part.
+        let plain_val = std.json.Value.parse(plain.replace("GRADE_EXTRA", ""))?
+        let info = ReFilmInfo { width: 320, height: 240, num: 24, den: 1, total: 48, scene_count: 2, output: "master.mp4" }
+        let joined = re_picture_parts(plain_val, info)
+        assert joined.len() == 1 && joined[0].joined is .Some(_)
+
+        // Grade or blur on either half refuses the join (GPU look fields).
+        let graded_val = std.json.Value.parse(plain.replace("GRADE_EXTRA", ",\"grade\":{\"exposure\":1.0}"))?
+        let graded_parts = re_picture_parts(graded_val, info)
+        assert graded_parts.len() == 2
+        assert graded_parts[0].joined is .None && graded_parts[1].joined is .None
+        let blurred_val = std.json.Value.parse(plain.replace("GRADE_EXTRA", ",\"blur\":{\"radius\":2.0}"))?
+        let blurred_parts = re_picture_parts(blurred_val, info)
+        assert blurred_parts.len() == 2
+
+        // Export the graded split: frames before and after the cut keep different looks.
+        let graded_film = plain.replace("GRADE_EXTRA", ",\"grade\":{\"exposure\":1.0}")
+        let saved = compose_json(ws, id, "{\"film\":$graded_film}")?
+        let rev = std.json.Cursor.new(saved).field("composition")?.field("revision")?.as_str()?
+        let reply = render_job_json(ws, id, "{\"composition\":\"$rev\",\"publish\":true}")?
+        let out = std.json.Cursor.new(reply).field("path")?.as_str()?
+        let probe = probe_media(out.clone())?
+        assert probe.frame_count == 48
+        let raw = std.path.join(base.clone(), "graded.rgb")
+        rt_decode_frames(out.clone(), raw.clone())?
+        let pixels = std.sys.Fs.read(raw)?
+        let (r0, g0, b0) = rt_pixel_rgb(pixels.clone(), 320, 240, 12, 160, 120)
+        let (r1, g1, b1) = rt_pixel_rgb(pixels, 320, 240, 36, 160, 120)
+        assert r0 == g0 && g0 == b0 && r1 == g1 && g1 == b1
+        assert r1 > r0 + 20
+    }
+}
+
+test "fractional clip boundaries join and place the grid origin as f64" {
+    let film = std.json.Value.parse(r##"{"version":1,"output":"master.mp4","width":320,"height":240,"fps":{"num":24,"den":1},"scenes":[{"id":"a","frames":40,"background":"#000000","layers":[],"clip":{"id":"c","from":10.5,"until":70.5},"video":{"src":"references/clip.mp4","speed":1.5,"offset":0}},{"id":"b","frames":60,"background":"#000000","layers":[],"clip":{"id":"c","from":70.5,"until":160.5},"video":{"src":"references/clip.mp4","speed":1.5,"offset":60}}]}"##)?
+    let info = ReFilmInfo { width: 320, height: 240, num: 24, den: 1, total: 100, scene_count: 2, output: "master.mp4" }
+    let parts = re_picture_parts(film, info)
+    // Joined synthetic clip: from 10.5 to 160.5 over 100 frames -> origin round(10.5*100/150)=7.
+    assert parts.len() == 2
+    assert parts[0].joined is .Some(_)
+    assert parts[0].from == 0 && parts[0].until == 65
+    assert parts[1].from == 65 && parts[1].until == 100
+    let .Some(synth) = parts[0].joined else { assert false; return }
+    let .Some(clip) = fm_get(synth, "clip") else { assert false; return }
+    assert fm_get_f64(clip, "from") == .Some(10.5)
+    assert fm_get_f64(clip, "until") == .Some(160.5)
+
+    let mismatched = std.json.Value.parse(r##"{"version":1,"output":"master.mp4","width":320,"height":240,"fps":{"num":24,"den":1},"scenes":[{"id":"a","frames":40,"background":"#000000","layers":[],"clip":{"id":"c","from":10.5,"until":70.5},"video":{"src":"references/clip.mp4","speed":1.5,"offset":0}},{"id":"b","frames":60,"background":"#000000","layers":[],"clip":{"id":"c","from":71.5,"until":161.5},"video":{"src":"references/clip.mp4","speed":1.5,"offset":60}}]}"##)?
+    let unjoined = re_picture_parts(mismatched, info)
+    assert unjoined.len() == 2
+    assert unjoined[0].joined is .None && unjoined[1].joined is .None
+}

@@ -227,12 +227,238 @@ priv fn re_cache_open(ws: Workspace, item_id: str)
     let scope = std.json.encode(item_id)
     // Bump the graph compiler revision when a change can alter rendered pixels
     // or samples without changing the film, dependencies, or generated graph.
-    let engine = film_rev_sha256_text("Blood-0.0.22:render-graph-2:$scope:${build.stdout}")
+    let engine = film_rev_sha256_text("Blood-0.0.22:render-graph-3:$scope:${build.stdout}")
     ReCache { engine, files: re_cache_files(ws)? }
 }
 
-// Hash the one part's visible inputs. Layers are clipped to the part and
-// image sources become their content digests, like main's identify().
+// Recursive JSON with object keys sorted by UTF-8 text, so field order never
+// matters and any field added to the schema participates in the key.
+priv fn re_canon_json(v: view std.json.Value) -> str {
+    if v.is_array() {
+        let out = "["
+        let i: u64 = 0
+        while i < v.len() {
+            if i > 0 { out.push(",") }
+            if v.at_view(i) is .Some(item) {
+                out.push(re_canon_json(item))
+            }
+            i += 1
+        }
+        out.push("]")
+        return out
+    }
+    if v.is_object() {
+        match v {
+            .Object { keys, values } => {
+                let n = keys.len()
+                let idx: Vec<u64> = []
+                let i: u64 = 0
+                while i < n {
+                    idx.push(i)
+                    i += 1
+                }
+                idx.sort_by(|a: u64, b: u64| -> std.Ordering { std.text.cmp(keys[a], keys[b]) })
+                let out = "{"
+                let k: u64 = 0
+                while k < n {
+                    if k > 0 { out.push(",") }
+                    let ix = idx[k]
+                    out.push(std.json.encode(keys[ix]))
+                    out.push(":")
+                    out.push(re_canon_json(values[ix]))
+                    k += 1
+                }
+                out.push("}")
+                return out
+            }
+            _ => (),
+        }
+    }
+    std.json.Value.encode(v.to_owned())
+}
+
+priv fn re_key_src_name(key: str) -> bool {
+    let lower = std.text.ascii_lower_str(key)
+    lower == "src" || lower == "srcs" || lower == "source" || lower == "file" ||
+        lower == "filename" || lower == "resource" || lower == "url" || lower == "uri" ||
+        lower == "href" || lower == "path" ||
+        lower.ends_with("_src") || lower.ends_with("-src") || lower.ends_with("src") ||
+        lower.ends_with("_url") || lower.ends_with("-url") || lower.ends_with("url")
+}
+
+priv fn re_key_asset_digest(assets: Vec<FilmAsset>, src: str) -> str fails { WorkspaceError } {
+    let .Some(digest) = film_rev_asset_digest(assets, src) else {
+        fail WorkspaceError.InvalidConfig { message: "Unpinned picture source: $src" }
+    }
+    digest
+}
+
+// Replace every source-like string in a nested layer object (scene3d GLB
+// objects, future fields) with its pinned content digest.
+priv fn re_key_scrub_sources(v: view std.json.Value, assets: Vec<FilmAsset>) -> std.json.Value fails { WorkspaceError } {
+    if v.is_array() {
+        let out: Vec<std.json.Value> = []
+        let i: u64 = 0
+        while i < v.len() {
+            if v.at_view(i) is .Some(item) {
+                out.push(re_key_scrub_sources(item, assets)?)
+            }
+            i += 1
+        }
+        return fm_list(out)
+    }
+    if v.is_object() {
+        match v {
+            .Object { keys, values } => {
+                let obj = std.json.object()
+                let i: u64 = 0
+                while i < keys.len() {
+                    let key = keys[i].clone()
+                    let child = values[i]
+                    if re_key_src_name(key.clone()) && child.is_str() {
+                        let src = child.as_str() ?? ""
+                        let digest = re_key_asset_digest(assets, src)?
+                        obj.push(key, fm_val_str(digest))
+                    } else if re_key_src_name(key.clone()) && child.is_array() {
+                        let files: Vec<std.json.Value> = []
+                        let k: u64 = 0
+                        while k < child.len() {
+                            if child.at_view(k) is .Some(item) {
+                                if item.is_str() {
+                                    let src = item.as_str() ?? ""
+                                    files.push(fm_val_str(re_key_asset_digest(assets, src)?))
+                                } else {
+                                    files.push(re_key_scrub_sources(item, assets)?)
+                                }
+                            }
+                            k += 1
+                        }
+                        obj.push(key, fm_list(files))
+                    } else {
+                        obj.push(key, re_key_scrub_sources(child, assets)?)
+                    }
+                    i += 1
+                }
+                return obj.finish()
+            }
+            _ => (),
+        }
+    }
+    v.to_owned()
+}
+
+priv fn re_key_layer_motion(layer: view std.json.Value) -> bool {
+    if layer.get_view("motion") is .Some(_) { return true }
+    for name in ["toX", "toY", "toScaleX", "toScaleY", "toRotation"] {
+        if layer.get_view(name) is .Some(v) {
+            if !v.is_null() { return true }
+        }
+    }
+    false
+}
+
+// Denylist normalization: copy every layer field except the deliberately
+// normalized ones (id, originId, from, until, motion, image src), so unknown
+// fields and scene3d objects/camera/lights always participate in the key.
+priv fn re_key_layer(
+    layer: view std.json.Value,
+    from: u64,
+    until: u64,
+    frames_total: u64,
+    assets: Vec<FilmAsset>,
+) -> Option<std.json.Value> fails { WorkspaceError } {
+    if !layer.is_object() { return .None }
+    let opacity = fm_get_f64(layer, "opacity") ?? 1.0
+    let l_from = fm_get_u64(layer, "from") ?? 0
+    let l_until_raw = fm_get_u64(layer, "until") ?? frames_total
+    let l_until = if l_until_raw > frames_total { frames_total } else { l_until_raw }
+    if opacity == 0.0 || l_from >= until || from >= l_until { return .None }
+    let clipped_from = if l_from > from { l_from } else { from }
+    let clipped_until = if l_until < until { l_until } else { until }
+    let kind = fm_get_str(layer, "kind") ?? ""
+    let is_3d = kind == "scene3d"
+    let obj = std.json.object()
+    match layer {
+        .Object { keys, values } => {
+            let i: u64 = 0
+            while i < keys.len() {
+                let key = keys[i].clone()
+                let skip = key == "id" || key == "originId" || key == "from" || key == "until" ||
+                    key == "motion" || (kind == "image" && key == "src")
+                if !skip {
+                    let child = values[i]
+                    if is_3d && re_key_src_name(key.clone()) && child.is_str() {
+                        let src = child.as_str() ?? ""
+                        let digest = re_key_asset_digest(assets, src)?
+                        obj.push(key, fm_val_str(digest))
+                    } else if is_3d {
+                        obj.push(key, re_key_scrub_sources(child, assets)?)
+                    } else {
+                        obj.push(key, child)
+                    }
+                }
+                i += 1
+            }
+        }
+        _ => (),
+    }
+    obj.push("from", fm_val_u64(clipped_from - from))
+    obj.push("until", fm_val_u64(clipped_until - from))
+    if is_3d || re_key_layer_motion(layer) {
+        // Spatial animation timing: motion window if present (from is signed),
+        // else the layer's own visibility window (s3d_parse_timing).
+        let mut_from = l_from.to_i64()
+        let mut_until = l_until.to_i64()
+        if layer.get_view("motion") is .Some(m) {
+            if m.is_object() {
+                if fm_get_i64(m, "from") is .Some(v) { mut_from = v }
+                if fm_get_u64(m, "until") is .Some(v) { mut_until = v.to_i64() }
+            }
+        }
+        let mo = std.json.object()
+        mo.push("from", fm_val_i64(mut_from - from.to_i64()))
+        mo.push("until", fm_val_i64(mut_until - from.to_i64()))
+        obj.push("motion", mo.finish())
+    }
+    if kind == "image" {
+        let src = fm_get_str(layer, "src") ?? ""
+        let digest = re_key_asset_digest(assets, src)?
+        obj.push("src", fm_val_str(digest))
+    }
+    .Some(obj.finish())
+}
+
+priv fn re_video_source_at(video: view std.json.Value, local: u64) -> f64 {
+    let offset = fm_get_f64(video, "offset") ?? 0.0
+    let phase = fm_get_f64(video, "phase") ?? 0.0
+    let speed = fm_get_f64(video, "speed") ?? 1.0
+    offset + phase + local.to_f64() * speed
+}
+
+// Denylist copy of an object: every field except the listed names.
+priv fn re_key_object_rest(mut obj_builder: std.json.ObjectBuilder, src: view std.json.Value, deny: [str]) {
+    match src {
+        .Object { keys, values } => {
+            let i: u64 = 0
+            while i < keys.len() {
+                let key = keys[i].clone()
+                let skipped = false
+                for name in deny {
+                    if key == name { skipped = true; break }
+                }
+                if !skipped {
+                    obj_builder.push(key, values[i])
+                }
+                i += 1
+            }
+        }
+        _ => (),
+    }
+}
+
+// Hash the one part's visible inputs like main's identify(): scene and video
+// objects keep every field except picture-irrelevant ones, layers use the
+// layer denylist, and clip/id/audio fields stay out so split+join keeps keys.
 priv fn re_cache_picture_key(
     mut cache: ReCache,
     scene: view std.json.Value,
@@ -242,91 +468,93 @@ priv fn re_cache_picture_key(
     assets: Vec<FilmAsset>,
 ) -> str needs { std.sys.Fs, std.sys.Process } fails { WorkspaceError, MediaError } {
     let frames_total = fm_get_u64(scene, "frames") ?? 0
-    let visual = fm_remove(fm_remove(scene.to_owned(), "audio"), "clipAudio")
-    if fm_get(visual, "video") is .Some(track) {
-        let stripped = fm_remove(track, "volume")
-        if stripped.get_view("src") is .Some(src_v) {
-            let src = src_v.as_str() ?? ""
-            let .Some(digest) = film_rev_asset_digest(assets, src) else {
-                fail WorkspaceError.InvalidConfig { message: "Unpinned picture source: $src" }
-            }
-            visual = fm_set(visual, "video", fm_set(stripped, "src", fm_val_str(digest)))
-        } else {
-            visual = fm_set(visual, "video", stripped)
-        }
+    let frames = until - from
+    let info_obj = std.json.object()
+    info_obj.push("engine", fm_val_str(cache.engine.clone()))
+    info_obj.push("raster", fm_val_u64(RENDER_RASTER_REVISION))
+    info_obj.push("lut", fm_val_u64(HDR_LUT_VERSION))
+    info_obj.push("width", fm_val_u64(info.width))
+    info_obj.push("height", fm_val_u64(info.height))
+    info_obj.push("fps", fm_val_str("${info.num}/${info.den}"))
+    info_obj.push("frames", fm_val_u64(frames))
+    let fade_in = fm_get_u64(scene, "fadeIn") ?? 0
+    let fade_in_at = from + (fm_get_u64(scene, "fadeInOffset") ?? 0)
+    if fade_in > fade_in_at {
+        info_obj.push("fadeIn", fm_list([fm_val_u64(fade_in), fm_val_u64(fade_in_at)]))
+    } else {
+        info_obj.push("fadeIn", std.json.Value.Null)
     }
-    let has_text = false
-    if visual.get_view("layers") is .Some(layers) {
-        if layers.is_array() {
-            let kept: Vec<std.json.Value> = []
+    let fade_out = fm_get_u64(scene, "fadeOut") ?? 0
+    let fade_out_at = frames_total - until + (fm_get_u64(scene, "fadeOutOffset") ?? 0)
+    if fade_out > fade_out_at {
+        info_obj.push("fadeOut", fm_list([fm_val_u64(fade_out), fm_val_u64(fade_out_at)]))
+    } else {
+        info_obj.push("fadeOut", std.json.Value.Null)
+    }
+    let scene_rest = std.json.object()
+    re_key_object_rest(mut scene_rest, scene, [
+        "id", "clip", "audio", "clipAudio", "frames", "fadeIn", "fadeOut",
+        "fadeInOffset", "fadeOutOffset", "layers", "video",
+    ])
+    match scene_rest.finish() {
+        .Object { keys, values } => {
             let i: u64 = 0
-            while i < layers.len() {
-                if layers.at_view(i) is .Some(layer) {
-                    if layer.is_object() {
-                        let opacity = fm_get_f64(layer, "opacity") ?? 1.0
-                        let l_from = fm_get_u64(layer, "from") ?? 0
-                        let l_until_raw = fm_get_u64(layer, "until") ?? frames_total
-                        let l_until = if l_until_raw > frames_total { frames_total } else { l_until_raw }
-                        if opacity != 0.0 && l_from < until && from < l_until {
-                            let kind = fm_get_str(layer, "kind") ?? ""
-                            if kind == "text" { has_text = true }
-                            let clipped_from = if l_from > from { l_from } else { from }
-                            let clipped_until_raw = if l_until < until { l_until } else { until }
-                            let mut_layer = layer.to_owned()
-                            mut_layer = fm_set(mut_layer, "from", fm_val_u64(clipped_from - from))
-                            mut_layer = fm_set(mut_layer, "until", fm_val_u64(clipped_until_raw - from))
-                            if mut_layer.get_view("motion") is .Some(motion) {
-                                if motion.is_object() {
-                                    let m_from = fm_get_u64(motion, "from") ?? clipped_from
-                                    let m_until = fm_get_u64(motion, "until") ?? l_until
-                                    let shifted = fm_set(
-                                        fm_set(motion.to_owned(), "from", fm_val_u64(m_from - from)),
-                                        "until",
-                                        fm_val_u64(m_until - from),
-                                    )
-                                    mut_layer = fm_set(mut_layer, "motion", shifted)
-                                }
-                            }
-                            if kind == "image" {
-                                let src = fm_get_str(layer, "src") ?? ""
-                                let .Some(digest) = film_rev_asset_digest(assets, src) else {
-                                    fail WorkspaceError.InvalidConfig { message: "Unpinned picture source: $src" }
-                                }
-                                mut_layer = fm_set(mut_layer, "src", fm_val_str(digest))
-                            }
-                            kept.push(move mut_layer)
-                        }
+            while i < keys.len() {
+                info_obj.push(keys[i].clone(), values[i])
+                i += 1
+            }
+        }
+        _ => (),
+    }
+    let layers: Vec<std.json.Value> = []
+    let has_text = false
+    if scene.get_view("layers") is .Some(raw_layers) {
+        if raw_layers.is_array() {
+            let i: u64 = 0
+            while i < raw_layers.len() {
+                if raw_layers.at_view(i) is .Some(layer) {
+                    let normalized_opt = re_key_layer(layer, from, until, frames_total, assets)?
+                    if normalized_opt is .Some(normalized) {
+                        if fm_get_str(normalized, "kind") is .Some("text") { has_text = true }
+                        layers.push(move normalized)
                     }
                 }
                 i += 1
             }
-            visual = fm_set(visual, "layers", fm_list(kept))
         }
     }
-    let fade_in = fm_get_u64(scene, "fadeIn") ?? 0
-    let fade_out = fm_get_u64(scene, "fadeOut") ?? 0
-    let fade_in_offset = fm_get_u64(scene, "fadeInOffset") ?? 0
-    let fade_out_offset = fm_get_u64(scene, "fadeOutOffset") ?? 0
-    if fade_in <= from + fade_in_offset {
-        visual = fm_remove(fm_remove(visual, "fadeIn"), "fadeInOffset")
-    }
-    if frames_total + fade_out_offset < until + fade_out {
-        visual = fm_remove(fm_remove(visual, "fadeOut"), "fadeOutOffset")
-    }
-    let payload = "${cache.engine}:picture-v2:raster=$RENDER_RASTER_REVISION:lut=$HDR_LUT_VERSION:${info.width}x${info.height}:${info.num}/${info.den}:part=$from-$until/$frames_total\n"
-    payload.push(std.json.Value.encode(visual))
-    if has_text {
-        if cache.fonts.is_none() { cache.fonts = .Some(layer_text_fingerprint()?) }
-        if cache.fonts is .Some(fonts) { payload.push("\nfonts:$fonts") }
-    }
+    info_obj.push("layers", fm_list(layers))
     if scene.get_view("video") is .Some(video) {
         let src = fm_get_str(video, "src") ?? ""
-        let .Some(digest) = film_rev_asset_digest(assets, src) else {
-            fail WorkspaceError.InvalidConfig { message: "Unpinned picture source: $src" }
+        let digest = re_key_asset_digest(assets, src)?
+        let vo = std.json.object()
+        re_key_object_rest(mut vo, video, ["src", "offset", "phase", "volume"])
+        let mut_video = vo.finish()
+        let mut_obj = std.json.object()
+        match mut_video {
+            .Object { keys, values } => {
+                let i: u64 = 0
+                while i < keys.len() {
+                    mut_obj.push(keys[i].clone(), values[i])
+                    i += 1
+                }
+            }
+            _ => (),
         }
-        payload.push("\n$digest")
+        mut_obj.push("src", fm_val_str(digest))
+        mut_obj.push("offset", std.json.Value.from_f64(re_video_source_at(video, from)))
+        info_obj.push("video", mut_obj.finish())
+    } else {
+        info_obj.push("video", std.json.Value.Null)
     }
-    film_rev_sha256_text(payload)
+    if has_text {
+        if cache.fonts.is_none() { cache.fonts = .Some(layer_text_fingerprint()?) }
+        if cache.fonts is .Some(fonts) { info_obj.push("font", fm_val_str(fonts)) }
+    } else {
+        info_obj.push("font", fm_val_str(""))
+    }
+    let canonical = re_canon_json(info_obj.finish())
+    film_rev_sha256_text("picture-v4:$canonical")
 }
 
 // The actual audio graph is the cue plan: it already omits muted/silent

@@ -244,9 +244,8 @@ priv fn re_selected_sources(film: std.json.Value, from: u64, until: u64) -> Vec<
     film_sources(fm_set(film, "scenes", fm_list(selected)))
 }
 
-// Mirror only referenced paths, under a new 0700 directory. Redirect the item
-// root for all decoders (including audio, image layers and spatial models);
-// no hidden names enter a film src and no other DOM strings are rewritten.
+// Probe each distinct source once per render (through the stop-aware probe
+// when a stop marker is active).
 priv fn re_probe(
     ws: Workspace,
     path: str,
@@ -290,16 +289,14 @@ priv fn re_pin_sources(
         re_check_stop(ws, stop_rel)?
         let pin = "$pins/$src"
         if !(ws.exists(pin)?) {
-            let copied = try {
+            try {
                 ws.copy_file("$item_dir/$src", pin.clone())?
-                true
             } catch {
                 WorkspaceError.NotFound { .. } => {
                     fail CompositionError.SceneNotFound { id: src.clone() }
                 }
                 err => fail err
             }
-            let _ = copied
             re_check_stop(ws, stop_rel)?
             let bytes = ws.read_bytes(pin.clone())?
             if film_rev_sha256_vec(bytes) != digest {
@@ -809,34 +806,155 @@ priv struct RePart {
     scene_index: u64
     from: u64
     until: u64
+    joined: Option<std.json.Value> = .None
 }
 
-// Main's splitRange/pictureParts for a full render: 3 s grid, 6 s sparse
-// splits with text visibility edges, and the whole-shot rule for short scenes.
-priv fn re_picture_parts(film: std.json.Value, info: ReFilmInfo) -> Vec<RePart> {
-    let parts: Vec<RePart> = []
-    let .Some(scenes) = film.get_view("scenes") else { return parts }
-    let non_empty: u64 = 0
-    let count_i: u64 = 0
-    while count_i < scenes.len() {
-        if scenes.at_view(count_i) is .Some(sc) {
-            if re_json_u64(sc, "frames", 0) > 0 { non_empty += 1 }
+priv fn re_scene_active_layers(scene: view std.json.Value, frames: u64) -> u64 {
+    let count: u64 = 0
+    if scene.get_view("layers") is .Some(layers) {
+        if layers.is_array() {
+            let i: u64 = 0
+            while i < layers.len() {
+                if layers.at_view(i) is .Some(layer) {
+                    let opacity = fm_get_f64(layer, "opacity") ?? 1.0
+                    let l_from = fm_get_u64(layer, "from") ?? 0
+                    let l_until = fm_get_u64(layer, "until") ?? frames
+                    if opacity != 0.0 && l_from < frames && l_until > 0 {
+                        count += 1
+                    }
+                }
+                i += 1
+            }
         }
-        count_i += 1
     }
-    let fps = info.num.to_f64() / info.den.to_f64()
-    let step_raw = std.f64.round(3.0 * fps).to_i64()
-    let step = if step_raw < 1 { 1i64 } else { step_raw }
-    let normal_load = info.width.to_f64() * info.height.to_f64() * fps <= 1920.0 * 1080.0 * 30.0
+    count
+}
+
+priv fn re_join_scene_fields_ok(scene: view std.json.Value) -> bool {
+    match scene {
+        .Object { keys, .. } => {
+            let i: u64 = 0
+            while i < keys.len() {
+                let key = keys[i].clone()
+                let allowed = key == "id" || key == "frames" || key == "background" ||
+                    key == "clip" || key == "layers" || key == "video" ||
+                    key == "fadeIn" || key == "fadeInOffset" || key == "fadeOut" || key == "fadeOutOffset"
+                if !allowed { return false }
+                i += 1
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+priv fn re_join_pictures(
+    film: std.json.Value,
+    prev: RePart,
+    right: RePart,
+) -> Option<RePart> {
+    if right.from != 0 { return .None }
+    let .Some(scenes) = film.get_view("scenes") else { return .None }
+    let a_scene = if prev.joined is .Some(syn) {
+        syn.clone()
+    } else {
+        match scenes.at_view(prev.scene_index) {
+            .Some(sc) => sc.to_owned(),
+            .None => return .None,
+        }
+    }
+    let .Some(b_view) = scenes.at_view(right.scene_index) else { return .None }
+    // Main sends graded/blurred films through the GPU path; joining scenes
+    // with any extra field would drop that look (grade, blur, audio, ...).
+    if !re_join_scene_fields_ok(a_scene) || !re_join_scene_fields_ok(b_view) {
+        return .None
+    }
+    let a_frames = fm_get_u64(a_scene, "frames") ?? 0
+    let b_frames = fm_get_u64(b_view, "frames") ?? 0
+    if prev.until < a_frames { return .None }
+    if re_scene_active_layers(a_scene, a_frames) != 0 || re_scene_active_layers(b_view, b_frames) != 0 {
+        return .None
+    }
+    if re_present(a_scene, "fadeOut") || re_present(b_view, "fadeIn") || re_present(b_view, "fadeOut") {
+        return .None
+    }
+    let a_bg = re_present(a_scene, "background")
+    let b_bg = re_present(b_view, "background")
+    if a_bg != b_bg || (a_bg && re_json_str(a_scene, "background") != re_json_str(b_view, "background")) {
+        return .None
+    }
+    let .Some(a_clip) = fm_get(a_scene, "clip") else { return .None }
+    let .Some(b_clip) = fm_get(b_view, "clip") else { return .None }
+    if !a_clip.is_object() || !b_clip.is_object() { return .None }
+    if re_json_str(a_clip, "id") != re_json_str(b_clip, "id") ||
+        re_json_f64(a_clip, "until", 0.0) != re_json_f64(b_clip, "from", 0.0) {
+        return .None
+    }
+    let .Some(a_video) = a_scene.get_view("video") else { return .None }
+    let .Some(b_video) = b_view.get_view("video") else { return .None }
+    if !a_video.is_object() || !b_video.is_object() { return .None }
+    if re_json_str(a_video, "src") != re_json_str(b_video, "src") { return .None }
+    if (fm_get_f64(a_video, "speed") ?? 1.0) != (fm_get_f64(b_video, "speed") ?? 1.0) { return .None }
+    let a_at = re_video_source_at(a_video, a_frames)
+    let b_at = re_video_source_at(b_video, 0)
+    if std.f64.abs(a_at - b_at) > 1e-7 { return .None }
+    let mut_scene = a_scene
+    mut_scene = fm_set(mut_scene, "frames", fm_val_u64(a_frames + b_frames))
+    mut_scene = fm_set(
+        mut_scene,
+        "clip",
+        fm_set(a_clip, "until", std.json.Value.from_f64(re_json_f64(b_clip, "until", 0.0))),
+    )
+    mut_scene = fm_set(mut_scene, "layers", fm_list([]))
+    .Some(RePart {
+        scene_index: prev.scene_index,
+        from: prev.from,
+        until: a_frames + right.until,
+        joined: .Some(mut_scene),
+    })
+}
+
+// Main's splitRange/pictureParts for a full render: join clip-continuation
+// scenes first, then 3 s grid, 6 s sparse text edges, and the whole-shot rule.
+priv fn re_picture_parts(film: std.json.Value, info: ReFilmInfo) -> Vec<RePart> {
+    let planned: Vec<RePart> = []
+    let .Some(scenes) = film.get_view("scenes") else { return planned }
     let si: u64 = 0
     while si < scenes.len() {
         let .Some(scene) = scenes.at_view(si) else { break }
         let frames_u = re_json_u64(scene, "frames", 0)
-        if frames_u == 0 {
-            si += 1
-            continue
+        if frames_u > 0 {
+            let incoming = RePart { scene_index: si, from: 0, until: frames_u }
+            let mut_joined = false
+            if planned.len() > 0 {
+                let last = planned.len() - 1
+                if re_join_pictures(film, planned[last], incoming) is .Some(joined) {
+                    planned[last] = joined
+                    mut_joined = true
+                }
+            }
+            if !mut_joined { planned.push(incoming) }
         }
-        let frames = frames_u.to_i64()
+        si += 1
+    }
+    let parts: Vec<RePart> = []
+    let fps = info.num.to_f64() / info.den.to_f64()
+    let step_raw = std.f64.round(3.0 * fps).to_i64()
+    let step = if step_raw < 1 { 1i64 } else { step_raw }
+    let normal_load = info.width.to_f64() * info.height.to_f64() * fps <= 1920.0 * 1080.0 * 30.0
+    let pi: u64 = 0
+    while pi < planned.len() {
+        let part = planned[pi]
+        let scene_val = if part.joined is .Some(syn) {
+            syn.clone()
+        } else {
+            match scenes.at_view(part.scene_index) {
+                .Some(sc) => sc.to_owned(),
+                .None => { pi += 1; continue }
+            }
+        }
+        let scene = scene_val
+        let frames_u = fm_get_u64(scene, "frames") ?? 0
         let has_video = re_present(scene, "video")
         let has_clip = re_present(scene, "clip")
         let mut_in_range = true
@@ -853,31 +971,39 @@ priv fn re_picture_parts(film: std.json.Value, info: ReFilmInfo) -> Vec<RePart> 
                 }
             }
         }
-        let whole_shot = normal_load && non_empty > 1 && !has_clip && has_video &&
+        let whole_shot = normal_load && planned.len() > 1 && !has_clip && has_video &&
             frames_u <= (step * 2).to_u64() && mut_in_range
-        if frames_u <= step.to_u64() || whole_shot {
-            parts.push(RePart { scene_index: si, from: 0, until: frames_u })
-            si += 1
+        let is_joined = part.joined is .Some(_)
+        if part.until - part.from <= step.to_u64() || whole_shot {
+            parts.push(RePart {
+                scene_index: part.scene_index,
+                from: part.from,
+                until: part.until,
+                joined: if is_joined { .Some(scene.clone()) } else { .None },
+            })
+            pi += 1
             continue
         }
         let sparse = normal_load && frames_u >= (step * 6).to_u64() && has_video
         let span = if sparse { step * 2 } else { step }
         let origin: i64 = if scene.get_view("clip") is .Some(clip) {
-            let cf = re_json_u64(clip, "from", 0)
-            let cu = re_json_u64(clip, "until", 0)
+            let cf = re_json_f64(clip, "from", 0.0)
+            let cu = re_json_f64(clip, "until", 0.0)
             if cu > cf {
-                std.f64.round(cf.to_f64() * frames_u.to_f64() / (cu - cf).to_f64()).to_i64()
+                std.f64.round(cf * frames_u.to_f64() / (cu - cf)).to_i64()
             } else {
                 0
             }
         } else {
             0
         }
-        let offset: i64 = 0
-        while offset < frames {
-            let start = re_floor_div(offset + origin, span) * span - origin
+        let limit = part.until.to_i64()
+        let offset: i64 = part.from.to_i64()
+        let mut_offset = offset
+        while mut_offset < limit {
+            let start = re_floor_div(mut_offset + origin, span) * span - origin
             let end_raw = start + span
-            let end = if end_raw < frames { end_raw } else { frames }
+            let end = if end_raw < limit { end_raw } else { limit }
             if sparse {
                 let min_cut_f = std.f64.round(fps / 3.0)
                 let min_cut = if min_cut_f < 1.0 { 1i64 } else { min_cut_f.to_i64() }
@@ -892,11 +1018,11 @@ priv fn re_picture_parts(film: std.json.Value, info: ReFilmInfo) -> Vec<RePart> 
                                 if kind == "text" && opacity != 0.0 {
                                     let a = (fm_get_u64(layer, "from") ?? 0).to_i64()
                                     let b = (fm_get_u64(layer, "until") ?? frames_u).to_i64()
-                                    if a < end && b > offset {
-                                        if a >= offset + min_cut && a <= end - min_cut && !edges.contains(a) {
+                                    if a < end && b > mut_offset {
+                                        if a >= mut_offset + min_cut && a <= end - min_cut && !edges.contains(a) {
                                             edges.push(a)
                                         }
-                                        if b >= offset + min_cut && b <= end - min_cut && !edges.contains(b) {
+                                        if b >= mut_offset + min_cut && b <= end - min_cut && !edges.contains(b) {
                                             edges.push(b)
                                         }
                                     }
@@ -910,19 +1036,29 @@ priv fn re_picture_parts(film: std.json.Value, info: ReFilmInfo) -> Vec<RePart> 
                 let middle = start + step
                 let cuts: Vec<i64> = if edges.len() <= 2 { edges } else { [middle] }
                 for edge in cuts {
-                    if edge < offset + min_cut || edge > end - min_cut { continue }
-                    if edge > offset {
-                        parts.push(RePart { scene_index: si, from: offset.to_u64(), until: edge.to_u64() })
-                        offset = edge
+                    if edge < mut_offset + min_cut || edge > end - min_cut { continue }
+                    if edge > mut_offset {
+                        parts.push(RePart {
+                            scene_index: part.scene_index,
+                            from: mut_offset.to_u64(),
+                            until: edge.to_u64(),
+                            joined: if is_joined { .Some(scene.clone()) } else { .None },
+                        })
+                        mut_offset = edge
                     }
                 }
             }
-            if offset < end {
-                parts.push(RePart { scene_index: si, from: offset.to_u64(), until: end.to_u64() })
+            if mut_offset < end {
+                parts.push(RePart {
+                    scene_index: part.scene_index,
+                    from: mut_offset.to_u64(),
+                    until: end.to_u64(),
+                    joined: if is_joined { .Some(scene.clone()) } else { .None },
+                })
             }
-            offset = end
+            mut_offset = end
         }
-        si += 1
+        pi += 1
     }
     parts
 }
@@ -1019,6 +1155,20 @@ priv fn re_render_body(
     re_verify_output(ws, stop_rel, info, from, until, temp_abs)?
 }
 
+priv fn re_picture_joined(
+    pinned_ws: Workspace,
+    pins: str,
+    film: std.json.Value,
+    scene: std.json.Value,
+    info: ReFilmInfo,
+    mut graph: RenderGraph,
+    mut probes: Map<str, MediaProbe>,
+    stop_rel: str,
+) -> str needs { std.sys.Fs, std.sys.Process } fails { WorkspaceError, MediaError } {
+    let one_film = fm_set(film.clone(), "scenes", fm_list([scene.clone()]))
+    re_picture(pinned_ws, pins, one_film, info, 0, mut graph, mut probes, stop_rel)?
+}
+
 priv fn re_render_cached_body(
     ws: Workspace,
     pinned_ws: Workspace,
@@ -1049,9 +1199,16 @@ priv fn re_render_cached_body(
     let reused: u64 = 0
     let pi: u64 = 0
     for part in parts {
-        let .Some(scene) = scenes.at_view(part.scene_index) else {
-            fail MediaError.ParseFailed { message: "Missing scene ${part.scene_index}" }
+        let joined_part = part.joined is .Some(_)
+        let scene_val = if part.joined is .Some(syn) {
+            syn.clone()
+        } else {
+            match scenes.at_view(part.scene_index) {
+                .Some(sc) => sc.to_owned(),
+                .None => fail MediaError.ParseFailed { message: "Missing scene ${part.scene_index}" },
+            }
         }
+        let scene = scene_val
         let frames = part.until - part.from
         let pic_key = re_cache_picture_key(mut cache, scene, part.from, part.until, info, assets)?
         let seg_rel = "$scratch_rel/seg-$pi.mp4"
@@ -1065,7 +1222,11 @@ priv fn re_render_cached_body(
             graph.item_id = item_id.clone()
             graph.scene_from = part.from
             graph.scene_until = part.until
-            let label = re_picture(pinned_ws, pins, film, info, part.scene_index, mut graph, mut probes, stop_rel)?
+            let label = if joined_part {
+                re_picture_joined(pinned_ws, pins, film, scene, info, mut graph, mut probes, stop_rel)?
+            } else {
+                re_picture(pinned_ws, pins, film, info, part.scene_index, mut graph, mut probes, stop_rel)?
+            }
             re_picture_clock(info, label, mut graph)
             let cli = re_graph_args(graph)
             cli.push("-map")
@@ -2075,7 +2236,7 @@ pub fn render_json(
     re_reply_json(delivery, parsed.out_rel, parsed.expected_rev)
 }
 
-priv fn re_job_lease(ws: Workspace, item_id: str) -> std.os.Fd needs { std.sys.Fs } fails { WorkspaceError } {
+priv fn re_job_lease_opt(ws: Workspace, item_id: str) -> Option<std.os.Fd> needs { std.sys.Fs } fails { WorkspaceError } {
     ws.mkdir(RENDERS_DIR)?
     let rel = "${RENDERS_DIR}/${file_key(item_id)}.lock"
     let full = ws.checked_path(rel.clone())?
@@ -2104,9 +2265,149 @@ priv fn re_job_lease(ws: Workspace, item_id: str) -> std.os.Fd needs { std.sys.F
     }
     if !locked {
         std.sys.Fs.close_quiet(move fd)
-        fail WorkspaceError.InvalidConfig { message: "Another render is in progress for this video." }
+        return .None
     }
-    fd
+    .Some(fd)
+}
+
+priv fn re_running_view(ws: Workspace, item_id: str) -> Option<RenderProgressView> needs { std.sys.Fs, std.sys.Process } {
+    match render_progress_read(ws, item_id) {
+        .Some(view) => if view.status == "running" { .Some(view) } else { .None },
+        .None => .None,
+    }
+}
+
+// Reply for a joined full render, built from its finished state and verified
+// published file (main compositionDownload waits on the running job).
+priv fn re_job_reply_from_done(
+    ws: Workspace,
+    item_id: str,
+    out_rel: str,
+    expected_rev: str,
+) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let .Some(text) = render_state_json(ws, item_id) else { return .None }
+    let value = match try std.json.Value.parse(text) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    let status = fm_get_str(value, "status") ?? ""
+    if status != "done" { return .None }
+    let .Some(digest) = fm_get_str(value, "digest") else { return .None }
+    if !film_hist_digest_hex64_ok(digest) { return .None }
+    let mixed = if value.get_view("mixed") is .Some(m) { m.as_bool() ?? false } else { false }
+    let encoded: u64 = 0
+    let reused: u64 = 0
+    if fm_get(value, "reuse") is .Some(reuse) {
+        if reuse.is_object() {
+            if fm_get_u64(reuse, "encoded") is .Some(n) { encoded = n }
+            if fm_get_u64(reuse, "reused") is .Some(n) { reused = n }
+        }
+    }
+    let item_dir = film_rev_item_dir(ws, item_id)
+    let rel = "$item_dir/$out_rel"
+    let bytes = match try ws.read_bytes(rel.clone()) {
+        .Ok(b) => b,
+        .Err(_) => return .None,
+    }
+    if bytes.is_empty() || film_rev_sha256_vec(bytes) != digest { return .None }
+    let path = match try ws.resolve(rel) {
+        .Ok(p) => p,
+        .Err(_) => return .None,
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("path", path)
+    w.field_str("file", out_rel.clone())
+    w.field_str("output", out_rel.clone())
+    w.field_str("revision", expected_rev.clone())
+    w.field_str("digest", digest)
+    w.key("reuse")
+    w.begin_object()
+    w.field_u64("encoded", encoded)
+    w.field_u64("reused", reused)
+    w.end_object()
+    w.field_bool("mixed", mixed)
+    w.end_object()
+    .Some(w.finish())
+}
+
+priv fn re_job_join_wait(
+    ws: Workspace,
+    item_id: str,
+    out_rel: str,
+    expected_rev: str,
+    caller_stop_rel: str,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { WorkspaceError, MediaError } {
+    loop {
+        if !caller_stop_rel.is_empty() && ws.exists(caller_stop_rel)? {
+            fail MediaError.CommandFailed { tool: "render", message: "Render cancelled" }
+        }
+        let .Some(view) = render_progress_read(ws, item_id) else {
+            fail WorkspaceError.NotFound { message: "Render state disappeared" }
+        }
+        if view.status == "running" {
+            if view.revision != expected_rev || view.output != out_rel {
+                fail WorkspaceError.InvalidConfig { message: "Another render is in progress for this video." }
+            }
+            std.sys.Clock.sleep(std.time.nanos(10_000_000))
+            continue
+        }
+        if view.status == "stopped" {
+            fail MediaError.CommandFailed { tool: "render", message: "Render cancelled" }
+        }
+        if view.status == "failed" {
+            let last = if view.log.len() > 0 { view.log[view.log.len() - 1].clone() } else { "Render failed" }
+            fail MediaError.CommandFailed { tool: "render", message: last }
+        }
+        match re_job_reply_from_done(ws, item_id, out_rel, expected_rev) {
+            .Some(reply) => return reply,
+            .None => fail WorkspaceError.InvalidConfig { message: "The rendered video changed before it could be returned." },
+        }
+    }
+}
+
+priv enum ReJobStart {
+    Owned { fd: std.os.Fd }
+    Joined { reply: str }
+}
+
+priv fn re_job_lease_or_join(
+    ws: Workspace,
+    item_id: str,
+    is_range: bool,
+    out_rel: str,
+    expected_rev: str,
+    caller_stop_rel: str,
+) -> ReJobStart needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { WorkspaceError, MediaError } {
+    let tries: u64 = 0
+    loop {
+        match re_job_lease_opt(ws, item_id)? {
+            .Some(fd) => {
+                if re_running_view(ws, item_id) is .Some(_) {
+                    std.sys.Fs.close_quiet(move fd)
+                    fail WorkspaceError.InvalidConfig { message: "Another render is in progress for this video." }
+                }
+                return .Owned { fd }
+            }
+            .None => (),
+        }
+        if !caller_stop_rel.is_empty() && ws.exists(caller_stop_rel)? {
+            fail MediaError.CommandFailed { tool: "render", message: "Render cancelled" }
+        }
+        if re_running_view(ws, item_id) is .Some(running) {
+            if !is_range && running.revision == expected_rev && running.output == out_rel {
+                return .Joined {
+                    reply: re_job_join_wait(ws, item_id, out_rel, expected_rev, caller_stop_rel)?,
+                }
+            }
+            fail WorkspaceError.InvalidConfig { message: "Another render is in progress for this video." }
+        }
+        if tries >= 100 {
+            fail WorkspaceError.InvalidConfig { message: "Another render is in progress for this video." }
+        }
+        std.sys.Clock.sleep(std.time.nanos(5_000_000))
+        tries += 1
+    }
 }
 
 /// Render the live film while recording progress and honoring the stop marker
@@ -2124,13 +2425,20 @@ pub fn render_job_json(
     } else {
         parsed.job_id.clone()
     }
-    let lease = re_job_lease(ws, item_id.clone())?
-    defer std.sys.Fs.close_quiet(move lease)
-    if render_progress_read(ws, item_id.clone()) is .Some(view) {
-        if view.status == "running" {
-            fail WorkspaceError.InvalidConfig { message: "Another render is in progress for this video." }
-        }
+    let caller_stop_rel = re_stop_marker_rel(item_id.clone(), job_id.clone())
+    let start = re_job_lease_or_join(
+        ws,
+        item_id.clone(),
+        parsed.is_range,
+        parsed.out_rel.clone(),
+        parsed.expected_rev.clone(),
+        caller_stop_rel.clone(),
+    )?
+    let lease = match start {
+        .Joined { reply } => return reply,
+        .Owned { fd } => fd,
     }
+    defer std.sys.Fs.close_quiet(move lease)
     let stop_rel = re_stop_marker_rel(item_id.clone(), job_id.clone())
     let owner = std.sys.Process.pid().to_u64()
     let started = rs_now_ms()
