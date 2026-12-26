@@ -1,0 +1,168 @@
+namespace cutfac.desktop
+
+// Launch environment repair for Finder-launched apps: launchd hands GUI
+// processes PATH=/usr/bin:/bin:/usr/sbin:/sbin, without Homebrew or user tools.
+
+pub extern service LaunchEnv {
+    fn setenv(name: std.ffi.CStr, value: std.ffi.CStr, overwrite: i32) -> i32 = "setenv";
+}
+
+const LAUNCH_ENV_MARKER: str = "__CUTFAC_ENV__"
+const LAUNCH_SHELL_TIMEOUT_NS: u64 = 5_000_000_000
+const LAUNCH_SYSTEM_PATH: [str; 4] = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+
+priv fn launch_push_unique(mut out: Vec<str>, entry: str) {
+    if entry.is_empty() { return }
+    let i: u64 = 0
+    while i < out.len() {
+        if out[i] == entry { return }
+        i += 1
+    }
+    out.push(entry.clone())
+}
+
+priv fn launch_append_paths(mut out: Vec<str>, raw: str) {
+    for part in raw.split(":") {
+        launch_push_unique(mut out, part.clone())
+    }
+}
+
+priv fn launch_fixed_path(home: str) -> str {
+    let entries: Vec<str> = []
+    for dir in LAUNCH_SYSTEM_PATH {
+        launch_push_unique(mut entries, dir.clone())
+    }
+    launch_push_unique(mut entries, "/opt/homebrew/bin")
+    launch_push_unique(mut entries, "/usr/local/bin")
+    if !home.is_empty() {
+        launch_push_unique(mut entries, "$home/.bun/bin")
+        launch_push_unique(mut entries, "$home/.local/bin")
+        launch_push_unique(mut entries, "$home/.opencode/bin")
+    }
+    std.text.join(entries, ":")
+}
+
+/// Current PATH entries first, then the system, Homebrew and user-agent folders,
+/// deduplicated in order. Pure: the caller decides when this becomes the process PATH.
+pub fn widen_path_value(current: str, home: str) -> str {
+    let entries: Vec<str> = []
+    launch_append_paths(mut entries, current)
+    let base = launch_fixed_path(home)
+    launch_append_paths(mut entries, base)
+    std.text.join(entries, ":")
+}
+
+/// Read the account's login shell environment (`-ilc` and `env -0` fenced by
+/// markers), ignoring startup noise before and after. Pure so the output
+/// parsing is testable without running a shell.
+pub fn parse_login_path(output: str) -> Option<str> {
+    let start = match try output.find(LAUNCH_ENV_MARKER) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    let end = start
+    let search = start + LAUNCH_ENV_MARKER.len()
+    let scanning = true
+    while scanning {
+        match try output.find_from(LAUNCH_ENV_MARKER, search) {
+            .Ok(pos) => {
+                end = pos
+                search = pos + LAUNCH_ENV_MARKER.len()
+            }
+            .Err(_) => break,
+        }
+    }
+    if end <= start { return .None }
+    let body = output[start + LAUNCH_ENV_MARKER.len()..end].clone()
+    let path: Option<str> = .None
+    for entry in body.split("\0") {
+        if entry.starts_with("PATH=") {
+            path = .Some(entry[5..].clone())
+        }
+    }
+    path
+}
+
+/// Repair PATH for a GUI launch before any worker thread starts. Existing
+/// PATH entries keep priority; a login shell can later supply terminal folders.
+pub fn widen_path() needs { std.sys.Env, LaunchEnv } {
+    let current = std.sys.Env.var("PATH") ?? ""
+    let home = std.sys.Env.var("HOME") ?? ""
+    let value = widen_path_value(current, home)
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str("PATH") ?? { return }
+        let text = std.ffi.CStr.from_str(value) ?? { return }
+        let _ = LaunchEnv.setenv(name, text, 1)
+    }
+}
+
+
+priv fn launch_account_tmpdir() -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: "/usr/bin/getconf", args: ["DARWIN_USER_TEMP_DIR"], cwd: "",
+        stdout: .Capture, stderr: .Capture, timeout_ns: 2_000_000_000,
+    }
+    let out_opt: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    let .Some(out) = out_opt else { return .None }
+    if out.timed_out { return .None }
+    let ok = match out.status {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+    if !ok { return .None }
+    let value = out.stdout.trim()
+    if value.is_empty() { return .None }
+    .Some(value)
+}
+
+/// Read PATH from the account's login shell, marked by `-ilc` and fenced
+/// `/usr/bin/env -0`, with a clean environment and a 5 second budget.
+/// Exported for callers that can run it off the main thread.
+pub fn login_path() -> Option<str> needs { std.sys.Env, std.sys.Process, HostNative } {
+    let pool = HostNative.push()
+    defer HostNative.pop(pool)
+    let record = [0u64; 9]
+    let buf = [0u8; 16384]
+    let result = 0u64
+    if HostNative.account(HostNative.uid(), mut record, mut buf, mut result) != 0 || result == 0 ||
+        record[0] == 0 || record[6] == 0 || record[7] == 0 {
+        return .None
+    }
+    let user = host_text(HostNative.home(HostNative.string_class(), record[0]))
+    let home = host_text(HostNative.home(HostNative.string_class(), record[6]))
+    let shell = host_text(HostNative.home(HostNative.string_class(), record[7]))
+    if !home.starts_with("/") || !shell.starts_with("/") { return .None }
+    let env: Vec<str> = []
+    env.push("HOME=$home")
+    env.push("USER=$user")
+    env.push("LOGNAME=$user")
+    env.push("SHELL=$shell")
+    env.push("PATH=${launch_fixed_path(home)}")
+    match launch_account_tmpdir() {
+        .Some(tmp) => env.push("TMPDIR=$tmp"),
+        .None => (),
+    }
+    match std.sys.Env.var("SSH_AUTH_SOCK") {
+        .Some(sock) => {
+            if !sock.is_empty() { env.push("SSH_AUTH_SOCK=$sock") }
+        }
+        .None => (),
+    }
+    let args: Vec<str> = [
+        "-ilc",
+        "printf '%s' $LAUNCH_ENV_MARKER; /usr/bin/env -0; printf '%s' $LAUNCH_ENV_MARKER",
+    ]
+    let cmd = std.sys.Command {
+        program: shell, args, cwd: home, env: .Some(env),
+        stdout: .Capture, stderr: .Capture, timeout_ns: LAUNCH_SHELL_TIMEOUT_NS,
+    }
+    let out_opt: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    let .Some(out) = out_opt else { return .None }
+    if out.timed_out { return .None }
+    let ok = match out.status {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+    if !ok { return .None }
+    parse_login_path(out.stdout)
+}

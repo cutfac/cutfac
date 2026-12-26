@@ -28,6 +28,7 @@ Package {
             "archive_read_support_format_zip_seekable", "class_addMethod", "clock_gettime_nsec_np",
             "dispatch_after", "dispatch_get_global_queue", "dispatch_time", "dlclose", "dlopen", "dlsym",
             "execv", "fcopyfile", "fsync", "getentropy", "getenv", "geteuid", "gethostuuid", "getpwuid_r",
+            "setenv",
             "getuid", "imp_implementationWithBlock", "imp_removeBlock", "kAXTrustedCheckOptionPrompt",
             "kSecAttrKeyClass", "kSecAttrKeyClassPublic", "kSecAttrKeyType", "kSecAttrKeyTypeEd25519",
             "kSecKeyAlgorithmEdDSASignatureMessageCurve25519SHA512", "memcpy", "objc_allocateClassPair",

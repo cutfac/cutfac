@@ -1,0 +1,35 @@
+namespace cutfac.desktop
+
+test "widen_path_value keeps current PATH entries first and deduplicates the fallback" {
+    let home = "/Users/synthetic"
+    let expected = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin:$home/.bun/bin:$home/.local/bin:$home/.opencode/bin"
+    assert widen_path_value("", home) == expected
+    assert widen_path_value(":/opt/homebrew/bin:/custom/bin::/opt/homebrew/bin:/usr/bin:", home) ==
+        "/opt/homebrew/bin:/custom/bin:/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin:$home/.bun/bin:$home/.local/bin:$home/.opencode/bin"
+    assert widen_path_value("/usr/bin", "") == "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"
+    assert widen_path_value("/tools:/tools/bin", home) ==
+        "/tools:/tools/bin:/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin:$home/.bun/bin:$home/.local/bin:$home/.opencode/bin"
+}
+
+test "parse_login_path reads PATH between the env -0 fence markers" {
+    let output = "motd and startup noise\n__CUTFAC_ENV__HOME=/Users/synthetic\0PATH=/opt/homebrew/bin:/Users/synthetic/.local/bin\0SHELL=/bin/zsh\0__CUTFAC_ENV__\nlater noise"
+    assert parse_login_path(output) == .Some("/opt/homebrew/bin:/Users/synthetic/.local/bin")
+    let no_path = "__CUTFAC_ENV__HOME=/Users/synthetic\0USER=test\0__CUTFAC_ENV__"
+    assert parse_login_path(no_path) == .None
+    let empty_path = "__CUTFAC_ENV__PATH=\0__CUTFAC_ENV__"
+    assert parse_login_path(empty_path) == .Some("")
+    let two = "__CUTFAC_ENV__PATH=/first\0BUG=1\0PATH=/second\0__CUTFAC_ENV__"
+    assert parse_login_path(two) == .Some("/second")
+    let broken = "__CUTFAC_ENV__PATH=/first\0__CUTFAC_ENV__"
+    assert parse_login_path(broken) == .Some("/first")
+}
+
+test "parse_login_path rejects missing markers and ignores non-fenced output" {
+    assert parse_login_path("PATH=/usr/bin") == .None
+    assert parse_login_path("__CUTFAC_ENV__PATH=/usr/bin") == .None
+    assert parse_login_path("PATH=/usr/bin\0__CUTFAC_ENV__") == .None
+    assert parse_login_path("__CUTFAC_ENV__\0__CUTFAC_ENV__") == .None
+    assert parse_login_path("") == .None
+    let trailing = "noise__CUTFAC_ENV__PATH=/bin\0A=B\0no equals\0__CUTFAC_ENV__more"
+    assert parse_login_path(trailing) == .Some("/bin")
+}
