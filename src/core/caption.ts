@@ -1,13 +1,12 @@
-import { initWasm, Resvg } from "@resvg/resvg-wasm";
-import wasm from "@resvg/resvg-wasm/index_bg.wasm" with { type: "file" };
+import type { Resvg as ResvgClass } from "@resvg/resvg-wasm";
 import { Effect, Option, Ref, Semaphore } from "effect";
 
-import fontPath from "../../samples/fonts/Pretendard-Bold.otf" with { type: "file" };
 import { type Caption, captionKey, textHeight } from "./composition.ts";
 import { CommandFailed } from "./errors.ts";
 import { Workspace } from "./workspace.ts";
 
 interface Typeface {
+  Resvg: typeof ResvgClass;
   data: Uint8Array;
   digest: string;
 }
@@ -26,10 +25,22 @@ const font = once.withPermits(1)(
 
     if (Option.isSome(loaded)) return loaded.value;
     const ws = yield* Workspace;
+
+    const [{ initWasm, Resvg }, { default: wasm }, { default: fontPath }] =
+      yield* Effect.tryPromise({
+        try: () =>
+          Promise.all([
+            import("@resvg/resvg-wasm"),
+            import("@resvg/resvg-wasm/index_bg.wasm", { with: { type: "file" } }),
+            import("../../samples/fonts/Pretendard-Bold.otf", { with: { type: "file" } }),
+          ]),
+        catch: failure,
+      });
+
     const bytes = yield* ws.peekBytes(wasm, 8 * 1024 * 1024);
     const data = yield* ws.peekBytes(fontPath, 4 * 1024 * 1024);
     const digest = new Bun.CryptoHasher("sha256").update(bytes).update(data).digest("hex");
-    const resource = { data, digest };
+    const resource = { data, digest, Resvg };
     yield* Effect.tryPromise({ try: () => initWasm(Uint8Array.from(bytes)), catch: failure }).pipe(
       Effect.andThen(Ref.set(face, Option.some(resource))),
       Effect.uninterruptible,
@@ -42,7 +53,7 @@ const font = once.withPermits(1)(
 const escape = (s: string) =>
   s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 
-function draw(caption: Caption, width: number, bytes: Uint8Array) {
+function draw(caption: Caption, width: number, bytes: Uint8Array, Resvg: typeof ResvgClass) {
   const { size, color, text } = caption;
   const lines = text.split("\n");
   const height = textHeight(caption);
@@ -79,7 +90,7 @@ export const captionPixels = Effect.fn("composition.captionPixels")(function* (
   caption: Caption,
   width: number,
 ) {
-  const { data } = yield* font;
+  const { data, Resvg } = yield* font;
 
   const key = captionKey(caption, width);
   const saved = captions.get(key);
@@ -91,7 +102,7 @@ export const captionPixels = Effect.fn("composition.captionPixels")(function* (
     return saved;
   }
 
-  const bytes = yield* Effect.try({ try: () => draw(caption, width, data), catch: failure });
+  const bytes = yield* Effect.try({ try: () => draw(caption, width, data, Resvg), catch: failure });
 
   if (bytes.byteLength <= limit)
     yield* Ref.update(rasterBytes, (used) => {

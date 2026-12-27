@@ -3,19 +3,13 @@ import { Command, Flag } from "effect/cli";
 
 import { envVar } from "./core/env.ts";
 import { InvalidRequest } from "./core/errors.ts";
-import { type RunToken, RunTokenJson } from "./core/runOwnership.ts";
-import { Workspace } from "./core/workspace.ts";
-import { findRoot, isWorkspaceRoot } from "./core/workspaceRoot.ts";
-import { readControl } from "./desktopControl.ts";
-import { RenderStdio } from "./mcp/renderStdio.ts";
-import { McpRun } from "./mcp/runGuard.ts";
-import * as Mcp from "./mcp/server.ts";
-import { sessionLayer } from "./mcp/session.ts";
+import type { RunToken } from "./core/runOwnership.ts";
 
 const decodeRun = (value: Option.Option<string>) =>
   Option.isNone(value)
     ? Effect.succeed(Option.none<RunToken>())
-    : Schema.decodeEffect(RunTokenJson)(value.value).pipe(
+    : Effect.promise(() => import("./core/runOwnership.ts")).pipe(
+        Effect.flatMap(({ RunTokenJson }) => Schema.decodeEffect(RunTokenJson)(value.value)),
         Effect.mapError(() => new InvalidRequest({ message: "Invalid --run token" })),
         Effect.asSome,
       );
@@ -43,9 +37,16 @@ const resolveWorkspace = Effect.fn("mcp.resolveWorkspace")(function* (
   }
 
   if (run) return { dir: ".", desktop: false };
+
+  const { findRoot, isWorkspaceRoot } = yield* Effect.promise(
+    () => import("./core/workspaceRoot.ts"),
+  );
+
   const cwd = yield* findRoot(".");
 
   if (Option.isSome(cwd)) return { dir: cwd.value, desktop: false };
+
+  const { readControl } = yield* Effect.promise(() => import("./desktopControl.ts"));
 
   const {
     workspace: { root },
@@ -98,12 +99,24 @@ export const mcpCommand = Command.make(
     }
 
     const { dir, desktop } = yield* resolveWorkspace(workspace, !external, agent);
+
+    const [{ Workspace }, { RenderStdio }, { McpRun }, Mcp, presence] = yield* Effect.promise(() =>
+      Promise.all([
+        import("./core/workspace.ts"),
+        import("./mcp/renderStdio.ts"),
+        import("./mcp/runGuard.ts"),
+        import("./mcp/server.ts"),
+        external ? import("./mcp/session.ts") : undefined,
+      ]),
+    );
+
     const feedback = !board && !noFeedback && !Option.contains(agent, "antigravity");
     const server = Mcp.makeMcpLayer({ feedback, external });
 
-    const session = external
-      ? server.pipe(Layer.provide(sessionLayer(agent, desktop, dir)))
-      : server;
+    const session =
+      presence !== undefined
+        ? server.pipe(Layer.provide(presence.sessionLayer(agent, desktop, dir)))
+        : server;
 
     return yield* Layer.launch(
       session.pipe(Layer.provide([RenderStdio.layer, McpRun.layer(token), Workspace.layer(dir)])),

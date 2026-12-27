@@ -2,12 +2,11 @@
 import { Console, Effect, Option, Schema } from "effect";
 import { Command, Flag } from "effect/cli";
 
-import { ConnectionChoice, ConnectionReport } from "./core/agentConnections.ts";
+import type { ConnectionReport } from "./core/agentConnections.ts";
 import type { CliEntry } from "./core/agents.ts";
 import { CommandFailed, InvalidRequest } from "./core/errors.ts";
-import { globalAgents, isSkippedUndetected, type ConnectionRequest } from "./core/globalAgents.ts";
+import type { ConnectionRequest } from "./core/globalAgents.ts";
 import { AGENTS, type AgentName } from "./core/schema.ts";
-import { appData } from "./plan.ts";
 
 const flags = {
   agent: Flag.Literals("agent", [...AGENTS, "all"]).pipe(Flag.optional),
@@ -25,13 +24,6 @@ const flags = {
   selection: Flag.String("selection").pipe(Flag.optional, Flag.withHidden),
 };
 
-const selection = Schema.decodeUnknownOption(
-  Schema.fromJsonString(Schema.Array(ConnectionChoice)),
-  {
-    onExcessProperty: "error",
-  },
-);
-
 function targeted(request: ConnectionRequest, agent: AgentName) {
   switch (request.mode) {
     case "on":
@@ -48,6 +40,8 @@ const print = Effect.fn("connect.print")(function* (
   report: ConnectionReport,
   request: ConnectionRequest,
   json: boolean,
+  ConnectionReport: typeof import("./core/agentConnections.ts").ConnectionReport,
+  isSkippedUndetected: typeof import("./core/globalAgents.ts").isSkippedUndetected,
 ) {
   const results = report.results.filter(({ agent }) => targeted(request, agent));
 
@@ -105,10 +99,24 @@ export const connectCommand = (cli: CliEntry) =>
         return yield* new InvalidRequest({ message: "Choose one connection operation." });
       }
 
+      const [
+        { ConnectionReport, ConnectionChoice },
+        { globalAgents, isSkippedUndetected },
+        { appData },
+      ] = yield* Effect.promise(() =>
+        Promise.all([
+          import("./core/agentConnections.ts"),
+          import("./core/globalAgents.ts"),
+          import("./plan.ts"),
+        ]),
+      );
+
       const run = (request: ConnectionRequest) =>
         globalAgents(cli, request).pipe(
           Effect.provide(appData),
-          Effect.flatMap((report) => print(report, request, json)),
+          Effect.flatMap((report) =>
+            print(report, request, json, ConnectionReport, isSkippedUndetected),
+          ),
         );
 
       if (status) return yield* run({ mode: "status" });
@@ -118,6 +126,11 @@ export const connectCommand = (cli: CliEntry) =>
       if (dismiss) return yield* run({ mode: "dismiss" });
 
       if (Option.isSome(options.selection)) {
+        const selection = Schema.decodeUnknownOption(
+          Schema.fromJsonString(Schema.Array(ConnectionChoice)),
+          { onExcessProperty: "error" },
+        );
+
         const choices = selection(options.selection.value);
 
         if (

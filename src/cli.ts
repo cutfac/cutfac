@@ -1,37 +1,22 @@
 #!/usr/bin/env bun
 // Each command handler is an entry point: the workspace layer depends on the parsed --workspace.
 // @effect-diagnostics strictEffectProvide:off
-import { BunRuntime, BunServices } from "@effect/platform-bun";
+import * as BunRuntime from "@effect/platform-bun/BunRuntime";
+import * as BunServices from "@effect/platform-bun/BunServices";
 import { Cause, Console, Effect, FileSystem, Layer, Option, Path, Schema } from "effect";
 import { Argument, CliError, Command, Flag } from "effect/cli";
 import { FetchHttpClient } from "effect/http";
 
+import { version as CLI_VERSION } from "../package.json";
 import { connectCommand } from "./connect.ts";
-import { AgentSetupJson } from "./core/agentReadiness.ts";
-import {
-  type CliEntry,
-  SERVER_NAME,
-  codexServerName,
-  connectAgent,
-  mcpLaunch,
-} from "./core/agents.ts";
-import { agentSetup } from "./core/agentSetup.ts";
-import { resolveAntigravityServerName, withoutFeedback } from "./core/antigravity.ts";
+import type { CliEntry } from "./core/agents.ts";
 import { COMPILED } from "./core/build.ts";
-import { codexCleanup } from "./core/codexCleanup.ts";
+import type { codexCleanup } from "./core/codexCleanup.ts";
 import { CommandFailed, describeError } from "./core/errors.ts";
-import { learn, learnInputOf } from "./core/learn.ts";
-import { logDir, logToFile } from "./core/logFile.ts";
 import { AGENTS } from "./core/schema.ts";
-import { syncSkill } from "./core/skill.ts";
-import { Workspace } from "./core/workspace.ts";
-import { CONFIG_FILE, initWorkspace } from "./core/workspaceRoot.ts";
-import { trustCreated } from "./core/workspaceTrust.ts";
-import { errorReports } from "./errorReports.ts";
-import * as Mcp from "./mcp/server.ts";
 import { mcpCommand } from "./mcpCommand.ts";
-import { appData } from "./plan.ts";
-import { serverLayer } from "./server/app.ts";
+
+const lazyAppData = Layer.unwrap(Effect.promise(() => import("./plan.ts").then((m) => m.appData)));
 
 const DEFAULT_PORT = 4317;
 
@@ -66,6 +51,10 @@ const defaultWebDir = Effect.fn("cli.defaultWebDir")(function* () {
 });
 
 const connectAgents = Effect.fn("cli.connectAgents")(function* () {
+  const [{ mcpLaunch, connectAgent }, { Workspace }] = yield* Effect.promise(() =>
+    Promise.all([import("./core/agents.ts"), import("./core/workspace.ts")]),
+  );
+
   const ws = yield* Workspace;
   const launch = mcpLaunch(CLI, ws.root);
   yield* Console.log("\nConnecting agents:");
@@ -77,6 +66,18 @@ const connectAgents = Effect.fn("cli.connectAgents")(function* () {
 });
 
 const printAgentSetup = Effect.fn("cli.printAgentSetup")(function* () {
+  const [
+    { mcpLaunch, SERVER_NAME, codexServerName },
+    { resolveAntigravityServerName, withoutFeedback },
+    { Workspace },
+  ] = yield* Effect.promise(() =>
+    Promise.all([
+      import("./core/agents.ts"),
+      import("./core/antigravity.ts"),
+      import("./core/workspace.ts"),
+    ]),
+  );
+
   const ws = yield* Workspace;
   const launch = mcpLaunch(CLI, ws.root);
   const args = launch.args.map(tomlString).join(", ");
@@ -125,6 +126,8 @@ const SKILL_REPORT = {
 
 /** Bring the agent skill up to date for Claude Code, Codex and OpenCode-style agents, and say what changed. */
 const syncSkillCopies = Effect.fn("cli.syncSkillCopies")(function* () {
+  const { syncSkill } = yield* Effect.promise(() => import("./core/skill.ts"));
+
   for (const { path, state } of yield* syncSkill()) {
     const line = SKILL_REPORT[state](path);
 
@@ -134,6 +137,7 @@ const syncSkillCopies = Effect.fn("cli.syncSkillCopies")(function* () {
 
 /** Everything a workspace needs besides cutfac.yaml: its folders and the skill. */
 const scaffold = Effect.fn("cli.scaffold")(function* () {
+  const { Workspace } = yield* Effect.promise(() => import("./core/workspace.ts"));
   const ws = yield* Workspace;
   const { paths } = ws.config;
   yield* Effect.forEach([paths.formats, paths.items], ws.mkdir, { discard: true });
@@ -167,6 +171,15 @@ const init = Command.make(
     ),
   },
   Effect.fn("cli.init")(function* ({ dir, name, items, connect, agent }) {
+    const [{ Workspace }, { CONFIG_FILE, initWorkspace }, { trustCreated }] = yield* Effect.promise(
+      () =>
+        Promise.all([
+          import("./core/workspace.ts"),
+          import("./core/workspaceRoot.ts"),
+          import("./core/workspaceTrust.ts"),
+        ]),
+    );
+
     const path = yield* Path.Path;
     const root = path.resolve(dir);
 
@@ -189,7 +202,7 @@ const init = Command.make(
       yield* connect ? connectAgents() : printAgentSetup();
 
       if (connect) yield* Console.log(`\nOpen the board:  ${cliLine} serve --workspace ${root}`);
-    }).pipe(Effect.provide([appData, Workspace.layer(root)]));
+    }).pipe(Effect.provide([lazyAppData, Workspace.layer(root)]));
   }),
 ).pipe(Command.withDescription("Create a workspace and connect your agents"));
 
@@ -198,9 +211,23 @@ const init = Command.make(
  * person allows them; neither for the open-source CLI.
  */
 const processLog = (name: string) =>
-  logToFile(name).pipe(
-    Layer.provide(errorReports(name).pipe(Layer.provide(appData))),
-    Layer.provideMerge(logDir),
+  Layer.unwrap(
+    Effect.gen(function* () {
+      const { LogDir, logToFile } = yield* Effect.promise(() => import("./core/logFile.ts"));
+      const dir = yield* LogDir;
+
+      if (Option.isNone(dir)) return Layer.empty;
+
+      const [{ errorReports }, { appData }] = yield* Effect.promise(() =>
+        Promise.all([import("./errorReports.ts"), import("./plan.ts")]),
+      );
+
+      return logToFile(name).pipe(Layer.provide(errorReports(name).pipe(Layer.provide(appData))));
+    }),
+  ).pipe(
+    Layer.provideMerge(
+      Layer.unwrap(Effect.promise(() => import("./core/logFile.ts").then((m) => m.logDir))),
+    ),
   );
 
 const serve = Command.make(
@@ -221,6 +248,10 @@ const serve = Command.make(
     ),
   },
   Effect.fn("cli.serve")(function* ({ workspace, port, host, webDir }) {
+    const [{ Workspace }, { serverLayer }] = yield* Effect.promise(() =>
+      Promise.all([import("./core/workspace.ts"), import("./server/app.ts")]),
+    );
+
     const path = yield* Path.Path;
 
     const dir = Option.isSome(webDir)
@@ -255,7 +286,7 @@ const serve = Command.make(
       return yield* Effect.never;
     }).pipe(
       Effect.scoped,
-      Effect.provide([appData, Workspace.layer(workspace), processLog("server")]),
+      Effect.provide([lazyAppData, Workspace.layer(workspace), processLog("server")]),
     );
   }),
 ).pipe(Command.withDescription("Serve the web board and local API"));
@@ -269,6 +300,10 @@ const learnCommand = Command.make(
     ),
   },
   Effect.fn("cli.learn")(function* ({ workspace, source }) {
+    const [{ learn, learnInputOf }, { Workspace }] = yield* Effect.promise(() =>
+      Promise.all([import("./core/learn.ts"), import("./core/workspace.ts")]),
+    );
+
     const path = yield* Path.Path;
     const input = learnInputOf(source);
 
@@ -297,10 +332,13 @@ const agentSetupCommand = Command.make(
       Flag.withDefault(false),
     ),
   },
-  ({ workspace, connect }) =>
-    (connect ? connectAgents() : printAgentSetup()).pipe(
+  Effect.fn("cli.agentSetup")(function* ({ workspace, connect }) {
+    const { Workspace } = yield* Effect.promise(() => import("./core/workspace.ts"));
+
+    return yield* (connect ? connectAgents() : printAgentSetup()).pipe(
       Effect.provide(Workspace.layer(workspace)),
-    ),
+    );
+  }),
 ).pipe(
   Command.withDescription(
     "Connect Claude Code, Codex, OpenCode and Antigravity, or print the commands to do it yourself",
@@ -351,6 +389,7 @@ const codexCleanupCommand = Command.make(
     ),
   },
   Effect.fn("cli.codexCleanup")(function* ({ apply }) {
+    const { codexCleanup } = yield* Effect.promise(() => import("./core/codexCleanup.ts"));
     const result = yield* codexCleanup(apply);
     const { file, verdicts, failed } = result;
 
@@ -397,6 +436,10 @@ const agents = Command.make(
     ),
   },
   Effect.fn("cli.agents")(function* ({ json }) {
+    const [{ agentSetup }, { AgentSetupJson }] = yield* Effect.promise(() =>
+      Promise.all([import("./core/agentSetup.ts"), import("./core/agentReadiness.ts")]),
+    );
+
     const setups = yield* agentSetup();
 
     if (json) return yield* Console.log(yield* Schema.encodeEffect(AgentSetupJson)(setups));
@@ -418,7 +461,7 @@ const cutfac = Command.make("cutfac").pipe(
   Command.withSubcommands([
     init,
     serve,
-    mcpCommand.pipe(Command.provide(processLog("mcp")), Command.provide(appData)),
+    mcpCommand.pipe(Command.provide(processLog("mcp")), Command.provide(lazyAppData)),
     connectCommand({ ...CLI, command: process.execPath }),
     learnCommand,
     agentSetupCommand,
@@ -443,7 +486,7 @@ const report = (cause: Cause.Cause<unknown>) => {
   return Console.error(message);
 };
 
-Command.run(cutfac, { version: Mcp.MCP_VERSION }).pipe(
+Command.run(cutfac, { version: CLI_VERSION }).pipe(
   Effect.tapCause(report),
   Effect.provide([FetchHttpClient.layer, BunServices.layer]),
   BunRuntime.runMain({ disableErrorReporting: true }),
