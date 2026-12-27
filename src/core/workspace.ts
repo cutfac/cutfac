@@ -20,7 +20,7 @@ import { byteLength, MAX_FILE_NAME_BYTES } from "./fileName.ts";
 import { replaceFile } from "./replaceFile.ts";
 import { WorkspaceConfig } from "./schema.ts";
 import { canMemoize, workspaceFiles } from "./workspaceFiles.ts";
-import { CONFIG_FILE, fileFailure, findRoot, renameLegacyFiles } from "./workspaceRoot.ts";
+import { CONFIG_FILE, fileFailure, findRootState, renameLegacyFiles } from "./workspaceRoot.ts";
 
 export { slugify } from "./fileName.ts";
 
@@ -137,7 +137,7 @@ const open = Effect.fn("Workspace.open")(function* (start: string) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const services = yield* Effect.context<FileSystem.FileSystem | Path.Path | Crypto.Crypto>();
-  const found = yield* findRoot(start);
+  const found = yield* findRootState(start);
 
   if (Option.isNone(found)) {
     return yield* new WorkspaceError({
@@ -145,8 +145,9 @@ const open = Effect.fn("Workspace.open")(function* (start: string) {
     });
   }
 
-  const root = found.value;
-  yield* renameLegacyFiles(root);
+  const { root, legacy } = found.value;
+
+  if (legacy) yield* renameLegacyFiles(root);
 
   const abs = (rel: string) =>
     Effect.suspend(() => {
@@ -402,7 +403,7 @@ const open = Effect.fn("Workspace.open")(function* (start: string) {
             Effect.withSpan("Workspace.peekBytes"),
           );
 
-  const source = fs.watch(root, { recursive: true }).pipe(
+  const source = Stream.suspend(() => fs.watch(root, { recursive: true })).pipe(
     Stream.map((event) => event.path.split(path.sep).join("/")),
     Stream.catch((error) =>
       Stream.fromEffect(Effect.logWarning(`Not watching ${root}: ${error.message}`)).pipe(

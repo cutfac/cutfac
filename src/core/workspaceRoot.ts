@@ -13,14 +13,14 @@ export const STATE_DIR = ".cutfac";
 const LEGACY_CONFIG_FILE = "factory.yaml";
 
 /**
- * What a workspace made before Content Factory was renamed to Cutfac calls these files, and their
- * names now. Opening the workspace renames them, unless something already has the new name.
+ * Workspace.open migrates these files only when it finds factory.yaml as the workspace config.
+ * The config rename must stay last so the next open can resume an interrupted migration.
  */
 const RENAMED: ReadonlyArray<readonly [before: string, now: string]> = [
-  [LEGACY_CONFIG_FILE, CONFIG_FILE],
   [".factory", STATE_DIR],
   [".agents/skills/content-factory", ".agents/skills/cutfac"],
   [".claude/skills/content-factory", ".claude/skills/cutfac"],
+  [LEGACY_CONFIG_FILE, CONFIG_FILE],
 ];
 
 export const fileFailure = (action: string, target: string) => (error: PlatformError) =>
@@ -36,26 +36,39 @@ const pathExists = Effect.fnUntraced(function* (full: string) {
 export const isWorkspaceRoot = Effect.fnUntraced(function* (dir: string) {
   const path = yield* Path.Path;
 
-  const found = yield* Effect.forEach([CONFIG_FILE, LEGACY_CONFIG_FILE], (name) =>
-    pathExists(path.join(dir, name)),
-  );
+  if (yield* pathExists(path.join(dir, CONFIG_FILE))) return true;
 
-  return found.some(Boolean);
+  return yield* pathExists(path.join(dir, LEGACY_CONFIG_FILE));
 });
 
+export interface WorkspaceRootState {
+  readonly root: string;
+  readonly legacy: boolean;
+}
+
 /** Find the folder holding the config file, starting at `start` and walking up. */
-export const findRoot = Effect.fnUntraced(function* (start: string) {
+export const findRootState = Effect.fnUntraced(function* (start: string) {
   const path = yield* Path.Path;
   let dir = path.resolve(start);
 
   for (;;) {
-    if (yield* isWorkspaceRoot(dir)) return Option.some(dir);
+    if (yield* pathExists(path.join(dir, CONFIG_FILE)))
+      return Option.some({ root: dir, legacy: false });
+
+    if (yield* pathExists(path.join(dir, LEGACY_CONFIG_FILE)))
+      return Option.some({ root: dir, legacy: true });
     const parent = path.dirname(dir);
 
-    if (parent === dir) return Option.none<string>();
+    if (parent === dir) return Option.none<WorkspaceRootState>();
     dir = parent;
   }
 });
+
+export const findRoot = (start: string) =>
+  Effect.map(
+    findRootState(start),
+    Option.map((state) => state.root),
+  );
 
 /**
  * Write cutfac.yaml into `dir` unless it is a workspace already. Returns whether it wrote one. This

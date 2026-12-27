@@ -7,7 +7,7 @@ import { Data, Deferred, Effect, FileSystem, Layer, Ref, Stream, Fiber, Option }
 import { TestClock } from "effect/testing";
 
 import { Workspace, type WorkspaceService } from "../src/core/workspace.ts";
-import { initWorkspace } from "../src/core/workspaceRoot.ts";
+import { findRootState, initWorkspace } from "../src/core/workspaceRoot.ts";
 import { testEffect } from "./effect.ts";
 
 const it = testEffect(BunServices.layer);
@@ -40,13 +40,16 @@ const folder = Effect.gen(function* () {
 
 it.live("opening a workspace from before the rename to Cutfac renames its files", () =>
   Effect.gen(function* () {
-    const { write, exists, read, openName } = yield* folder;
+    const { root, write, exists, read, openName } = yield* folder;
 
     yield* write("factory.yaml", "name: Old\n");
     yield* write(".factory/imports/0badf00d.yaml", "link: https://example.com\n");
     yield* write(".agents/skills/content-factory/SKILL.md", "agents copy");
     yield* write(".claude/skills/content-factory/SKILL.md", "claude copy");
 
+    expect(yield* findRootState(join(root, ".factory"))).toEqual(
+      Option.some({ root, legacy: true }),
+    );
     expect(yield* openName).toBe("Old");
 
     expect(yield* exists("factory.yaml")).toBe(false);
@@ -57,14 +60,52 @@ it.live("opening a workspace from before the rename to Cutfac renames its files"
   }),
 );
 
+it.live("opening again resumes a legacy migration interrupted during the skill rename", () =>
+  Effect.gen(function* () {
+    const { root, write, read, exists, openName } = yield* folder;
+    yield* write("factory.yaml", "name: Old\n");
+    yield* write(".factory/imports/a.yaml", "record");
+    yield* write(".agents/skills/content-factory/SKILL.md", "skill");
+    const fs = yield* FileSystem.FileSystem;
+    const skill = join(root, ".agents/skills/content-factory");
+    const failOnce = yield* Ref.make(true);
+
+    const interrupted = FileSystem.make({
+      ...fs,
+      rename: (from, to) =>
+        Effect.gen(function* () {
+          if (from === skill && (yield* Ref.getAndSet(failOnce, false)))
+            return yield* fs.rename(join(root, "missing"), to);
+
+          return yield* fs.rename(from, to);
+        }),
+    });
+
+    const open = openName.pipe(Effect.provideService(FileSystem.FileSystem, interrupted));
+    expect((yield* Effect.flip(open)).message).toContain(".agents/skills/content-factory");
+    expect(yield* exists("factory.yaml")).toBeTrue();
+    expect(yield* exists("cutfac.yaml")).toBeFalse();
+    expect(yield* read(".cutfac/imports/a.yaml")).toBe("record");
+
+    expect(yield* open).toBe("Old");
+    expect(yield* read(".cutfac/imports/a.yaml")).toBe("record");
+    expect(yield* read(".agents/skills/cutfac/SKILL.md")).toBe("skill");
+    expect(yield* read("cutfac.yaml")).toBe("name: Old\n");
+    expect(yield* exists("factory.yaml")).toBeFalse();
+  }),
+);
+
 it.live("a file that already has its new name is never replaced", () =>
   Effect.gen(function* () {
-    const { write, read, openName } = yield* folder;
+    const { root, write, read, openName } = yield* folder;
 
     yield* write("factory.yaml", "name: Old\n");
     yield* write("cutfac.yaml", "name: New\n");
+    yield* write(".factory/keep", "untouched");
 
+    expect(yield* findRootState(root)).toEqual(Option.some({ root, legacy: false }));
     expect(yield* openName).toBe("New");
+    expect(yield* read(".factory/keep")).toBe("untouched");
     expect(yield* read("factory.yaml")).toBe("name: Old\n");
   }),
 );
@@ -99,19 +140,19 @@ it.effect(
       const updates = Stream.make(Update({ path: first }), Update({ path: second }));
       const watched = Stream.tick("10 millis").pipe(Stream.flatMap(() => updates));
 
-      const tracked = FileSystem.make({
-        ...fs,
-        watch: () =>
-          Stream.unwrap(
-            Effect.as(
-              Ref.update(started, (n) => n + 1),
-              watched,
-            ),
+      const watch = () =>
+        Stream.unwrap(
+          Effect.as(
+            Ref.update(started, (n) => n + 1),
+            watched,
           ),
-      });
+        );
+
+      const tracked = FileSystem.make({ ...fs, watch });
 
       yield* Effect.gen(function* () {
         const ws = yield* Workspace;
+        expect(yield* Ref.get(started)).toBe(0);
 
         for (const file of [first, second, first]) {
           const changed = yield* Effect.forkChild(Stream.runHead(ws.fileChanges(file)));
