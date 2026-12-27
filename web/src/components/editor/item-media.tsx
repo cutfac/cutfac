@@ -1,6 +1,6 @@
 import { Option } from "effect";
 import { LayersIcon, PlusIcon } from "lucide-react";
-import { useRef, useState, type ReactNode } from "react";
+import { useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 
 import { StackMark } from "@/components/stack-mark";
 import { Button } from "@/components/ui/button";
@@ -17,8 +17,10 @@ import { Spinner } from "@/components/ui/spinner";
 
 import { api, fileUrl, type ItemDetail, type Media } from "../../api.ts";
 import { useMessages } from "../../i18n/index.ts";
+import { sourceUrl, type LiveFilm } from "../../lib/composition-clip.ts";
 import { writeItem } from "../../lib/item-store.ts";
 import { sendFailed } from "../../lib/notify.ts";
+import { previewBusy, subscribePreviewBusy } from "../../lib/preview-priority.ts";
 import type { LiveRun } from "../../lib/run.ts";
 import { FileStrip } from "./attachments.tsx";
 import { FirstCut } from "./first-cut.tsx";
@@ -36,6 +38,12 @@ export function shownMedia(item: ItemDetail, name: string | undefined): Media | 
 
 export const mediaUrl = (item: ItemDetail, media: Media) =>
   `${fileUrl(`${item.dir}/${media.name}`, media.mtime)}&size=${media.size}`;
+
+export function compositionMediaUrl(item: ItemDetail, media: Media, live?: LiveFilm): string {
+  const stamp = live?.assets[media.name];
+
+  return live && stamp && stamp !== "missing" ? sourceUrl(live, media.name) : mediaUrl(item, media);
+}
 
 /** Upload a file as new media of the item; the server names it with its aspect. */
 function useUpload(item: ItemDetail, onUploaded: (name: string) => void) {
@@ -158,9 +166,14 @@ export function EmptyStage({
   );
 }
 
+const noopSubscribe = () => () => {};
+
+const notBusy = () => false;
+
 /** Every file of the item; pick one to edit, or add another. */
 export function MediaStrip({
   item,
+  live,
   files,
   draft,
   shown,
@@ -170,6 +183,7 @@ export function MediaStrip({
   onUploaded,
 }: {
   item: ItemDetail;
+  live?: LiveFilm | undefined;
   shown: Media;
   files: readonly Media[];
   draft: string | undefined;
@@ -180,6 +194,11 @@ export function MediaStrip({
 }) {
   const { uploading, fromFiles } = useUpload(item, onUploaded);
   const t = useMessages();
+
+  const stageBusy = useSyncExternalStore(
+    live ? subscribePreviewBusy : noopSubscribe,
+    live ? previewBusy : notBusy,
+  );
 
   return (
     <FileStrip
@@ -206,9 +225,9 @@ export function MediaStrip({
             </span>
           ) : (
             <MediaThumbnail
-              src={mediaUrl(item, media)}
+              src={compositionMediaUrl(item, media, live)}
               media={media}
-              waiting={waiting}
+              waiting={waiting || stageBusy}
               poster={media.name === shown.name ? poster : undefined}
             />
           )}

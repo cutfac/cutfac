@@ -312,7 +312,7 @@ export class PreviewMedia {
       this.#music.sync(doc, music, time, paused, muted, "clock");
     } else if (comparison && this.#sound.url) this.#sound.release();
 
-    const ahead = next === shot ? undefined : next;
+    const ahead = (playing || dragging) && next !== shot ? next : undefined;
     const position = this.#prepare(doc, shot, ahead, direction);
     const decoder = playing ? this.#exact : undefined;
     const active = scene.video && decoder?.shot(doc, shot, frame, fps, 0);

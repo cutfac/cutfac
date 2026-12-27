@@ -6,6 +6,16 @@ const idle = new Set<() => void>();
 
 const busy = new Set<() => void>();
 
+export function subscribePreviewBusy(listener: () => void): () => void {
+  const offBusy = onPreviewBusy(listener);
+  const offIdle = onPreviewIdle(listener);
+
+  return () => {
+    offBusy();
+    offIdle();
+  };
+}
+
 export function previewBusy(): boolean {
   return owners.size !== 0;
 }

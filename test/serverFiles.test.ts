@@ -33,6 +33,33 @@ describe("parseRange", () => {
 });
 
 describe("routes", () => {
+  it.live("only strongly versioned workspace URLs allow private reuse", () =>
+    Effect.gen(function* () {
+      const ws = yield* Workspace;
+      const { send } = yield* boardServer();
+      yield* ws.writeBytes("clip.mp4", new Uint8Array(10));
+      const { mtime } = yield* ws.stat("clip.mp4");
+
+      for (const query of [
+        "",
+        "?v=1",
+        "?v=missing",
+        "?v=undefined",
+        `?v=${mtime}&size=999`,
+        `?v=${mtime - 1}&size=10`,
+      ]) {
+        const response = yield* send(`/files/clip.mp4${query}`);
+        expect(response.headers.get("cache-control")).toBe("no-cache");
+      }
+
+      for (const query of [`?v=${mtime}&size=10`, "?v=v1-1-2-3-4-10"]) {
+        const response = yield* send(`/files/clip.mp4${query}`);
+        expect(response.headers.get("cache-control")).toBe("private, max-age=3600");
+        expect(response.headers.get("accept-ranges")).toBe("bytes");
+      }
+    }),
+  );
+
   it.live("revalidates the board HTML before reusing it with a new server", () =>
     Effect.gen(function* () {
       const ws = yield* Workspace;

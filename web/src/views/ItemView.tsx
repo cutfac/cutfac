@@ -359,6 +359,7 @@ export function ItemView({ id, workspace }: { id: string; workspace: WorkspaceIn
                     files={files}
                     draft={draft}
                     shown={media}
+                    live={live}
                     waiting={playback.waiting || playback.pending}
                     poster={playback.cached?.poster}
                     onPick={pick}

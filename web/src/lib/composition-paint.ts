@@ -32,8 +32,11 @@ function request(doc: LiveFilm, layer: Visual): PaintRequest | undefined {
     };
   }
 
+  const key = captionKey(layer, doc.film.width);
+
   return {
-    key: captionKey(layer, doc.film.width),
+    key,
+    blobKey: key,
     url: apiUrl("/api/item/caption"),
     body: JSON.stringify({ caption: layer, width: doc.film.width }),
     width: doc.film.width,

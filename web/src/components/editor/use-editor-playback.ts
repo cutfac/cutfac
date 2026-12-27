@@ -17,7 +17,7 @@ import { useVideoPreview } from "../../lib/video-preview.ts";
 import { DesktopSeek } from "../desktop-control.tsx";
 import { useComposition } from "./composition.tsx";
 import { useVersionPreview } from "./history.tsx";
-import { mediaUrl, shownMedia } from "./item-media.tsx";
+import { compositionMediaUrl, shownMedia } from "./item-media.tsx";
 import { openOn } from "./open-editor.ts";
 import { useItemRender } from "./render-card.tsx";
 import { aspectRatio } from "./stage.tsx";
@@ -217,7 +217,8 @@ export function useEditorPlayback(
   const playback = live
     ? {
         ...filePreview,
-        footage: under && item && !live.published ? mediaUrl(item, under) : undefined,
+        footage:
+          under && item && !live.published ? compositionMediaUrl(item, under, live) : undefined,
         cached:
           live.published ||
           Math.abs(

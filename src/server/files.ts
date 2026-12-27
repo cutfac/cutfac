@@ -75,6 +75,17 @@ const fileRoute = Effect.gen(function* () {
   return yield* workspaceFile(rel);
 });
 
+function strongVersion(url: URL, size: number, mtime: number) {
+  const version = url.searchParams.get("v") ?? "";
+
+  return (
+    version.startsWith("v1-") ||
+    (/^\d{10,}$/.test(version) &&
+      version === String(mtime) &&
+      url.searchParams.get("size") === String(size))
+  );
+}
+
 export const workspaceFile = Effect.fn("server.workspaceFile")(function* (
   rel: string,
   pin?: { readonly name: string; readonly digest: string },
@@ -98,12 +109,17 @@ export const workspaceFile = Effect.fn("server.workspaceFile")(function* (
   if (pin !== undefined && (yield* ws.digest(rel)) !== pin.digest)
     return HttpServerResponse.empty({ status: 409 });
 
-  const { size } = yield* ws.stat(rel);
+  const { size, mtime } = yield* ws.stat(rel);
   const range = parseRange(request.headers["range"], size);
 
   const headers = {
     "accept-ranges": "bytes",
-    "cache-control": pin === undefined ? "no-cache" : "no-store",
+    "cache-control":
+      pin !== undefined
+        ? "no-store"
+        : Option.exists(HttpServerRequest.toURL(request), (url) => strongVersion(url, size, mtime))
+          ? "private, max-age=3600"
+          : "no-cache",
   };
 
   switch (range.kind) {

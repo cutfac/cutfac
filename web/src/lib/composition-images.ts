@@ -1,5 +1,6 @@
 export interface PaintRequest {
   key: string;
+  readonly blobKey?: string;
   url: string;
   body?: string;
   preserveAspect?: boolean;
@@ -65,7 +66,7 @@ async function decodeFitted(blob: Blob, signal: AbortSignal, request: PaintReque
   });
 }
 
-async function fetchBlob(url: string, signal: AbortSignal, request: PaintRequest) {
+async function download(url: string, signal: AbortSignal, request: PaintRequest) {
   signal.throwIfAborted();
 
   const response = await fetch(
@@ -85,6 +86,84 @@ async function fetchBlob(url: string, signal: AbortSignal, request: PaintRequest
   signal.throwIfAborted();
 
   return blob;
+}
+
+const captions = new Map<string, Blob>();
+
+let captionBytes = 0;
+
+function rememberCaption(key: string, blob: Blob) {
+  if (blob.size > 2 * 1024 * 1024) return;
+  captions.set(key, blob);
+  captionBytes += blob.size;
+
+  for (const [oldest, value] of captions) {
+    if (captionBytes <= 16 * 1024 * 1024 && captions.size <= 256) break;
+    captions.delete(oldest);
+    captionBytes -= value.size;
+  }
+}
+
+interface PendingCaption {
+  controller: AbortController;
+  result: Promise<Blob>;
+  waiters: number;
+}
+
+const inflight = new Map<string, PendingCaption>();
+
+function requestCaption(key: string, url: string, request: PaintRequest) {
+  const controller = new AbortController();
+
+  const result = download(url, controller.signal, request)
+    .then((blob) => {
+      controller.signal.throwIfAborted();
+      rememberCaption(key, blob);
+
+      return blob;
+    })
+    .finally(() => {
+      if (inflight.get(key)?.controller === controller) inflight.delete(key);
+    });
+
+  const pending = { controller, result, waiters: 0 };
+  inflight.set(key, pending);
+
+  return pending;
+}
+
+async function fetchBlob(url: string, signal: AbortSignal, request: PaintRequest) {
+  signal.throwIfAborted();
+
+  if (request.body === undefined) return download(url, signal, request);
+  const key = `${url}\0${request.blobKey ?? request.body}`;
+  const hit = captions.get(key);
+
+  if (hit) {
+    captions.delete(key);
+    captions.set(key, hit);
+
+    return hit;
+  }
+
+  const pending = inflight.get(key) ?? requestCaption(key, url, request);
+  pending.waiters++;
+
+  return new Promise<Blob>((resolve, reject) => {
+    const abort = () => {
+      reject(signal.reason);
+
+      if (--pending.waiters === 0 && inflight.get(key) === pending) {
+        inflight.delete(key);
+        pending.controller.abort(signal.reason);
+      }
+    };
+
+    signal.addEventListener("abort", abort, { once: true });
+    void pending.result
+      .then(resolve, reject)
+      .finally(() => signal.removeEventListener("abort", abort));
+  });
 }
 
 // Even when the output is small, the browser may allocate native-size scratch space.

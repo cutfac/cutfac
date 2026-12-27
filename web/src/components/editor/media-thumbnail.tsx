@@ -27,6 +27,7 @@ export function MediaThumbnail({
   // `#t` shows a frame a little in, past a black first frame.
   return (
     <video
+      crossOrigin={src.startsWith("/") ? undefined : "anonymous"}
       src={`${src}#t=0.5`}
       muted
       preload={waiting ? "none" : "metadata"}

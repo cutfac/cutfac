@@ -1,17 +1,32 @@
 import { expect, spyOn, test } from "bun:test";
 
 import { syncComparison } from "../web/src/lib/side-by-side.ts";
-import { decoders, doc } from "./previewMediaSupport.ts";
+import { decoders, doc, stage } from "./previewMediaSupport.ts";
+
+test("the next clip is attached during playback and scrubbing but not idle", async () => {
+  const first = doc.film.scenes[0]!;
+  const scenes = [first, { ...first, id: "next", video: { src: "next.mp4" } }];
+  const assets = { ...doc.assets, "next.mp4": "b" };
+  using view = await stage(undefined, undefined, { ...doc, assets, film: { ...doc.film, scenes } });
+  const standby = () => view.media.some((el) => el.src.includes("next.mp4"));
+  expect(standby()).toBeFalse();
+  view.player.play();
+  expect(standby()).toBeTrue();
+  view.player.pause();
+  expect(standby()).toBeFalse();
+  view.player.scrub(1);
+  expect(standby()).toBeTrue();
+  view.player.endScrub();
+  expect(standby()).toBeFalse();
+});
 
 test.each([2, 4])(
   "%i matching panes share one decoder and never show a wrong native picture through startup, loop wrap and handoffs",
   async (count) => {
     using stack = new DisposableStack();
 
-    const { streams, views, players, each, drawn, tick } = await offsetViews(
-      Array.from({ length: count }, () => 0),
-      stack,
-    );
+    const offsets = Array<number>(count).fill(0);
+    const { streams, views, players, each, drawn, tick } = await offsetViews(offsets, stack);
 
     syncComparison(players, 0, true);
 
@@ -149,11 +164,7 @@ const sourcePts = (frame: number, offset: number) =>
 const offsetDoc = (offset: number, fps = fps30, src = "clip.mp4") => ({
   ...doc,
   assets: { [src]: "a" },
-  film: {
-    ...doc.film,
-    fps,
-    scenes: [{ ...doc.film.scenes[0]!, video: { src, offset } }],
-  },
+  film: { ...doc.film, fps, scenes: [{ ...doc.film.scenes[0]!, video: { src, offset } }] },
 });
 
 async function offsetViews(
@@ -167,9 +178,8 @@ async function offsetViews(
   const { streams, pane } = decoders();
   const views: Awaited<ReturnType<typeof pane>>[] = [];
 
-  for (const offset of offsets) {
+  for (const offset of offsets)
     views.push(stack.use(await pane(offsetDoc(offset, fps, source(offset)))));
-  }
 
   for (const view of views) {
     view.player.setLoop({ start: 0, end: loopEnd });
@@ -204,11 +214,7 @@ async function offsetViews(
       const overflow = uncovered[0]!;
       const panes = views.map((view, index) => ({ view, index, offset: offsets[index]! }));
 
-      return {
-        overflow,
-        panes,
-        entries: panes.filter((entry) => entry.offset === overflow),
-      };
+      return { overflow, panes, entries: panes.filter((entry) => entry.offset === overflow) };
     },
     at,
     accept: (rate = 30) => {
@@ -233,10 +239,8 @@ test("clip-offset variants share a worker per source time and keep both through 
   using stack = new DisposableStack();
   const offsets = [0, 0, 30] as const;
 
-  const { streams, views, players, each, drawn, accept, feedAhead, tick } = await offsetViews(
-    offsets,
-    stack,
-  );
+  const group = await offsetViews(offsets, stack);
+  const { streams, views, players, each, drawn, accept, feedAhead, tick } = group;
 
   syncComparison(players, 0, true);
   accept();
@@ -251,12 +255,14 @@ test("clip-offset variants share a worker per source time and keep both through 
     expect(streams.every((worker) => workers.includes(worker) && !worker.closed)).toBeTrue();
   };
 
-  feedAhead(1);
-  tick(7);
-  expect(views.map((view) => view.ack())).toEqual(each(7));
-  feedAhead(2);
-  tick(9);
-  expect(views.map((view) => view.ack())).toEqual(each(9));
+  const advance = (frame: number, expected: number, ahead = 1) => {
+    feedAhead(ahead);
+    tick(frame);
+    expect(views.map((view) => view.ack())).toEqual(each(expected));
+  };
+
+  advance(7, 7);
+  advance(9, 9, 2);
   expectWorkers();
   const beforeWrap = streams.map((worker) => worker.serial);
   tick(10);
@@ -265,18 +271,12 @@ test("clip-offset variants share a worker per source time and keep both through 
   expectWorkers();
   const wrapped = streams.map((worker) => worker.serial);
   expect(wrapped.every((serial, index) => serial > beforeWrap[index]!)).toBeTrue();
-  feedAhead(1);
-  tick(11);
-  expect(views.map((view) => view.ack())).toEqual(each(1));
+  advance(11, 1);
   syncComparison(players, 2, true);
-  feedAhead(1);
-  tick(12);
-  expect(views.map((view) => view.ack())).toEqual(each(2));
+  advance(12, 2);
   expectWorkers();
   syncComparison(players, 1, true);
-  feedAhead(1);
-  tick(13);
-  expect(views.map((view) => view.ack())).toEqual(each(3));
+  advance(13, 3);
   expectWorkers();
   expect(streams.map((worker) => worker.serial)).toEqual(wrapped);
   expect(drawn()).toEqual(
