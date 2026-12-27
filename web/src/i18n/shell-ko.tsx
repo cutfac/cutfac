@@ -1,3 +1,4 @@
+import { withParticle } from "../lib/korean.ts";
 import type { ShellMessages } from "./shell-en.tsx";
 
 export const shellKo: ShellMessages = {
@@ -11,6 +12,15 @@ export const shellKo: ShellMessages = {
   app: {
     externalAgent: "에이전트",
     working: (name) => `${name} · 작업하고 있어요`,
+    workingActivity: (name, activity) => `${name} · ${activity}`,
+    externalApproval: {
+      title: (name) => `${withParticle(name, "이/가")} 컷팩에 연결하려고 해요`,
+      description: "허용하면 이 로컬 에이전트가 열린 워크스페이스를 읽고 편집할 수 있어요.",
+      allow: "허용",
+      deny: "허용 안 함",
+      more: (count) => `외 ${count}건`,
+      failed: (detail) => `응답을 보내지 못했어요: ${detail}`,
+    },
     connected: (name) => `${name} · 연결됐어요`,
     clients: (total, working) =>
       working ? `${total}개 중 ${working}개가 작업 중이에요` : `에이전트 ${total}개가 연결됐어요`,

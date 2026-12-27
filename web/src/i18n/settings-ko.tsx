@@ -13,6 +13,21 @@ export const settingsKo: SettingsMessages = {
       queue: "복사해서 붙여넣기",
     },
     connectTitle: "AI 에이전트",
+    externalAccess: {
+      title: "외부 에이전트 접근 허용",
+      descriptionOn:
+        "연결되었거나 허용한 로컬 에이전트가 열린 워크스페이스를 읽고 편집할 수 있어요.",
+      descriptionOff: "꺼짐. 꺼 둔 동안에는 외부 에이전트가 컷팩에 연결할 수 없어요.",
+      toggleLabel: "외부 에이전트의 컷팩 연결 허용",
+      error: (detail) => `외부 접근 설정을 바꾸지 못했어요: ${detail}`,
+      approvedTitle: "허용된 외부 클라이언트",
+      approvedEmpty: "아직 허용된 외부 클라이언트가 없어요.",
+      sourcePreapproved: "컷팩에서 연결됨",
+      sourceUser: "보드에서 허용됨",
+      revoke: "권한 해제",
+      revokeClient: (label) => `${label} 권한 해제`,
+      revokeError: (label, detail) => `${label} 권한을 해제하지 못했어요: ${detail}`,
+    },
     connectBody:
       "보드에서 시작한 작업은 연결하지 않아도 컷팩의 도구로 에이전트를 실행해요. 연결하면 에이전트 자체 채팅에서도 컷팩을 쓸 수 있어요.",
     connectBodyHeadless:

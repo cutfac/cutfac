@@ -1,5 +1,11 @@
 import type { ConnectionChoice, ConnectionReport } from "../../src/core/agentConnections.ts";
 import type {
+  ApprovalDecision,
+  ApprovalPrompt,
+  ApprovedClient,
+  ExternalAccessSnapshot,
+} from "../../src/core/externalAccess.ts";
+import type {
   ControlPresence,
   ControlShow,
   ControlState,
@@ -10,6 +16,8 @@ import type { BriefDraft } from "./lib/brief.ts";
 import type { UpdateNotice, UpdateStatus } from "./lib/updates.ts";
 
 export type { UpdateNotice, UpdateStatus };
+
+export type { ApprovalDecision, ApprovalPrompt, ApprovedClient, ExternalAccessSnapshot };
 
 export type { ConnectionChoice, ConnectionReport, ControlPresence, ControlShow, ControlState };
 
@@ -273,6 +281,11 @@ export interface CutfacDesktop {
     setConnection(agent: AgentName, enabled: boolean): Promise<ConnectionReport>;
     chooseConnections(choices: readonly ConnectionChoice[]): Promise<ConnectionReport>;
     dismissNotice(): Promise<void>;
+    externalAccess(): Promise<ExternalAccessSnapshot>;
+    setExternalAccess(enabled: boolean): Promise<ExternalAccessSnapshot>;
+    revokeExternalClient(clientKey: string): Promise<ExternalAccessSnapshot>;
+    onApprovalRequests(listener: (prompts: readonly ApprovalPrompt[]) => void): () => void;
+    respondApproval(decision: ApprovalDecision): Promise<void>;
     reportState(state: ControlState): void;
     onShow(listener: (show: ControlShow) => void): () => void;
     onPresence(listener: (records: readonly ControlPresence[]) => void): () => void;

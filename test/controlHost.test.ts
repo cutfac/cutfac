@@ -16,6 +16,7 @@ import { CONTROL_PRESENCE_CHANNEL, CONTROL_SHOW_CHANNEL } from "../electron/ipc.
 import { platform } from "../electron/platform.ts";
 import { WorkspaceServer } from "../electron/workspaceServer.ts";
 import { AppData } from "../src/core/appData.ts";
+import { preapproveExternalAgents } from "../src/core/externalAccess.ts";
 import { initWorkspace } from "../src/core/workspaceRoot.ts";
 import { showControl } from "../src/desktopControl.ts";
 import {
@@ -109,10 +110,14 @@ const board = Effect.gen(function* () {
   yield* Ref.set(app.workspace, Option.some(root));
   yield* Ref.set(app.window, Option.some(window));
   yield* reportState(frame, state).pipe(Effect.provideService(WorkspaceServer, server));
+  const local = Effect.provideService(AppData, Option.some(dir));
+  yield* preapproveExternalAgents(["claude", "codex"]).pipe(local);
   yield* Layer.build(controlLayer(() => dir)).pipe(Effect.provideService(WorkspaceServer, server));
 
   const show = (id: string) =>
-    showControl({ root, id, time: 0 }).pipe(Effect.provideService(AppData, Option.some(dir)));
+    showControl({ root, id, time: 0 }, { agent: "claude", client: { name: "Claude Code" } }).pipe(
+      local,
+    );
 
   return { fs, dir, app, server, frame, root, state, show, deliveries, foreground, presence };
 });
@@ -181,7 +186,13 @@ it.live("returning to a workspace never replays or republishes its old presence 
         Effect.provideService(WorkspaceServer, server),
       );
 
-    const first = { root, agent: "A", clientInfo: { name: "Client", version: "1" }, working: true };
+    const first = {
+      root,
+      agent: "claude",
+      clientInfo: { name: "Client", version: "1" },
+      working: true,
+    };
+
     const socket = yield* register(first);
     expect(yield* next).toEqual([first]);
     yield* switchTo(`${dir}/other`);
@@ -191,7 +202,7 @@ it.live("returning to a workspace never replays or republishes its old presence 
     yield* replayPresence.pipe(Effect.provideService(WorkspaceServer, server));
     expect(yield* next).toEqual([]);
 
-    const second = { ...first, agent: "B" };
+    const second = { ...first, agent: "codex" };
     yield* Effect.scoped(register(second));
     expect(yield* next).toEqual([second]);
     expect(yield* next).toEqual([]);

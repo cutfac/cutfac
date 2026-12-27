@@ -1,15 +1,22 @@
 import { Effect, Latch, Ref, Schema } from "effect";
 
 import { ConnectionChoice, ConnectionReport } from "../src/core/agentConnections.ts";
-import { AGENTS } from "../src/core/schema.ts";
+import { ApprovalDecision, clientKeySchema } from "../src/core/externalAccess.ts";
+import { AGENTS, type AgentName } from "../src/core/schema.ts";
 import { fromBoard } from "./appIpc.ts";
+import { ControlAccess } from "./controlAccess.ts";
 import {
   CHOOSE_CONNECTIONS_CHANNEL,
   CONNECTIONS_CHANNEL,
   DISMISS_NOTICE_CHANNEL,
+  EXTERNAL_ACCESS_CHANNEL,
+  REQUEST_APPROVALS_CHANNEL,
+  RESPOND_APPROVAL_CHANNEL,
+  REVOKE_EXTERNAL_CLIENT_CHANNEL,
   SET_CONNECTION_CHANNEL,
+  SET_EXTERNAL_ACCESS_CHANNEL,
 } from "./ipc.ts";
-import { answer } from "./ipcHandlers.ts";
+import { answer, listen } from "./ipcHandlers.ts";
 import { runCli, SidecarFailed } from "./sidecar.ts";
 
 const notice = Ref.makeUnsafe<ConnectionReport["notice"]>([]);
@@ -65,6 +72,30 @@ const withNotice = Effect.fn("connections.withNotice")(function* (report: Connec
 const request = (...args: string[]) =>
   refreshed.await.pipe(Effect.andThen(connect(...args)), Effect.flatMap(withNotice));
 
+const syncAccess = Effect.fn("connections.syncAccess")(function* (
+  selection: readonly ConnectionChoice[],
+  report: ConnectionReport,
+) {
+  const access = yield* ControlAccess;
+  const connected: AgentName[] = [];
+  const turnedOff: AgentName[] = [];
+
+  for (const { agent, enabled } of selection) {
+    if (!enabled) {
+      turnedOff.push(agent);
+      continue;
+    }
+
+    const result = report.results.find((item) => item.agent === agent);
+
+    if (result?.connected && !result.off && result.error === undefined) connected.push(agent);
+  }
+
+  if (connected.length > 0) yield* access.ensureEnabledForConnect(connected);
+
+  if (turnedOff.length > 0) yield* access.syncRevokedAgents(turnedOff);
+});
+
 const dismiss = Effect.gen(function* () {
   yield* refreshed.await;
   const report = yield* connect("--dismiss");
@@ -82,7 +113,10 @@ export function handleConnections() {
     SET_CONNECTION_CHANNEL,
     fromBoard,
     { schema: ConnectionChoice, what: "connection" },
-    ({ agent, enabled }) => request("--agent", agent, ...(enabled ? [] : ["--off"])),
+    (choice) =>
+      request("--agent", choice.agent, ...(choice.enabled ? [] : ["--off"])).pipe(
+        Effect.tap((report) => syncAccess([choice], report)),
+      ),
   );
   answer(
     CHOOSE_CONNECTIONS_CHANNEL,
@@ -91,7 +125,35 @@ export function handleConnections() {
     (selection) =>
       Schema.encodeEffect(Schema.fromJsonString(choices))(selection).pipe(
         Effect.flatMap((json) => request("--selection", json)),
+        Effect.tap((report) => syncAccess(selection, report)),
       ),
   );
   answer(DISMISS_NOTICE_CHANNEL, fromBoard, noInput, () => dismiss);
+}
+
+export function handleExternalAccess() {
+  answer(EXTERNAL_ACCESS_CHANNEL, fromBoard, noInput, () =>
+    ControlAccess.use((access) => access.snapshot),
+  );
+  answer(
+    SET_EXTERNAL_ACCESS_CHANNEL,
+    fromBoard,
+    { schema: Schema.Boolean, what: "external access setting" },
+    (enabled) => ControlAccess.use((access) => access.setEnabled(enabled)),
+  );
+  answer(
+    REVOKE_EXTERNAL_CLIENT_CHANNEL,
+    fromBoard,
+    { schema: clientKeySchema, what: "external client key" },
+    (key) => ControlAccess.use((access) => access.revokeClient(key)),
+  );
+  answer(
+    RESPOND_APPROVAL_CHANNEL,
+    fromBoard,
+    { schema: ApprovalDecision, what: "approval decision" },
+    (decision) => ControlAccess.use((access) => access.respondApproval(decision)),
+  );
+  listen(REQUEST_APPROVALS_CHANNEL, fromBoard, noInput, () =>
+    ControlAccess.use((access) => access.replayApprovals),
+  );
 }

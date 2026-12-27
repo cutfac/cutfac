@@ -6,6 +6,18 @@ export const CHOOSE_CONNECTIONS_CHANNEL = "cutfac:choose-connections";
 
 export const DISMISS_NOTICE_CHANNEL = "cutfac:dismiss-notice";
 
+export const EXTERNAL_ACCESS_CHANNEL = "cutfac:external-access";
+
+export const SET_EXTERNAL_ACCESS_CHANNEL = "cutfac:set-external-access";
+
+export const REVOKE_EXTERNAL_CLIENT_CHANNEL = "cutfac:revoke-external-client";
+
+export const APPROVAL_REQUESTS_CHANNEL = "cutfac:approval-requests";
+
+export const REQUEST_APPROVALS_CHANNEL = "cutfac:request-approvals";
+
+export const RESPOND_APPROVAL_CHANNEL = "cutfac:respond-approval";
+
 export const CONTROL_STATE_CHANNEL = "cutfac:control-state";
 
 export const CONTROL_SHOW_CHANNEL = "cutfac:control-show";

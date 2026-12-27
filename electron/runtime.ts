@@ -88,7 +88,14 @@ const license = Layer.unwrap(
 const updates = Updates.layer(boardNotices(boardWindow));
 
 export const appServices = Layer.mergeAll(
-  controlLayer(() => app.getPath("userData")),
+  controlLayer(() => app.getPath("userData"), {
+    notifyAttention: (window) => {
+      if (window.isDestroyed() || window.isFocused()) return;
+
+      if (process.platform === "darwin") app.dock?.bounce("informational");
+      else window.flashFrame(true);
+    },
+  }),
   Downloads.layer({
     downloads: () => app.getPath("downloads"),
     choose: (suggestion) => chooseDownload(boardWindow(), suggestion),

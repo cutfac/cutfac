@@ -13,6 +13,20 @@ export const settingsEn = {
       queue: "Copy-paste queue",
     } satisfies Record<AgentChoice, string>,
     connectTitle: "AI agents",
+    externalAccess: {
+      title: "Allow external agents",
+      descriptionOn: "Connected or approved local agents can read and edit your open workspace.",
+      descriptionOff: "Off. External agents cannot connect to Cutfac while this is off.",
+      toggleLabel: "Allow external agents to connect to Cutfac",
+      error: (detail: string) => `Could not update external access: ${detail}`,
+      approvedTitle: "Approved external clients",
+      approvedEmpty: "No external clients approved yet.",
+      sourcePreapproved: "Connected through Cutfac",
+      sourceUser: "Approved on this board",
+      revoke: "Revoke",
+      revokeClient: (label: string) => `Revoke ${label}`,
+      revokeError: (label: string, detail: string) => `Could not revoke ${label}: ${detail}`,
+    },
     connectBody:
       "Work you start from the board runs your agent with Cutfac's tools, connected or not. Connect it to use Cutfac from your agent's own chat too.",
     connectBodyHeadless:

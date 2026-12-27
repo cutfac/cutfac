@@ -1,5 +1,5 @@
-import { Layer, Logger } from "effect";
-import { McpProtocol, McpServer, Toolkit } from "effect/ai";
+import { Effect, Layer, Logger } from "effect";
+import { McpProtocol, McpServer, type Tool, Toolkit } from "effect/ai";
 
 import { version } from "../../package.json" with { type: "json" };
 import { SERVER_NAME } from "../core/agents.ts";
@@ -17,6 +17,7 @@ import { OverviewToolkit, overviewHandlers } from "./overview.ts";
 import { PlanningToolkit, planningHandlers } from "./planning.ts";
 import { RenderToolkit, renderHandlers } from "./render.ts";
 import { ReviewToolkit, reviewHandlers } from "./review.ts";
+import { McpSession, toolActivity } from "./session.ts";
 import { SkillSync, SkillToolkit, skillHandlers } from "./skill.ts";
 import { StyleCheckToolkit, styleCheckHandlers } from "./styleCheck.ts";
 import { VariantsToolkit, variantsHandlers } from "./variants.ts";
@@ -57,6 +58,28 @@ const CutfacBoardToolkit = Toolkit.merge(
 
 export const CutfacToolkit = Toolkit.merge(CutfacBoardToolkit, FeedbackToolkit);
 
+const registerTrackedToolkit = <Tools extends Record<string, Tool.Any>>(
+  toolkit: Toolkit.Toolkit<Tools>,
+) =>
+  Layer.effectDiscard(
+    Effect.gen(function* () {
+      const server = yield* McpServer.McpServer;
+      const session = yield* McpSession;
+
+      yield* McpServer.registerToolkit(toolkit).pipe(
+        Effect.provideService(McpServer.McpServer, {
+          ...server,
+          addTool: (options) =>
+            server.addTool({
+              ...options,
+              handle: (payload) =>
+                session.track(toolActivity(options.tool.name, payload), options.handle(payload)),
+            }),
+        }),
+      );
+    }),
+  ).pipe(Layer.provide(McpServer.McpServer.layer));
+
 /**
  * The workspace tools over stdio. Stdout carries the protocol, so logs go to stderr.
  * Needs the workspace, Stdio, and the platform services the core uses.
@@ -66,14 +89,14 @@ export const makeMcpLayer = (
 ) => {
   const tools =
     options.feedback === false
-      ? McpServer.toolkit(CutfacBoardToolkit)
-      : Layer.mergeAll(McpServer.toolkit(CutfacToolkit), FeedbackPrompt).pipe(
+      ? registerTrackedToolkit(CutfacBoardToolkit)
+      : Layer.mergeAll(registerTrackedToolkit(CutfacToolkit), FeedbackPrompt).pipe(
           Layer.provide(feedbackHandlers),
         );
 
   const enabled =
     options.external === true
-      ? Layer.merge(tools, McpServer.toolkit(AppToolkit).pipe(Layer.provide(appHandlers)))
+      ? Layer.merge(tools, registerTrackedToolkit(AppToolkit).pipe(Layer.provide(appHandlers)))
       : tools;
 
   return enabled.pipe(

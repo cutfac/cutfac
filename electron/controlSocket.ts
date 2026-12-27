@@ -4,6 +4,7 @@ import { createServer, type Socket } from "node:net";
 
 import { Effect, Exit, FiberSet, Option, Scope, Semaphore } from "effect";
 
+import { normalizeControlClient, type NormalizedClient } from "../src/core/externalAccess.ts";
 import {
   type ControlError,
   type ControlPresence,
@@ -24,10 +25,20 @@ import {
   socketId,
 } from "../src/desktopControlSocket.ts";
 
-interface Host {
+export interface Host {
   readonly state: Effect.Effect<ControlState, ControlError>;
   readonly show: (input: ControlShow) => Effect.Effect<void, ControlError>;
   readonly presence: (records: readonly ControlPresence[]) => Effect.Effect<void>;
+  readonly authorize?: (
+    request: ControlRequest,
+    client: NormalizedClient,
+  ) => Effect.Effect<void, ControlError>;
+}
+
+export interface ControlListener {
+  readonly clearPresence: Effect.Effect<void>;
+  readonly disconnectClient: (clientKey: string) => Effect.Effect<void>;
+  readonly disconnectAll: Effect.Effect<void>;
 }
 
 const remove = Effect.fn("control.remove")(function* (
@@ -52,27 +63,33 @@ const reply = (connection: Channel, response: Parameters<typeof writeResponse>[0
     Effect.flatMap(connection.send),
   );
 
-const handler = (host: Host) => {
+const handler = (host: Host, clients: ReadonlySet<Socket>) => {
   const active = new Map<Socket, ControlPresence>();
+  const socketClients = new Map<Socket, string>();
   const lock = Semaphore.makeUnsafe(1);
   const publish = () => host.presence([...active.values()]);
 
-  const clearPresence = lock.withPermit(
-    Effect.suspend(() => {
-      if (active.size === 0) return Effect.void;
-      const sockets = [...active.keys()];
-      active.clear();
+  const disconnect = (matches: (socket: Socket) => boolean) =>
+    lock.withPermit(
+      Effect.suspend(() => {
+        const before = active.size;
 
-      for (const socket of sockets) socket.destroy();
+        for (const socket of clients) {
+          if (!matches(socket)) continue;
+          active.delete(socket);
+          socket.destroy();
+        }
 
-      return publish().pipe(deadline, Effect.ignore);
-    }),
-  );
+        return before === active.size ? Effect.void : publish().pipe(deadline, Effect.ignore);
+      }),
+    );
 
   const dispatch = Effect.fn("control.dispatch")(function* (
     socket: Socket,
     request: ControlRequest,
   ) {
+    if (socket.destroyed) return yield* problem("Cutfac Desktop disconnected.");
+
     if (active.has(socket) && request.op !== "presence")
       return yield* problem("Expected a presence update.");
 
@@ -86,7 +103,7 @@ const handler = (host: Host) => {
       );
 
     if (request.op === "show") {
-      const { op: _op, v: _v, ...input } = request;
+      const { op: _op, v: _v, agent: _agent, client: _client, ...input } = request;
       yield* host.show(input);
     } else {
       const { op: _op, v: _v, ...input } = request;
@@ -109,6 +126,18 @@ const handler = (host: Host) => {
         Effect.mapError(() => problem("Invalid v1 control request.")),
       );
 
+      const client = normalizeControlClient({
+        agent: request.agent,
+        client: request.op === "presence" ? request.clientInfo : request.client,
+      });
+
+      if (active.has(socket) && socketClients.get(socket) !== client.key)
+        return yield* problem("Cannot change clients on an active presence connection.");
+
+      socketClients.set(socket, client.key);
+
+      if (host.authorize) yield* host.authorize(request, client);
+
       const state = yield* lock.withPermit(dispatch(socket, request)).pipe(deadline);
       yield* reply(connection, { v: 1, ok: true, state }).pipe(deadline);
 
@@ -124,15 +153,23 @@ const handler = (host: Host) => {
       Effect.raceFirst(connection.closed),
       Effect.ensuring(
         lock.withPermit(
-          Effect.suspend(() =>
-            active.delete(socket) ? publish().pipe(deadline, Effect.ignore) : Effect.void,
-          ),
+          Effect.suspend(() => {
+            socketClients.delete(socket);
+
+            return active.delete(socket) ? publish().pipe(deadline, Effect.ignore) : Effect.void;
+          }),
         ),
       ),
     );
   });
 
-  return { handle, clearPresence };
+  const listener: ControlListener = {
+    clearPresence: disconnect((socket) => active.has(socket)),
+    disconnectClient: (key) => disconnect((socket) => socketClients.get(socket) === key),
+    disconnectAll: disconnect(() => true),
+  };
+
+  return { handle, listener };
 };
 
 const install = Effect.fn("control.install")(function* (dir: string, host: Host) {
@@ -147,8 +184,8 @@ const install = Effect.fn("control.install")(function* (dir: string, host: Host)
   }
 
   const run = yield* FiberSet.makeRuntime<never>();
-  const { handle, clearPresence } = handler(host);
   const clients = new Set<Socket>();
+  const { handle, listener } = handler(host, clients);
 
   const server = createServer((client) => {
     if (clients.size >= 32) {
@@ -178,11 +215,10 @@ const install = Effect.fn("control.install")(function* (dir: string, host: Host)
   if (Option.isSome(yield* inspect(bind)))
     return yield* problem("Control socket bind path in use.");
   yield* Effect.addFinalizer(() =>
-    Effect.sync(() => {
-      server.close();
-
-      for (const client of clients) client.destroy();
-    }),
+    Effect.andThen(
+      Effect.sync(() => server.close()),
+      listener.disconnectAll,
+    ),
   );
 
   yield* Effect.callback<void, ControlError>((resume) => {
@@ -211,13 +247,13 @@ const install = Effect.fn("control.install")(function* (dir: string, host: Host)
 
   if (!Option.contains(yield* socketId(socket), id.value)) return yield* failed();
 
-  return { clearPresence };
+  return listener;
 });
 
 export const listenControl = Effect.fn("listenControl")(function* (
   dir: string,
   host: Host,
-): Effect.fn.Return<{ readonly clearPresence: Effect.Effect<void> }, ControlError, Scope.Scope> {
+): Effect.fn.Return<ControlListener, ControlError, Scope.Scope> {
   const scope = yield* Scope.fork(yield* Effect.scope);
 
   return yield* install(dir, host).pipe(

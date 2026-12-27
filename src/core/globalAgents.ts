@@ -9,6 +9,7 @@ import {
 import type { CliEntry } from "./agents.ts";
 import { COMPILED } from "./build.ts";
 import { WorkspaceError } from "./errors.ts";
+import { preapproveExternalAgents } from "./externalAccess.ts";
 import { editGlobalEntry } from "./globalEntry.ts";
 import { globalFile, serializeCodex, serializeConnections } from "./globalFiles.ts";
 import { which } from "./process.ts";
@@ -227,6 +228,22 @@ export const globalAgents = Effect.fn("globalAgents")(function* (
         ),
       ),
     );
+
+    const connected =
+      request.mode === "on" || request.mode === "selection" || request.mode === "auto"
+        ? results.filter((r) => r.connected && !r.off && r.error === undefined).map((r) => r.agent)
+        : [];
+
+    const turnedOff =
+      request.mode === "off" || request.mode === "selection"
+        ? results.filter((r) => r.off && !r.connected && r.error === undefined).map((r) => r.agent)
+        : [];
+
+    if (connected.length > 0 || turnedOff.length > 0) {
+      yield* preapproveExternalAgents(connected, { revokeOffAgents: turnedOff }).pipe(
+        Effect.ignore,
+      );
+    }
 
     if (request.mode === "selection") {
       const latest = yield* preferences();

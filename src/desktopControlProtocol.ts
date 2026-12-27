@@ -30,6 +30,8 @@ const root = path.check(
 
 const item = path.check(Schema.makeFilter(relative));
 
+export const ControlItemId = item;
+
 const nonNegative = Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0));
 
 const selectionId = Schema.String.check(printable, Schema.isMaxLength(256), Schema.isPattern(/\S/));
@@ -89,21 +91,52 @@ export const ControlShow = show.check(validTime);
 
 export type ControlShow = typeof ControlShow.Type;
 
-export const ControlPresence = Schema.Struct({
+export const ControlClientInfo = Schema.Struct({ name: label, version: Schema.optionalKey(label) });
+
+export type ControlClientInfo = typeof ControlClientInfo.Type;
+
+export const ControlClientMeta = Schema.Struct({
+  agent: Schema.optionalKey(label),
+  client: Schema.optionalKey(ControlClientInfo),
+});
+
+export type ControlClientMeta = typeof ControlClientMeta.Type;
+
+export const ControlPresenceClientInfo = Schema.Struct({ name: label, version: label });
+
+const activity = Schema.String.check(printable, Schema.isMaxLength(120), Schema.isPattern(/\S/));
+
+const presence = Schema.Struct({
   root,
   agent: label,
-  clientInfo: Schema.Struct({ name: label, version: label }),
+  clientInfo: ControlPresenceClientInfo,
   working: Schema.Boolean,
+  activity: Schema.optionalKey(activity),
+  itemId: Schema.optionalKey(item),
 });
+
+const validPresenceActivity = Schema.makeFilter(
+  (value: typeof presence.Type) =>
+    value.working || (value.activity === undefined && value.itemId === undefined),
+);
+
+export const ControlPresence = presence.check(validPresenceActivity);
 
 export type ControlPresence = typeof ControlPresence.Type;
 
 const v = Schema.Literal(1);
 
 const Request = Schema.Union([
-  Schema.Struct({ v, op: Schema.Literal("state") }),
-  Schema.Struct({ v, op: Schema.Literal("show"), ...show.fields }).check(validTime),
-  Schema.Struct({ v, op: Schema.Literal("presence"), ...ControlPresence.fields }),
+  Schema.Struct({ v, op: Schema.Literal("state"), ...ControlClientMeta.fields }),
+  Schema.Struct({
+    v,
+    op: Schema.Literal("show"),
+    ...show.fields,
+    ...ControlClientMeta.fields,
+  }).check(validTime),
+  Schema.Struct({ v, op: Schema.Literal("presence"), ...presence.fields }).check(
+    validPresenceActivity,
+  ),
 ]);
 
 export type ControlRequest = typeof Request.Type;

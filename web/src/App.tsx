@@ -7,6 +7,7 @@ import { AppSidebar } from "@/components/app-sidebar";
 import { CommandPalette } from "@/components/command-palette";
 import { AgentPresence, DesktopSeek, useDesktopControl } from "@/components/desktop-control";
 import { DesktopLicense } from "@/components/desktop-license";
+import { ExternalAccessApproval } from "@/components/external-access-approval";
 import { ItemPointerProvider } from "@/components/item-pointer-provider";
 import { NewVideoLinks } from "@/components/new-video-links";
 import { ErrorAlert } from "@/components/page";
@@ -68,6 +69,7 @@ export function App() {
       ) : (
         <Shell view={view} id={id} />
       )}
+      {desktop?.headless && <ExternalAccessApproval />}
       <UpdateToasts />
       <QuittingOverlay />
     </>
@@ -86,6 +88,19 @@ function Shell({ view, id }: { view: string; id: string | undefined }) {
   const [skipped] = useState(view === "new" && id === "skip");
   useConnectAgents(ws?.root, skipped);
   const root = ws?.root;
+
+  const [workspaceScope, setWorkspaceScope] = useState<{
+    root: string | undefined;
+    key: number;
+  }>({ root: undefined, key: 0 });
+
+  if (root !== undefined && workspaceScope.root !== root) {
+    setWorkspaceScope((prev) => ({
+      root,
+      key: prev.root === undefined ? prev.key : prev.key + 1,
+    }));
+  }
+
   useLayoutEffect(() => {
     if (root === undefined) return;
 
@@ -97,6 +112,7 @@ function Shell({ view, id }: { view: string; id: string | undefined }) {
     activeRoot = root;
   }, [root]);
   const sessions = useEditorSessions(ws?.root);
+  const sessionsReady = ws !== undefined && ws.root === sessions.workspace;
   useEffect(
     () => onWorkspaceChange((affects) => sessions.invalidate(inactiveItems(affects))),
     [sessions],
@@ -129,8 +145,7 @@ function Shell({ view, id }: { view: string; id: string | undefined }) {
   if (view === "start") return <Start ws={ws} brief={brief} />;
 
   // Nothing to show until it is clear which page opens, so the board doesn't flash first.
-  if (landing || (ws && ws.root !== sessions.workspace))
-    return <div className="h-dvh bg-background" />;
+  if (landing) return <div className="h-dvh bg-background" />;
 
   const shell = (
     <SidebarProvider
@@ -155,7 +170,7 @@ function Shell({ view, id }: { view: string; id: string | undefined }) {
         <TitleBar
           trailing={ws && desktop?.headless && <AgentPresence key={ws.root} root={ws.root} />}
           lead={
-            editing !== undefined && ws ? (
+            editing !== undefined && sessionsReady ? (
               <EditorTabs key={ws.root} sessions={sessions} route={editing} />
             ) : undefined
           }
@@ -170,7 +185,7 @@ function Shell({ view, id }: { view: string; id: string | undefined }) {
             Match.orElse(() => null),
           )}
           {editing !== undefined ? (
-            ws && (
+            sessionsReady && (
               <EditorSessionScope key={`${ws.root}/${editing}`} id={editing} sessions={sessions}>
                 <CanvasSidebar value={setCanvasSidebar}>
                   <DesktopSeek value={seek}>
@@ -196,7 +211,7 @@ function Shell({ view, id }: { view: string; id: string | undefined }) {
     </SidebarProvider>
   );
 
-  return <ItemPointerProvider key={ws?.root}>{shell}</ItemPointerProvider>;
+  return <ItemPointerProvider key={workspaceScope.key}>{shell}</ItemPointerProvider>;
 }
 
 /**

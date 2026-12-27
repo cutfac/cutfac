@@ -11,12 +11,83 @@ import {
   Stdio,
   Stream,
   SynchronizedRef,
+  type Types,
 } from "effect";
 
 import { Conflict, InvalidRequest } from "../core/errors.ts";
 import { Workspace } from "../core/workspace.ts";
 import * as Desktop from "../desktopControl.ts";
-import { ControlPresence, type ControlState } from "../desktopControlProtocol.ts";
+import {
+  type ControlClientMeta,
+  ControlItemId,
+  type ControlPresence,
+  ControlPresenceClientInfo,
+  type ControlState,
+} from "../desktopControlProtocol.ts";
+
+export interface ToolActivity {
+  readonly activity?: string | undefined;
+  readonly itemId?: string | undefined;
+}
+
+const activities = new Map<string, { label: string; target?: "id" | "item" }>([
+  ["compose", { label: "Editing composition", target: "id" }],
+  ["render", { label: "Rendering", target: "id" }],
+  ["update_planning", { label: "Updating planning", target: "id" }],
+  ["create_film_row", { label: "Updating planning", target: "id" }],
+  ["get_planning", { label: "Reading planning", target: "id" }],
+  ["import_local_media", { label: "Importing media", target: "id" }],
+  ["add_video_reference", { label: "Importing media", target: "id" }],
+  ["create_item", { label: "Creating video", target: "id" }],
+  ["update_item", { label: "Updating video", target: "id" }],
+  ["get_item", { label: "Inspecting video", target: "id" }],
+  ["list_items", { label: "Listing videos" }],
+  ["undo_item", { label: "Undoing edit", target: "id" }],
+  ["redo_item", { label: "Redoing edit", target: "id" }],
+  ["save_variant", { label: "Saving variant", target: "item" }],
+  ["pick_variant", { label: "Picking variant", target: "item" }],
+  ["preview_variant_merge", { label: "Previewing merge", target: "item" }],
+  ["merge_variant", { label: "Merging variant", target: "item" }],
+  ["restore_edit", { label: "Restoring edit", target: "item" }],
+  ["verify_item", { label: "Verifying video", target: "id" }],
+  ["review_media", { label: "Reviewing media", target: "id" }],
+  ["check_style_frames", { label: "Checking style frames", target: "id" }],
+  ["resolve_feedback", { label: "Resolving feedback", target: "item" }],
+  ["list_open_feedback", { label: "Checking feedback" }],
+  ["update_brief", { label: "Updating brief" }],
+  ["learn", { label: "Updating project notes" }],
+  ["list_formats", { label: "Listing formats" }],
+  ["get_format", { label: "Inspecting format" }],
+  ["save_format", { label: "Saving format" }],
+  ["check_format", { label: "Checking format" }],
+  ["workspace_overview", { label: "Reading workspace" }],
+  ["get_skill", { label: "Loading guide" }],
+  ["get_app_state", { label: "Checking app state" }],
+  ["show", { label: "Showing in Cutfac", target: "id" }],
+  ["send_feedback_to_cutfac", { label: "Sending feedback" }],
+]);
+
+const readTarget = Schema.decodeUnknownOption(
+  Schema.Struct({ id: Schema.optionalKey(Schema.String), item: Schema.optionalKey(Schema.String) }),
+);
+
+const readItemId = Schema.decodeOption(ControlItemId);
+
+export function toolActivity(
+  toolName: string,
+  payload: Parameters<typeof readTarget>[0],
+): ToolActivity {
+  const { label: activity, target } = activities.get(toolName) ?? { label: "Working" };
+
+  if (target === undefined) return { activity };
+
+  const itemId = readTarget(payload).pipe(
+    Option.flatMap((fields) => Option.fromUndefinedOr(fields[target])),
+    Option.flatMap(readItemId),
+  );
+
+  return Option.isSome(itemId) ? { activity, itemId: itemId.value } : { activity };
+}
 
 const mismatchError = (root: string, active: string) =>
   new Conflict({
@@ -31,14 +102,17 @@ export const matchingState = (root: string, state: ControlState) =>
 export const McpSession = Context.Reference<{
   readonly check: Effect.Effect<void, Conflict>;
   readonly observe: (state: ControlState) => Effect.Effect<ControlState, Conflict>;
-  readonly begin: Effect.Effect<void>;
-  readonly end: Effect.Effect<void>;
+  readonly clientMeta: Effect.Effect<ControlClientMeta | undefined>;
+  readonly track: <A, E, R>(
+    info: ToolActivity,
+    effect: Effect.Effect<A, E, R>,
+  ) => Effect.Effect<A, E, R>;
 }>("cutfac/mcp/Session", {
   defaultValue: () => ({
     check: Effect.void,
     observe: Effect.succeed,
-    begin: Effect.void,
-    end: Effect.void,
+    clientMeta: Effect.undefined,
+    track: (_info, effect) => effect,
   }),
 });
 
@@ -46,10 +120,29 @@ const initialize = Schema.decodeOption(
   Schema.fromJsonString(
     Schema.Struct({
       method: Schema.Literal("initialize"),
-      params: Schema.Struct({ clientInfo: ControlPresence.fields.clientInfo }),
+      params: Schema.Struct({ clientInfo: ControlPresenceClientInfo }),
     }),
   ),
 );
+
+type ActivityFields = Pick<ControlPresence, "activity" | "itemId">;
+
+interface SessionActivity {
+  readonly identity: Option.Option<typeof ControlPresenceClientInfo.Type>;
+  readonly nextId: number;
+  readonly active: readonly (ActivityFields & { readonly id: number })[];
+  readonly closed: boolean;
+}
+
+const activityFields = ({ activity, itemId }: ToolActivity = {}) => {
+  const fields: Types.Mutable<ActivityFields> = {};
+
+  if (activity !== undefined && activity !== "") fields.activity = activity;
+
+  if (itemId !== undefined && itemId !== "") fields.itemId = itemId;
+
+  return fields;
+};
 
 export const sessionLayer = (agent: Option.Option<string>, desktop: boolean, dir: string) =>
   Layer.effectContext(
@@ -67,6 +160,27 @@ export const sessionLayer = (agent: Option.Option<string>, desktop: boolean, dir
 
       const mismatch = yield* Ref.make(Option.none<string>());
 
+      const activity = yield* SynchronizedRef.make<SessionActivity>({
+        identity: Option.none(),
+        nextId: 0,
+        active: [],
+        closed: false,
+      });
+
+      const clientMeta = SynchronizedRef.get(activity).pipe(
+        Effect.map(({ identity }) => {
+          if (Option.isNone(agent) && Option.isNone(identity)) return undefined;
+
+          const meta: Types.Mutable<ControlClientMeta> = {};
+
+          if (Option.isSome(agent)) meta.agent = agent.value;
+
+          if (Option.isSome(identity)) meta.client = identity.value;
+
+          return meta;
+        }),
+      );
+
       const observe = Effect.fn("McpSession.observe")(function* (state: ControlState) {
         if (desktop) {
           const active = state.workspace.root;
@@ -78,7 +192,7 @@ export const sessionLayer = (agent: Option.Option<string>, desktop: boolean, dir
 
       const check = desktop
         ? Effect.gen(function* () {
-            const read = yield* Desktop.readControl(false).pipe(
+            const read = yield* Desktop.readControl(false, yield* clientMeta).pipe(
               Effect.provideContext(services),
               Effect.result,
             );
@@ -100,33 +214,38 @@ export const sessionLayer = (agent: Option.Option<string>, desktop: boolean, dir
       const scope = yield* Scope.fork(yield* Effect.scope);
       const publish = yield* Scope.provide(Desktop.makePresence, scope);
 
-      const activity = yield* SynchronizedRef.make({
-        identity: Option.none<ControlPresence["clientInfo"]>(),
-        count: 0,
-        closed: false,
-      });
-
-      const change = (delta: number, identity?: ControlPresence["clientInfo"]) =>
-        SynchronizedRef.updateEffect(activity, (last) =>
+      const change = (update: (last: SessionActivity) => SessionActivity) =>
+        SynchronizedRef.getAndUpdateEffect(activity, (last) =>
           Effect.gen(function* () {
             if (last.closed) return last;
-            const count = last.count + delta;
-            const client = identity !== undefined ? Option.some(identity) : last.identity;
+            const next = update(last);
 
-            if (
-              Option.isSome(client) &&
-              (identity !== undefined || (count === 0) !== (last.count === 0))
-            ) {
-              yield* publish({
-                root,
-                agent: Option.getOrElse(agent, () => client.value.name),
-                clientInfo: client.value,
-                working: count > 0,
-              });
-            }
+            if (Option.isNone(next.identity)) return next;
+            const clientInfo = next.identity.value;
+            const top = next.active.at(-1);
 
-            return { ...last, count, identity: client };
+            yield* publish({
+              root,
+              agent: Option.getOrElse(agent, () => clientInfo.name),
+              clientInfo,
+              working: top !== undefined,
+              ...activityFields(top),
+            });
+
+            return next;
           }),
+        );
+
+      const track = <A, E, R>(info: ToolActivity, effect: Effect.Effect<A, E, R>) =>
+        Effect.acquireUseRelease(
+          change((last) => ({
+            ...last,
+            nextId: last.nextId + 1,
+            active: [...last.active, { id: last.nextId, ...activityFields(info) }],
+          })).pipe(Effect.map(({ nextId }) => nextId)),
+          () => effect,
+          (id) =>
+            change((last) => ({ ...last, active: last.active.filter((call) => call.id !== id) })),
         );
 
       const stdio = yield* Stdio.Stdio;
@@ -138,7 +257,12 @@ export const sessionLayer = (agent: Option.Option<string>, desktop: boolean, dir
           if (!line.includes("initialize")) return Effect.void;
           const request = initialize(line);
 
-          return Option.isSome(request) ? change(0, request.value.params.clientInfo) : Effect.void;
+          if (Option.isNone(request)) return Effect.void;
+
+          return change((last) => ({
+            ...last,
+            identity: Option.some(request.value.params.clientInfo),
+          }));
         }),
         Stream.map((line) => `${line}\n`),
         Stream.encodeText,
@@ -151,7 +275,7 @@ export const sessionLayer = (agent: Option.Option<string>, desktop: boolean, dir
         ),
       );
 
-      return Context.make(McpSession, { check, observe, begin: change(1), end: change(-1) }).pipe(
+      return Context.make(McpSession, { check, observe, clientMeta, track }).pipe(
         Context.add(Stdio.Stdio, Stdio.make({ ...stdio, stdin })),
       );
     }),

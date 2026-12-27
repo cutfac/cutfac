@@ -7,6 +7,7 @@ import {
   selectPromptAgent,
 } from "@/components/agent-connections";
 import { AgentPermissions } from "@/components/agent-permissions";
+import { ExternalAccessControls } from "@/components/external-access-settings";
 import { OutdatedAgentNote } from "@/components/outdated-agent";
 import { ErrorAlert, Section } from "@/components/page";
 import { SelectionArea } from "@/components/selection-area";
@@ -55,6 +56,7 @@ export function AiAgentsSection({
   const s = t.setup;
   const headless = desktop?.headless;
   const [report, setReport] = useState<ConnectionReport>();
+  const [accessRefresh, setAccessRefresh] = useState(0);
   const [loadError, setLoadError] = useState<string>();
   const [failures, setFailures] = useState<Partial<Record<AgentName, string>>>({});
   const [busy, setBusy] = useState<{ agent: AgentName; on: boolean }>();
@@ -133,6 +135,7 @@ export function AiAgentsSection({
         setLoadError(undefined);
         setFailures({});
         connectionsChanged();
+        setAccessRefresh((value) => value + 1);
         finish();
       },
       (cause: unknown) => {
@@ -199,6 +202,9 @@ export function AiAgentsSection({
             </div>
           )}
         </ItemGroup>
+      )}
+      {headless?.externalAccess !== undefined && (
+        <ExternalAccessControls reloadSignal={accessRefresh} />
       )}
     </Section>
   );

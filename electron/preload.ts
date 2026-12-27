@@ -1,8 +1,11 @@
+import { isSome } from "effect/Option";
+import * as Schema from "effect/Schema";
 import { contextBridge, ipcRenderer, type IpcRendererEvent } from "electron";
 
 import type { AgentName } from "../src/core/schema.ts";
 import type {
   AppCommand,
+  ApprovalPrompt,
   ControlShow,
   ControlPresence,
   CutfacDesktop,
@@ -21,6 +24,12 @@ import {
   SET_CONNECTION_CHANNEL,
   CHOOSE_CONNECTIONS_CHANNEL,
   DISMISS_NOTICE_CHANNEL,
+  EXTERNAL_ACCESS_CHANNEL,
+  SET_EXTERNAL_ACCESS_CHANNEL,
+  REVOKE_EXTERNAL_CLIENT_CHANNEL,
+  APPROVAL_REQUESTS_CHANNEL,
+  REQUEST_APPROVALS_CHANNEL,
+  RESPOND_APPROVAL_CHANNEL,
   CONTROL_STATE_CHANNEL,
   CONTROL_SHOW_CHANNEL,
   CONTROL_DELIVERED_CHANNEL,
@@ -216,6 +225,27 @@ const dictation = {
   setAutoCorrect: (enabled) => ipcRenderer.invoke(SET_AUTO_CORRECT_CHANNEL, enabled),
 } satisfies Dictation;
 
+// The sandbox cannot load the Node modules used by core/externalAccess for persistence.
+const promptText = (limit: number) =>
+  Schema.String.check(
+    Schema.isPattern(/^[^\p{Cc}\p{Cs}]+$/u),
+    Schema.isMaxLength(limit),
+    Schema.isPattern(/\S/),
+  );
+
+const readPrompts = Schema.decodeOption(
+  Schema.Array(
+    Schema.Struct({
+      id: Schema.String.check(Schema.isUUID(4)),
+      clientKey: promptText(160),
+      label: promptText(128),
+      version: Schema.optionalKey(promptText(128)),
+      operation: Schema.Literals(["state", "show", "presence"]),
+    }),
+  ),
+  { onExcessProperty: "error" },
+);
+
 const bridge = {
   headless: {
     connections: () => ipcRenderer.invoke(CONNECTIONS_CHANNEL),
@@ -223,6 +253,24 @@ const bridge = {
       ipcRenderer.invoke(SET_CONNECTION_CHANNEL, { agent, enabled }),
     chooseConnections: (choices) => ipcRenderer.invoke(CHOOSE_CONNECTIONS_CHANNEL, choices),
     dismissNotice: () => ipcRenderer.invoke(DISMISS_NOTICE_CHANNEL),
+    externalAccess: () => ipcRenderer.invoke(EXTERNAL_ACCESS_CHANNEL),
+    setExternalAccess: (enabled) => ipcRenderer.invoke(SET_EXTERNAL_ACCESS_CHANNEL, enabled),
+    revokeExternalClient: (key) => ipcRenderer.invoke(REVOKE_EXTERNAL_CLIENT_CHANNEL, key),
+    onApprovalRequests: (listener) => {
+      const forward = (_event: IpcRendererEvent, prompts: readonly ApprovalPrompt[]) => {
+        const decoded = readPrompts(prompts);
+
+        if (isSome(decoded)) listener(decoded.value);
+      };
+
+      ipcRenderer.on(APPROVAL_REQUESTS_CHANNEL, forward);
+      ipcRenderer.send(REQUEST_APPROVALS_CHANNEL);
+
+      return () => {
+        ipcRenderer.removeListener(APPROVAL_REQUESTS_CHANNEL, forward);
+      };
+    },
+    respondApproval: (decision) => ipcRenderer.invoke(RESPOND_APPROVAL_CHANNEL, decision),
     reportState: (state) => ipcRenderer.send(CONTROL_STATE_CHANNEL, state),
     onShow: (listener) => {
       const forward = (_event: IpcRendererEvent, show: ControlShow, token: string) => {

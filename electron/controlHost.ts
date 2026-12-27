@@ -23,7 +23,7 @@ import {
 } from "../src/desktopControlProtocol.ts";
 import { AppState } from "./appState.ts";
 import { originOf } from "./boardPages.ts";
-import { listenControl } from "./controlSocket.ts";
+import { ControlAccess, type ControlOptions } from "./controlAccess.ts";
 import { CONTROL_PRESENCE_CHANNEL, CONTROL_SHOW_CHANNEL } from "./ipc.ts";
 import { WorkspaceServer } from "./workspaceServer.ts";
 
@@ -152,8 +152,8 @@ const deliver = Effect.fn("control.deliver")(function* (
   );
 });
 
-export const controlLayer = (dir: () => string) =>
-  Layer.effectDiscard(
+export const controlLayer = (dir: () => string, options?: ControlOptions) =>
+  Layer.unwrap(
     Effect.gen(function* () {
       const app = yield* AppState;
       const server = yield* WorkspaceServer;
@@ -226,21 +226,15 @@ export const controlLayer = (dir: () => string) =>
         yield* sendPresence(app, server);
       });
 
-      const control = yield* listenControl(dir(), {
-        state: Effect.map(ready, ({ state }) => state),
-        show,
-        presence,
-      }).pipe(
-        Effect.asSome,
-        Effect.catch((error) =>
-          Effect.as(Effect.logWarning("Desktop control unavailable", error.message), Option.none()),
-        ),
+      return ControlAccess.layer(
+        dir(),
+        {
+          board: board(app, server),
+          state: Effect.map(ready, ({ state }) => state),
+          show,
+          presence,
+        },
+        options,
       );
-
-      if (Option.isSome(control)) {
-        yield* Effect.acquireRelease(Ref.set(app.clearPresence, control.value.clearPresence), () =>
-          Ref.set(app.clearPresence, Effect.void),
-        );
-      }
     }),
   );

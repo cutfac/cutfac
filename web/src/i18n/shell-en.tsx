@@ -9,6 +9,15 @@ export const shellEn = {
   app: {
     externalAgent: "Agent",
     working: (name: string) => `${name} is working`,
+    workingActivity: (name: string, activity: string) => `${name} · ${activity}`,
+    externalApproval: {
+      title: (name: string) => `${name} wants to connect to Cutfac`,
+      description: "Allowing lets this local agent read and edit your open workspace.",
+      allow: "Allow",
+      deny: "Don't allow",
+      more: (count: number) => `+${count} more`,
+      failed: (detail: string) => `Could not send response: ${detail}`,
+    },
     connected: (name: string) => `${name} connected`,
     clients: (total: number, working: number) =>
       working ? `${total} connected · ${working} working` : `${total} agents connected`,

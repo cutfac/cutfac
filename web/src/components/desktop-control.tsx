@@ -2,14 +2,13 @@ import { Link2Icon, LoaderCircleIcon } from "lucide-react";
 import { createContext, useEffect, useLayoutEffect, useState } from "react";
 
 import { videoId } from "../../../src/core/sceneSchema.ts";
-import type { WorkspaceInfo } from "../api.ts";
+import type { AgentName, WorkspaceInfo } from "../api.ts";
 import { desktop, type ControlPresence, type ControlState } from "../desktop.ts";
 import { href } from "../hooks.ts";
 import { useMessages } from "../i18n/index.ts";
 import { projectControlState, sameControlState } from "../lib/desktop-control-state.ts";
 import type { EditorSession } from "../lib/editor-session.ts";
 import type { EditorSessions } from "../lib/editor-sessions.ts";
-import { AGENTS } from "../lib/models.ts";
 import { routeOf } from "../lib/route.ts";
 
 interface Seek {
@@ -118,21 +117,46 @@ export function useDesktopControl(
     : undefined;
 }
 
+const aliases = new Map<string, AgentName>([
+  ["claude", "claude"],
+  ["claude code", "claude"],
+  ["claudecode", "claude"],
+  ["codex", "codex"],
+  ["openai codex", "codex"],
+  ["codex cli", "codex"],
+  ["opencode", "opencode"],
+  ["open code", "opencode"],
+  ["antigravity", "antigravity"],
+  ["anti gravity", "antigravity"],
+]);
+
+const knownAgent = (label: string) =>
+  aliases.get(
+    label
+      .trim()
+      .toLowerCase()
+      .replace(/[\s_-]+/g, " "),
+  );
+
 export function AgentPresence({ root }: { root: string }) {
-  const t = useMessages().app;
+  const { app: t, setup } = useMessages();
   const [records, setRecords] = useState<readonly ControlPresence[]>([]);
   useEffect(() => desktop?.headless?.onPresence(setRecords), []);
   const clients = records.filter((record) => record.root === root);
   const active = clients.filter((record) => record.working);
 
-  const label = ({ agent, working }: ControlPresence) => {
-    const key = agent.toLowerCase();
-    const known = AGENTS.find((entry) => entry.agent === (key === "claude code" ? "claude" : key));
+  const label = ({ agent, clientInfo, working, activity }: ControlPresence) => {
+    const known = knownAgent(agent) ?? knownAgent(clientInfo.name);
 
-    const name =
-      known?.label ?? (/^[A-Za-z][A-Za-z0-9]{0,15}$/.test(agent) ? agent : t.externalAgent);
+    const name = known
+      ? setup.agents[known]
+      : /^[A-Za-z][A-Za-z0-9]{0,15}$/.test(agent)
+        ? agent
+        : t.externalAgent;
 
-    return working ? t.working(name) : t.connected(name);
+    if (!working) return t.connected(name);
+
+    return activity ? t.workingActivity(name, activity) : t.working(name);
   };
 
   const first = active[0] ?? clients[0];
@@ -142,8 +166,12 @@ export function AgentPresence({ root }: { root: string }) {
 
   return (
     <output
-      title={clients.map(label).join("\n")}
-      className="flex max-w-44 shrink-0 items-center gap-1.5 text-xs text-muted-foreground [-webkit-app-region:no-drag]"
+      title={clients
+        .map((client) =>
+          client.working && client.itemId ? `${label(client)} (${client.itemId})` : label(client),
+        )
+        .join("\n")}
+      className="flex max-w-72 shrink-0 items-center gap-1.5 text-xs text-muted-foreground [-webkit-app-region:no-drag]"
     >
       {first.working ? (
         <LoaderCircleIcon className="size-3.5 shrink-0 motion-safe:animate-spin" />

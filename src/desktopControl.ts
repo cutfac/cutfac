@@ -1,10 +1,12 @@
-import { Context, Effect, Option, Queue, Ref, Schedule } from "effect";
+import { Context, Effect, Option, Queue, Ref, Result, Schedule, type Types } from "effect";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import { AppData } from "./core/appData.ts";
 import { COMPILED } from "./core/build.ts";
+import { APPROVAL_REQUIRED_CODE } from "./core/externalAccess.ts";
 import {
   BACKGROUND_LAUNCH_FLAG,
+  type ControlClientMeta,
   ControlError,
   type ControlPresence,
   type ControlRequest,
@@ -45,6 +47,11 @@ const connect = Effect.fn("control.connect")(function* () {
   return result.value;
 });
 
+const approvalDeadline = Effect.timeoutOrElse({
+  duration: "50 seconds",
+  orElse: () => Effect.fail(problem("Cutfac Desktop did not respond in time.")),
+});
+
 const exchange = Effect.fn("control.exchange")(function* (
   socket: Channel,
   request: ControlRequest,
@@ -62,7 +69,7 @@ const exchange = Effect.fn("control.exchange")(function* (
   if (!reply.ok) return yield* problem(reply.message);
 
   return reply.state;
-}, deadline);
+}, approvalDeadline);
 
 const once = Effect.fn("control.once")(function* (request: ControlRequest) {
   return yield* exchange(yield* connect(), request);
@@ -107,8 +114,21 @@ export const DesktopLaunch = Context.Reference<typeof launchPackagedDesktop>(
   },
 );
 
-export const readControl = Effect.fn("readControl")(function* (launch: boolean) {
-  const read = once({ v: 1, op: "state" });
+const clientFields = (meta?: ControlClientMeta) => {
+  const fields: Types.Mutable<ControlClientMeta> = {};
+
+  if (meta?.agent !== undefined) fields.agent = meta.agent;
+
+  if (meta?.client !== undefined) fields.client = meta.client;
+
+  return fields;
+};
+
+export const readControl = Effect.fn("readControl")(function* (
+  launch: boolean,
+  meta?: ControlClientMeta,
+) {
+  const read = once({ v: 1, op: "state", ...clientFields(meta) });
 
   return yield* read.pipe(
     Effect.catchIf(
@@ -125,17 +145,19 @@ export const readControl = Effect.fn("readControl")(function* (launch: boolean) 
                 error === absent ||
                 error.message ===
                   "No active Cutfac workspace is ready. Open a workspace and try again.",
-              schedule: Schedule.spaced("250 millis"),
+              schedule: Schedule.spaced("250 millis").pipe(
+                Schedule.while(({ elapsed }) => elapsed < 9_000),
+              ),
             }),
-            Effect.timeoutOrElse({ duration: "9 seconds", orElse: () => Effect.fail(manual()) }),
+            Effect.mapError((error) => (error === absent ? manual() : error)),
           );
         }),
     ),
   );
 });
 
-export const showControl = (input: ControlShow) =>
-  once({ ...input, v: 1, op: "show" }).pipe(
+export const showControl = (input: ControlShow, meta?: ControlClientMeta) =>
+  once({ ...input, v: 1, op: "show", ...clientFields(meta) }).pipe(
     Effect.mapError((error) => (error === absent ? manual() : error)),
   );
 
@@ -168,7 +190,14 @@ export const makePresence = Effect.gen(function* () {
     yield* Ref.set(latest, Option.some(yield* Queue.take(updates)));
 
     while (true) {
-      yield* session.pipe(Effect.ignoreCause);
+      const result = yield* Effect.result(session);
+
+      if (
+        Result.isFailure(result) &&
+        result.failure.message.startsWith(`${APPROVAL_REQUIRED_CODE}:`)
+      )
+        return yield* Queue.shutdown(updates);
+
       const next = yield* Queue.take(updates).pipe(Effect.timeoutOption("2 seconds"));
 
       if (Option.isSome(next)) yield* Ref.set(latest, next);

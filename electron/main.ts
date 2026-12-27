@@ -30,7 +30,11 @@ import {
   isFromApp,
   rememberPlace,
 } from "./boardWindow.ts";
-import { handleConnections, refreshConnections } from "./connectionHandlers.ts";
+import {
+  handleConnections,
+  handleExternalAccess,
+  refreshConnections,
+} from "./connectionHandlers.ts";
 import { acknowledgeShow, reportState, replayPresence } from "./controlHost.ts";
 import { deactivateThisMac } from "./deactivateMac.ts";
 import { DEV_APP } from "./devApp.ts";
@@ -201,6 +205,7 @@ function start(): void {
 
   registerAppIpc({ setMenu, requestLicenseKey });
   handleConnections();
+  handleExternalAccess();
   listen(
     CONTROL_DELIVERED_CHANNEL,
     fromBoard,

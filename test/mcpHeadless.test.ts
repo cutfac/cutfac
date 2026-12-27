@@ -1,7 +1,19 @@
-import { expect } from "bun:test";
+import { expect, test } from "bun:test";
 import { join } from "node:path";
 
-import { Effect, Exit, FileSystem, Layer, Option, Queue, Ref, Schema, Scope } from "effect";
+import {
+  Deferred,
+  Effect,
+  Exit,
+  Fiber,
+  FileSystem,
+  Layer,
+  Option,
+  Queue,
+  Ref,
+  Schema,
+  Scope,
+} from "effect";
 
 import { listenControl } from "../electron/controlSocket.ts";
 import { createItem } from "../src/core/items.ts";
@@ -12,6 +24,7 @@ import {
   type ControlShow,
   ControlState,
 } from "../src/desktopControlProtocol.ts";
+import { toolActivity } from "../src/mcp/session.ts";
 import { testEffect } from "./effect.ts";
 import { type McpFailed, mcpServer } from "./mcpClient.ts";
 import { fakeAgents, tempWorkspace } from "./support.ts";
@@ -20,7 +33,9 @@ const it = testEffect(Layer.merge(tempWorkspace("bound"), fakeAgents));
 
 const notReady = "No active Cutfac workspace is ready. Open a workspace and try again.";
 
-const desktop = Effect.gen(function* () {
+const listenDesktop = Effect.fnUntraced(function* (
+  deliver: Effect.Effect<void, ControlError> = Effect.void,
+) {
   const fs = yield* FileSystem.FileSystem;
 
   const data = yield* fs.makeTempDirectoryScoped({
@@ -49,7 +64,11 @@ const desktop = Effect.gen(function* () {
         selection: { range: { from: 2, until: 4 }, cuts: ["door"], items: ["note"] } as const,
       })),
     ),
-    show: (input) => Ref.update(shown, (all) => [...all, input]),
+    show: (input) =>
+      Effect.andThen(
+        deliver,
+        Ref.update(shown, (all) => [...all, input]),
+      ),
     presence: (records) => Effect.asVoid(Queue.offer(presence, records)),
   });
 
@@ -69,6 +88,62 @@ const desktop = Effect.gen(function* () {
     options: { workspace: false, args: ["--agent", "test"], env: { CUTFAC_DESKTOP_DATA: data } },
   };
 });
+
+const desktop = listenDesktop();
+
+test("activity exposes only safe item targets, not format IDs or arbitrary tool arguments", () => {
+  expect(toolActivity("save_variant", { item: "demo/clip", label: "draft" })).toEqual({
+    activity: "Saving variant",
+    itemId: "demo/clip",
+  });
+  expect(toolActivity("compose", { id: "../outside" })).toEqual({
+    activity: "Editing composition",
+  });
+  expect(toolActivity("get_format", { id: "demo" })).toEqual({ activity: "Inspecting format" });
+  expect(toolActivity("unknown", { item: "demo" })).toEqual({ activity: "Working" });
+});
+
+it.live(
+  "show publishes its item while working and clears both details after success or failure",
+  () =>
+    Effect.gen(function* () {
+      const deliveries = yield* Queue.unbounded<Deferred.Deferred<void, ControlError>>();
+      const app = yield* listenDesktop(Effect.flatMap(Queue.take(deliveries), Deferred.await));
+      const { id } = yield* createItem({ title: "Show me" });
+      const server = yield* mcpServer(app.cwd, app.options);
+      const next = Queue.take(app.presence).pipe(Effect.timeout("5 seconds"));
+
+      const idle = {
+        root: app.root,
+        agent: "test",
+        clientInfo: { name: "test", version: "0" },
+        working: false,
+      };
+
+      expect(yield* next).toEqual([idle]);
+
+      for (const fail of [false, true]) {
+        const delivery = yield* Deferred.make<void, ControlError>();
+        yield* Queue.offer(deliveries, delivery);
+        const call = yield* server.call("show", { id }, ControlState).pipe(Effect.forkScoped);
+
+        expect(yield* next).toEqual([
+          { ...idle, working: true, activity: "Showing in Cutfac", itemId: id },
+        ]);
+
+        if (fail) {
+          yield* Deferred.fail(delivery, new ControlError({ message: "Delivery refused" }));
+          expect((yield* Effect.flip(Fiber.join(call))).message).toContain("Delivery refused");
+        } else {
+          yield* Deferred.succeed(delivery, undefined);
+          yield* Fiber.join(call);
+        }
+
+        expect(yield* next).toStrictEqual([idle]);
+      }
+    }),
+  20_000,
+);
 
 it.live(
   "a desktop-bound session blocks reads and writes while the app has no ready workspace",
@@ -171,10 +246,10 @@ it.live(
       yield* show({ id, time: 1.25 });
       yield* Effect.flip(show({ time: 1 }));
       yield* Effect.flip(show({ id: "missing" }));
-      expect(yield* Ref.get(app.shown)).toEqual([
-        { root: app.root },
-        { root: app.root, id, time: 1.25 },
-      ]);
+      const shown = yield* Ref.get(app.shown);
+      expect(shown).toMatchObject([{ root: app.root }, { root: app.root, id, time: 1.25 }]);
+      expect(shown[0]?.id).toBeUndefined();
+      expect(shown[0]?.time).toBeUndefined();
       yield* server.disconnect;
       yield* next.pipe(
         Effect.repeat({ until: (records) => records.length === 0 }),

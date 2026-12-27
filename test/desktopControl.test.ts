@@ -2,8 +2,9 @@ import { expect } from "bun:test";
 import { createConnection } from "node:net";
 
 import { BunServices } from "@effect/platform-bun";
-import { Effect, FileSystem, Layer, Option, Queue, Ref, Scope } from "effect";
+import { Effect, Fiber, FileSystem, Layer, Option, Queue, Ref, Scope } from "effect";
 import { type ChildProcess, ChildProcessSpawner } from "effect/process";
+import { TestClock } from "effect/testing";
 
 import { listenControl } from "../electron/controlSocket.ts";
 import { AppData } from "../src/core/appData.ts";
@@ -18,7 +19,9 @@ import {
   ControlError,
   type ControlPresence,
   type ControlShow,
+  readRequest,
   readResponse,
+  writeRequest,
   writeResponse,
 } from "../src/desktopControlProtocol.ts";
 import { testEffect } from "./effect.ts";
@@ -35,6 +38,58 @@ const focused = {
   playhead: 1.25,
   selection: { range: { from: 1, until: 3 }, cuts: ["opening", "door"], items: ["note"] },
 } as const;
+
+const working = {
+  v: 1,
+  op: "presence",
+  root,
+  agent: "codex",
+  clientInfo: { name: "Codex", version: "1" },
+  working: true,
+} as const;
+
+it.effect(
+  "v1 carries optional caller identity and working activity alongside legacy requests",
+  () =>
+    Effect.gen(function* () {
+      const client = working.clientInfo;
+
+      for (const request of [
+        { v: 1, op: "state" },
+        { v: 1, op: "state", agent: "codex" },
+        { v: 1, op: "state", client: { name: "Editor" } },
+        { v: 1, op: "state", client, agent: "codex" },
+        { v: 1, op: "show", root, client, agent: "codex", id: "demo/clip", time: 0 },
+        working,
+        { ...working, activity: "Rendering", itemId: "demo/clip" },
+        { ...working, working: false },
+      ] as const) {
+        expect(yield* readRequest(yield* writeRequest(request))).toEqual(request);
+      }
+    }),
+);
+
+it.effect("v1 rejects idle details, malformed or unsafe activity, and excess client fields", () =>
+  Effect.gen(function* () {
+    for (const request of [
+      { ...working, working: false, activity: "Rendering" },
+      { ...working, working: false, itemId: "demo/clip" },
+      { ...working, activity: "bad\nactivity" },
+      { ...working, activity: "x".repeat(121) },
+      { ...working, activity: "  " },
+      { ...working, itemId: "demo/../clip" },
+      { ...working, itemId: "/absolute" },
+      { ...working, extra: true },
+      { v: 1, op: "show", root, client: { name: "Editor", extra: true } },
+      { v: 1, op: "state", agent: "bad\0agent" },
+      { v: 1, op: "state", client: { name: "Editor", version: "x".repeat(129) } },
+      { v: 1, op: "state", client: working.clientInfo, extra: true },
+    ] as const) {
+      yield* Effect.flip(readRequest(JSON.stringify(request)));
+      yield* Effect.flip(writeRequest(request));
+    }
+  }),
+);
 
 it.effect("v1 accepts legacy snapshots, explicit absence, point selections and time spans", () =>
   Effect.gen(function* () {
@@ -172,6 +227,24 @@ it.live(
       expect(notReady.message).toBe(message);
       expect(notReady.unavailable).toBeUndefined();
     }),
+);
+
+it.effect("a launch that never brings up the socket gives manual startup instructions", () =>
+  Effect.gen(function* () {
+    const { local } = yield* fixture;
+
+    const reading = yield* readControl(true).pipe(
+      local,
+      Effect.provideService(DesktopLaunch, Effect.void),
+      Effect.flip,
+      Effect.forkChild,
+    );
+
+    yield* TestClock.adjust("10 seconds");
+    const error = yield* Fiber.join(reading);
+    expect(error.message).toContain("bun run desktop:dev");
+    expect(error.unavailable).toBe(true);
+  }),
 );
 
 const raw = (path: string, line: string) =>

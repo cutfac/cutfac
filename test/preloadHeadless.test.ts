@@ -2,6 +2,7 @@ import { afterAll, beforeAll, beforeEach, expect, mock, test } from "bun:test";
 import { EventEmitter } from "node:events";
 
 import {
+  APPROVAL_REQUESTS_CHANNEL,
   CHOOSE_CONNECTIONS_CHANNEL,
   CONNECTIONS_CHANNEL,
   CONTROL_DELIVERED_CHANNEL,
@@ -9,13 +10,20 @@ import {
   CONTROL_SHOW_CHANNEL,
   CONTROL_STATE_CHANNEL,
   DISMISS_NOTICE_CHANNEL,
+  EXTERNAL_ACCESS_CHANNEL,
+  REQUEST_APPROVALS_CHANNEL,
   REQUEST_PRESENCE_CHANNEL,
+  RESPOND_APPROVAL_CHANNEL,
+  REVOKE_EXTERNAL_CLIENT_CHANNEL,
   SET_CONNECTION_CHANNEL,
+  SET_EXTERNAL_ACCESS_CHANNEL,
 } from "../electron/ipc.ts";
-import type { ControlShow, CutfacDesktop } from "../web/src/desktop.ts";
+import type { ControlShow, CutfacDesktop, ExternalAccessSnapshot } from "../web/src/desktop.ts";
 
 const ipcRenderer = Object.assign(new EventEmitter(), {
-  invoke: mock(async (_channel: string, ..._args: unknown[]) => {}),
+  invoke: mock(
+    async (_channel: string, ..._args: unknown[]): Promise<ExternalAccessSnapshot | void> => {},
+  ),
   send: mock((_channel: string, ..._args: unknown[]) => {}),
 });
 
@@ -88,6 +96,46 @@ test("presence requests an initial snapshot and forwards updates only until unsu
   stop();
   ipcRenderer.emit(CONTROL_PRESENCE_CHANNEL, {}, []);
   expect(listener.mock.calls).toEqual([[records]]);
+});
+
+const prompt = {
+  id: "0fa4ac2d-1361-4021-a858-75f4a1163ef5",
+  clientKey: "client:studio",
+  label: "Studio",
+  version: "1.0",
+  operation: "state",
+};
+
+test("approval subscriptions request a replay, ignore invalid prompts and stop forwarding on unsubscribe", () => {
+  const listener = mock();
+  const stop = headless.onApprovalRequests(listener);
+  expect(ipcRenderer.send.mock.calls).toEqual([[REQUEST_APPROVALS_CHANNEL]]);
+  ipcRenderer.emit(APPROVAL_REQUESTS_CHANNEL, {}, [prompt, { ...prompt, id: "invalid" }]);
+  ipcRenderer.emit(APPROVAL_REQUESTS_CHANNEL, {}, [prompt]);
+  ipcRenderer.emit(APPROVAL_REQUESTS_CHANNEL, {}, []);
+  stop();
+  ipcRenderer.emit(APPROVAL_REQUESTS_CHANNEL, {}, [prompt]);
+  expect(listener.mock.calls).toEqual([[[prompt]], [[]]]);
+});
+
+test("the access bridge returns snapshots and forwards the exact client key and approval decision", async () => {
+  const initial = { enabled: true, approvedClients: [] };
+  const disabled = { ...initial, enabled: false };
+  const decision = { id: prompt.id, allow: false };
+  ipcRenderer.invoke
+    .mockResolvedValueOnce(initial)
+    .mockResolvedValueOnce(disabled)
+    .mockResolvedValueOnce(disabled);
+  expect(await headless.externalAccess()).toEqual(initial);
+  expect(await headless.setExternalAccess(false)).toEqual(disabled);
+  expect(await headless.revokeExternalClient(prompt.clientKey)).toEqual(disabled);
+  await headless.respondApproval(decision);
+  expect(ipcRenderer.invoke.mock.calls).toEqual([
+    [EXTERNAL_ACCESS_CHANNEL],
+    [SET_EXTERNAL_ACCESS_CHANNEL, false],
+    [REVOKE_EXTERNAL_CLIENT_CHANNEL, prompt.clientKey],
+    [RESPOND_APPROVAL_CHANNEL, decision],
+  ]);
 });
 
 test("headless connection requests and board state use the main process IPC contracts", async () => {

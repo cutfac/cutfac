@@ -120,12 +120,7 @@ export const toolRunner = Effect.gen(function* () {
 
   const call = <A, E extends { readonly message: string }>(
     effect: Effect.Effect<A, E, ToolServices>,
-  ) =>
-    Effect.acquireUseRelease(
-      session.begin,
-      () => Effect.provideContext(effect, services),
-      () => session.end,
-    ).pipe(logFailure);
+  ) => Effect.provideContext(effect, services).pipe(logFailure);
 
   const run = <A, E extends { readonly message: string }>(
     effect: Effect.Effect<A, E, ToolServices>,

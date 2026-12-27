@@ -36,7 +36,7 @@ export const appHandlers = AppToolkit.toLayer(
     const session = yield* McpSession;
     const run = yield* toolRunner;
 
-    const state = readControl(false).pipe(
+    const state = Effect.flatMap(session.clientMeta, (meta) => readControl(false, meta)).pipe(
       Effect.mapError(unavailable),
       Effect.flatMap(session.observe),
     );
@@ -55,7 +55,10 @@ export const appHandlers = AppToolkit.toLayer(
             }
 
             if (input.id !== undefined) yield* getItem(input.id);
-            const shown = yield* showControl({ ...input, root }).pipe(Effect.mapError(unavailable));
+
+            const shown = yield* showControl({ ...input, root }, yield* session.clientMeta).pipe(
+              Effect.mapError(unavailable),
+            );
 
             return yield* session.observe(shown);
           }),

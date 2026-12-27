@@ -23,6 +23,7 @@ const decodeRun = (value: Option.Option<string>) =>
 const resolveWorkspace = Effect.fn("mcp.resolveWorkspace")(function* (
   workspace: Option.Option<string>,
   run: boolean,
+  agent: Option.Option<string>,
 ) {
   if (Option.isSome(workspace)) {
     const fs = yield* FileSystem.FileSystem;
@@ -48,7 +49,7 @@ const resolveWorkspace = Effect.fn("mcp.resolveWorkspace")(function* (
 
   const {
     workspace: { root },
-  } = yield* readControl(true);
+  } = yield* readControl(true, Option.isSome(agent) ? { agent: agent.value } : undefined);
 
   const path = yield* Path.Path;
 
@@ -96,7 +97,7 @@ export const mcpCommand = Command.make(
       });
     }
 
-    const { dir, desktop } = yield* resolveWorkspace(workspace, !external);
+    const { dir, desktop } = yield* resolveWorkspace(workspace, !external, agent);
     const feedback = !board && !noFeedback && !Option.contains(agent, "antigravity");
     const server = Mcp.makeMcpLayer({ feedback, external });
 
