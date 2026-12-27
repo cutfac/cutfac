@@ -2,7 +2,7 @@ import { useSyncExternalStore } from "react";
 
 import type { CanvasFigure } from "../../../../src/core/canvasFigure.ts";
 import { figureBounds } from "../../../../src/core/figureGeometry.ts";
-import type { BindBox } from "../../../../src/core/figureModel.ts";
+import { targetKey, type BindBox } from "../../../../src/core/figureModel.ts";
 import { useEditorSession } from "../../lib/editor-session.ts";
 import { canvasFigurePins, cutFigurePins } from "../../lib/figure-pins.ts";
 import type { LiveRun } from "../../lib/run.ts";
@@ -39,10 +39,12 @@ function promptHidden(state: StoryState | undefined, selected: readonly string[]
 export function CanvasFigurePins({
   figures,
   targets,
+  targetOverrides,
   selected,
 }: {
   figures: readonly CanvasFigure[];
   targets: readonly BindBox[];
+  targetOverrides?: ReadonlyMap<string, BindBox> | undefined;
   selected: readonly string[];
 }) {
   const planning = usePlanning();
@@ -61,7 +63,11 @@ export function CanvasFigurePins({
 
   if (groups.length === 0) return null;
 
-  const boxes = new Map(figureBoxes(figures, targets).map((box) => [box.id, box]));
+  const effectiveTargets = targetOverrides?.size
+    ? targets.map((box) => targetOverrides.get(targetKey(box.target)) ?? box)
+    : targets;
+
+  const boxes = new Map(figureBoxes(figures, effectiveTargets).map((box) => [box.id, box]));
 
   return (
     <div className="pointer-events-none absolute top-0 left-0 z-2010">

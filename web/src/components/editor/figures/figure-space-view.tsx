@@ -12,7 +12,13 @@ import type { FigureSpaceKey } from "./figure-contract.ts";
 import { sameSpace, useSpaceView } from "./figure-engine.ts";
 import { HIT_MARGIN, OUTLINE_WIDTH } from "./figure-input.ts";
 import { FigureItem, type FigureItemProps } from "./figure-item.tsx";
-import { figureBoxes, layered, lookupOf, resolvedConnector } from "./figure-resolve.ts";
+import {
+  composeLookup,
+  figureBoxes,
+  layered,
+  resolvedConnector,
+  targetMapOf,
+} from "./figure-resolve.ts";
 import { FigureSelection } from "./figure-selection.tsx";
 import type { TextTarget } from "./figure-text-commit.ts";
 import { figureMeasure } from "./figure-text.ts";
@@ -25,8 +31,8 @@ const CANVAS_HALO = "color-mix(in oklab, var(--muted) 20%, var(--background))";
 export interface SpaceInput {
   readonly space: FigureSpaceKey;
   readonly stored: readonly FigureGeom[];
-  /** Live positions, already moved by any drag preview (`figureTools.drag` included). */
   readonly targets: readonly BindBox[];
+  readonly targetOverrides?: ReadonlyMap<string, BindBox> | undefined;
   readonly selected: readonly string[];
   readonly interactive: boolean;
   /** Screen pixels per space unit. */
@@ -44,7 +50,7 @@ function LocalizedItem(props: FigureItemProps) {
 
 /** What one space shows right now: stored figures with writes in flight and the live gesture. */
 export function useSpaceFigures(input: SpaceInput) {
-  const { space, stored, targets, selected, interactive, scale, frame } = input;
+  const { space, stored, targets, targetOverrides, selected, interactive, scale, frame } = input;
   const view = useSpaceView(space);
   const tools = useFigureTools();
 
@@ -55,9 +61,12 @@ export function useSpaceFigures(input: SpaceInput) {
     return view.draft === undefined ? all : [...all, view.draft];
   }, [stored, view]);
 
+  const targetMap = useMemo(() => targetMapOf(targets), [targets]);
+  const figureMap = useMemo(() => targetMapOf(figureBoxes(figures, figureMeasure)), [figures]);
+
   const lookup = useMemo(
-    () => lookupOf([...targets, ...figureBoxes(figures, figureMeasure)]),
-    [targets, figures],
+    () => composeLookup(targetMap, figureMap, targetOverrides),
+    [targetMap, figureMap, targetOverrides],
   );
 
   const resolve = (geom: FigureGeom) =>

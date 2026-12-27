@@ -101,6 +101,7 @@ function subscribe(listener: () => void): () => void {
 }
 
 export const figureEngine = {
+  view: (space: FigureSpaceKey): SpaceView => views.get(spaceKey(space)) ?? EMPTY,
   live: () => state.live,
   draft: () => state.draft,
   setLive(live: Overlay | undefined) {

@@ -22,20 +22,13 @@ import {
   type ActiveRowSelection,
   type CanvasBox,
   type CanvasFreeItem,
-  type Place,
   type Rect,
 } from "./canvas-board.ts";
 import { rowPlan } from "./canvas-data.ts";
 import type { FreeFlowNode } from "./canvas-free.tsx";
 import type { RowFlowNode } from "./canvas-row.tsx";
 import type { CompareState } from "./creative-page.ts";
-import {
-  canvasTargets,
-  figureBoxes,
-  freezeTargets,
-  gripFigures,
-} from "./figures/figure-targets.ts";
-import type { FigureToolsState } from "./figures/figure-tools.ts";
+import { canvasTargets, figureBoxes, freezeTargets } from "./figures/figure-targets.ts";
 import type { CrossRowCut } from "./mix-row.ts";
 import type { ShotNode } from "./story-shot.tsx";
 
@@ -103,74 +96,6 @@ export function takeHistoryViewport(
 export const shotNodeId = (id: string | undefined, number: number) => `shot:${id ?? number}`;
 
 export const freeNodeId = (id: string) => `free:${id}`;
-
-export interface CanvasDrag {
-  readonly id: string;
-  readonly position: Place;
-}
-
-function gripOffset(item: CanvasFreeItem, position: Place, selected: readonly string[]) {
-  return {
-    ids: new Set(selected.includes(item.id) ? selected : [item.id]),
-    dx: position.x - item.x,
-    dy: position.y - item.y,
-  };
-}
-
-/** The ops of a grip drag, each guarded by the rev its item had on `board`, the drag's start. */
-export function gripMoves(
-  board: ReturnType<typeof buildCanvasNodes>,
-  item: CanvasFreeItem,
-  position: Place,
-  selected: readonly string[],
-): CanvasOp[] {
-  const drag = { id: freeNodeId(item.id), position };
-  const preview = dragPreview(board, selected, drag, undefined);
-
-  const moves = preview.nodes.flatMap((node, i): CanvasOp[] => {
-    if (node.type !== "free" || node === board.nodes[i]) return [];
-    const { id, rev } = node.data.item;
-
-    return [{ op: "move", id, ...node.position, expected: { rev: rev ?? 0 } }];
-  });
-
-  const puts = preview.figures.flatMap((entry, i): CanvasOp[] =>
-    entry === board.figures[i]
-      ? []
-      : [{ op: "put", item: entry, expected: { rev: entry.rev ?? 0 } }],
-  );
-
-  return [...moves, ...puts];
-}
-
-export function dragPreview(
-  { nodes, figures, targets }: ReturnType<typeof buildCanvasNodes>,
-  selected: readonly string[],
-  drag: CanvasDrag | undefined,
-  offset: FigureToolsState["drag"],
-) {
-  const grip = drag && nodes.find((node) => node.id === drag.id);
-
-  const group =
-    drag && grip?.type === "free" ? gripOffset(grip.data.item, drag.position, selected) : undefined;
-
-  const mixed = group ?? (offset && { ...offset, ids: new Set(offset.ids) });
-
-  const live = nodes.map((node) => {
-    if (node.id === drag?.id) return { ...node, position: drag.position };
-
-    if (node.type !== "free" || !mixed?.ids.has(node.data.item.id)) return node;
-    const { x, y } = node.position;
-
-    return { ...node, position: { x: x + mixed.dx, y: y + mixed.dy } };
-  });
-
-  return {
-    nodes: live,
-    figures: group && group.ids.size > 1 ? gripFigures(figures, targets, group) : figures,
-    targets: canvasTargets(live),
-  };
-}
 
 export interface CanvasNodesInput {
   canvas: PlanningCanvas;

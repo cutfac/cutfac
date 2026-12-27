@@ -68,6 +68,22 @@ export function layered(stored: readonly FigureGeom[], overlays: readonly Overla
   return removed.size === 0 ? result : result.filter((geom) => !removed.has(geom.id));
 }
 
+export function targetMapOf(boxes: readonly BindBox[]): ReadonlyMap<string, BindBox> {
+  return new Map(boxes.map((box) => [targetKey(box.target), box]));
+}
+
+export function composeLookup(
+  targets: ReadonlyMap<string, BindBox>,
+  figures: ReadonlyMap<string, BindBox>,
+  overrides?: ReadonlyMap<string, BindBox> | undefined,
+): BindLookup {
+  return (target) => {
+    const key = targetKey(target);
+
+    return figures.get(key) ?? overrides?.get(key) ?? targets.get(key);
+  };
+}
+
 export function lookupOf(boxes: readonly BindBox[]): BindLookup {
   const map = new Map(boxes.map((box) => [targetKey(box.target), box]));
 
@@ -113,4 +129,20 @@ export function resolvedConnector(geom: ConnectorGeom, lookup: BindLookup): Reso
   resolved.set(geom, { start, end, value });
 
   return value;
+}
+
+export function boundTargets(figures: readonly CanvasFigure[]) {
+  const keys = new Set<string>();
+
+  for (const item of figures) {
+    const figure = canvasGeom(item);
+
+    if (figure.kind !== "arrow") continue;
+
+    for (const { bind } of [figure.start, figure.end]) {
+      if (bind) keys.add(targetKey(bind.target));
+    }
+  }
+
+  return keys;
 }

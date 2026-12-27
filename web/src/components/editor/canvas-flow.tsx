@@ -1,5 +1,5 @@
 import { Background, ReactFlow, useReactFlow, type OnNodeDrag, type Rect } from "@xyflow/react";
-import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 
 import { rowsOf, type PlanningCanvas } from "../../../../src/core/planningCanvas.ts";
@@ -25,21 +25,20 @@ import {
   reorderIndex,
   temporaryRowPlace,
 } from "./canvas-board.ts";
-import { useFrameNewItems } from "./canvas-framing.ts";
-import { freeTypes } from "./canvas-free.tsx";
 import {
   dragPreview,
   gripMoves,
-  rowNodeId,
-  TEMP_ROW_NODE_ID,
-  type buildCanvasNodes,
-  type CanvasDrag,
-  type CanvasFlowNode,
-} from "./canvas-nodes.ts";
+  pointerOf,
+  useCanvasDrag as useDrag,
+  type Board,
+} from "./canvas-drag.ts";
+import { useFrameNewItems } from "./canvas-framing.ts";
+import { freeTypes } from "./canvas-free.tsx";
+import { rowNodeId, TEMP_ROW_NODE_ID, type CanvasFlowNode } from "./canvas-nodes.ts";
 import { rowTypes } from "./canvas-row.tsx";
+import { useCanvasWindow } from "./canvas-window.tsx";
 import { CanvasFigureLayer } from "./figures/canvas-figure-layer.tsx";
 import { freezeTargets, retargetCut } from "./figures/figure-targets.ts";
-import { figureTools } from "./figures/figure-tools.ts";
 import { usePlanning } from "./planning-context.ts";
 import { shotTypes } from "./story-shot.tsx";
 import {
@@ -51,6 +50,10 @@ import {
   savedViewport,
   useSyncRememberedViewport,
 } from "./story-viewport.ts";
+
+export function useCanvasDrag(board: Board, selected: readonly string[]) {
+  return useDrag(board, selected, useCanvasWindow());
+}
 
 export { openingOverview } from "./story-viewport.ts";
 
@@ -72,58 +75,6 @@ interface Props {
   previewing: boolean;
   change: (next: Concept) => void;
   refresh: () => void;
-}
-
-function currentOffset() {
-  const { gesture, drag } = figureTools.get();
-
-  return gesture ? drag : undefined;
-}
-
-export function useCanvasDrag(
-  board: ReturnType<typeof buildCanvasNodes>,
-  selected: readonly string[],
-) {
-  const [drag, setDrag] = useState<CanvasDrag>();
-  const { canvas } = usePlanning()!;
-  const start = useRef<{ board: typeof board; canvas: PlanningCanvas } | undefined>(undefined);
-  const offset = useSyncExternalStore(figureTools.subscribe, currentOffset);
-  const { nodes, figures, targets } = board;
-
-  const onNodeDragStart: OnNodeDrag<CanvasFlowNode> = () => {
-    start.current = { board, canvas };
-  };
-
-  const onNodeDrag: OnNodeDrag<CanvasFlowNode> = (_, node) => {
-    setDrag((current) =>
-      current?.id === node.id &&
-      current.position.x === node.position.x &&
-      current.position.y === node.position.y
-        ? current
-        : { id: node.id, position: node.position },
-    );
-  };
-
-  const live =
-    drag || offset ? dragPreview(board, selected, drag, offset) : { nodes, figures, targets };
-
-  /** The board as it was when the drag began, whose revs the drop is guarded by. */
-  function finish() {
-    const started = start.current ?? { board, canvas };
-    start.current = undefined;
-    setDrag(undefined);
-
-    return started;
-  }
-
-  return { ...live, selected, resting: board, onNodeDragStart, onNodeDrag, finish };
-}
-
-function pointerOf(event: MouseEvent | TouchEvent) {
-  if ("clientX" in event) return { x: event.clientX, y: event.clientY };
-  const touch = event.changedTouches[0];
-
-  return touch !== undefined ? { x: touch.clientX, y: touch.clientY } : { x: 0, y: 0 };
 }
 
 export function CanvasFlow(props: Props) {
@@ -250,7 +201,12 @@ function CanvasFlowScope({
     return session.get("storyDrafts").get(page.key) ?? planRef.current;
   }
 
-  async function finishLooseDrop(cut: CanvasCut, insertedId: string, before: PlanningCanvas) {
+  async function finishLooseDrop(
+    cut: CanvasCut,
+    insertedId: string,
+    before: PlanningCanvas,
+    dropTargets: typeof targets,
+  ) {
     function reconcile(items: typeof canvas.items | undefined) {
       const latest = currentPlan();
       const result = reconcileLooseDrop(latest.shots, insertedId, cut.id, items);
@@ -269,7 +225,7 @@ function CanvasFlowScope({
 
     const bindings = activeRowId
       ? retargetCut(figures, cut.id, { row: activeRowId, cut: insertedId })
-      : freezeTargets(figures, targets, (target) => "item" in target && target.item === cut.id);
+      : freezeTargets(figures, dropTargets, (target) => "item" in target && target.item === cut.id);
 
     const remove = () =>
       commitCanvas([...bindings, { op: "remove", id: cut.id, expected: { rev: cut.rev ?? 0 } }], {
@@ -300,7 +256,8 @@ function CanvasFlowScope({
     if (node.type === "row") {
       const row = grabbed?.type === "row" ? grabbed.data.row : undefined;
 
-      if (moves.layoutLocked || row === undefined) return;
+      if (moves.layoutLocked || row === undefined || (row.x === position.x && row.y === position.y))
+        return scene.restore();
       void commitCanvas(
         [{ op: "move", id: row.id, ...position, expected: { rev: row.rev ?? 0 } }],
         { before },
@@ -312,25 +269,22 @@ function CanvasFlowScope({
     if (node.type === "free") {
       const item = grabbed?.type === "free" ? grabbed.data.item : undefined;
 
-      if (moves.layoutLocked || item === undefined) return;
+      if (moves.layoutLocked || item === undefined) return scene.restore();
       const ops = gripMoves(started, item, position, selected);
 
-      if (item.kind !== "cut" || !moves.cut || ops.length > 1) {
+      function commitMoves() {
+        if (position.x === item?.x && position.y === item.y) return scene.restore();
         void commitCanvas(ops, { before });
-
-        return;
       }
+
+      if (item.kind !== "cut" || !moves.cut || ops.length > 1) return commitMoves();
 
       const pointer = flow.screenToFlowPosition(pointerOf(event));
       const origin = rowOrigin();
       const base = currentPlan();
       const count = base.shots.length;
 
-      if (!insideRow(origin, count, pointer)) {
-        void commitCanvas(ops, { before });
-
-        return;
-      }
+      if (!insideRow(origin, count, pointer)) return commitMoves();
 
       const cut: CanvasCut = item;
       const at = insertIndex(pointer, origin, count);
@@ -348,12 +302,15 @@ function CanvasFlowScope({
         cut.shot.id === insertedId ? cut.shot : { ...cut.shot, id: insertedId };
 
       change({ ...base, shots: insertShot(base.shots, at, insertedShot) });
-      void finishLooseDrop(cut, insertedId, before);
+      const drop = { id: node.id, position: node.position };
+      const dropTargets = dragPreview(scene.resting, selected, drop, undefined).targets;
+
+      void finishLooseDrop(cut, insertedId, before, dropTargets);
 
       return;
     }
 
-    if (!moves.cut) return;
+    if (!moves.cut) return scene.restore();
 
     const origin = rowOrigin();
 
@@ -368,14 +325,17 @@ function CanvasFlowScope({
       const pointer = flow.screenToFlowPosition(pointerOf(event));
       const target = reorderIndex(pointer, origin, count);
 
-      if (target === from) refresh();
-      else change({ ...plan, shots: moveShot(plan.shots, from, target) });
+      if (target === from) {
+        scene.restore();
+        refresh();
+      } else change({ ...plan, shots: moveShot(plan.shots, from, target) });
 
       return;
     }
 
     if (count <= 1) {
       toast(t.onlyCut);
+      scene.restore();
       refresh();
 
       return;
@@ -384,6 +344,7 @@ function CanvasFlowScope({
     const shot = plan.shots[from];
 
     if (shot === undefined) {
+      scene.restore();
       refresh();
 
       return;
@@ -426,6 +387,7 @@ function CanvasFlowScope({
         else change({ ...latest, shots: latest.shots.toSpliced(index, 1) });
       })
       .finally(release);
+    scene.restore();
   };
 
   const openViewport = openingViewport({ opening, pane, all, nodes, focus, companion });
@@ -473,6 +435,7 @@ function CanvasFlowScope({
         >
           <Background gap={22} size={1.2} color="var(--muted-foreground)" className="opacity-35" />
           <CanvasFigureLayer
+            preview={scene.preview}
             figures={figures}
             targets={targets}
             selected={selected}

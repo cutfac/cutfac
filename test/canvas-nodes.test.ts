@@ -1,38 +1,40 @@
 import { expect, test } from "bun:test";
 
+import { ReactFlowProvider, useReactFlowStoreApi } from "@xyflow/react";
 import { Result } from "effect";
+import { act, createElement, useLayoutEffect, useState } from "react";
 
-import type { PlanVersion, Planning } from "../src/core/planning.ts";
 import { applyCanvasOps } from "../src/core/planningCanvas.ts";
 import type { Concept, Shot, StoryboardEdit } from "../src/core/storyboard.ts";
 import { marqueeSelection } from "../web/src/components/editor/canvas-board.ts";
+import { dragPreview, gripMoves, useCanvasDrag } from "../web/src/components/editor/canvas-drag.ts";
 import {
   buildCanvasNodes,
-  dragPreview,
   freeNodeId,
-  gripMoves,
   openHistoryVersion,
   panToRows,
   rowBoxOf,
   rowNodeId,
+  shotNodeId,
   takeHistoryViewport,
   TEMP_ROW_NODE_ID,
+  type CanvasFlowNode,
   type CanvasNodesInput,
 } from "../web/src/components/editor/canvas-nodes.ts";
 import type { CompareState } from "../web/src/components/editor/creative-page.ts";
+import { composeLookup, targetMapOf } from "../web/src/components/editor/figures/figure-resolve.ts";
+import { canvasTargets } from "../web/src/components/editor/figures/figure-targets.ts";
+import { figureTools } from "../web/src/components/editor/figures/figure-tools.ts";
 import { EditorSessions } from "../web/src/lib/editor-sessions.ts";
-import type { StorySend } from "../web/src/lib/story-machine.ts";
 import { timeline } from "../web/src/lib/storyboard.ts";
+import { shotOf } from "./adoptionFixtures.ts";
+import { installFakeWindow } from "./canvasWindowDom.ts";
+import { book, controller, itemWith, page, version } from "./canvasWindowPlanning.ts";
 import { editor, saving } from "./editorTabsSupport.ts";
 
-const shot = (id: string, line = ""): Shot => ({
-  id,
-  seconds: 3,
-  sketch: "🌙",
-  visual: `${id} visual`,
-  line,
-  purpose: `${id} purpose`,
-});
+installFakeWindow();
+
+const shot = (id: string, line = ""): Shot => ({ ...shotOf(id, 3), line });
 
 const plan = (title: string, shots: readonly Shot[]): Concept => ({
   title,
@@ -40,89 +42,41 @@ const plan = (title: string, shots: readonly Shot[]): Concept => ({
   shots: [...shots],
 });
 
-const board = (
-  id: string,
-  fields: {
-    readonly plan: Concept;
-    readonly parent?: string;
-    readonly manual?: true;
-    readonly origin?: PlanVersion["origin"];
-  },
-): PlanVersion => {
-  const { plan: concept, parent, manual, origin } = fields;
-
-  return {
-    id,
-    feedbackId: id.replace(/^v/, "f"),
-    index: 0,
-    at: "2026-12-18T00:00:00.000Z",
-    ...(parent !== undefined && { parent }),
-    ...(manual !== undefined && { manual }),
-    ...(origin !== undefined && { origin }),
-    value: { kind: "board", plan: concept },
-  };
-};
-
-const dispatch: StorySend = () => {};
-
 test("the working row is the row on the current version, not the viewed row", () => {
   const baseShots = [shot("cut-1"), shot("cut-2")];
-  const base = board("v7", { plan: plan("Return", baseShots) });
-
-  const edit = board("v9", {
-    plan: plan("Return", [baseShots[0]!, shot("cut-2", "(대사 없음 · 오르골만)")]),
-    parent: "v7",
-    manual: true,
-    origin: "edit",
-  });
-
-  const film = board("v10", {
-    plan: plan("영상에서 가져온 콘티", baseShots),
-    parent: "v7",
-    manual: true,
-    origin: "film",
-  });
-
-  const book: Planning = {
-    version: 1,
-    created: "2026-12-18T00:00:00.000Z",
-    current: "v9",
-    versions: [base, edit, film],
-    drafts: [],
-  };
-
   const shown = plan("영상에서 가져온 콘티", baseShots);
 
+  const base = {
+    ...version("v7"),
+    value: { kind: "board", plan: plan("Return", baseShots) },
+  } as const;
+
+  const edited = plan("Return", [baseShots[0]!, shot("cut-2", "(대사 없음 · 오르골만)")]);
+
+  const edit = {
+    ...version("v9", "v7"),
+    manual: true,
+    origin: "edit",
+    value: { kind: "board", plan: edited },
+  } as const;
+
+  const film = {
+    ...version("v10", "v7"),
+    manual: true,
+    origin: "film",
+    value: { kind: "board", plan: shown },
+  } as const;
+
   const { nodes } = buildCanvasNodes({
+    ...nodesInput({ plan: shown, shown, compare: undefined }),
     canvas: {
       items: [
         { id: "main", kind: "row", x: 0, y: 0, version: "v9" },
         { id: "film", kind: "row", x: 0, y: 440, version: "v10" },
       ],
     },
-    book,
+    book: book("v9", [base, edit, film]),
     pageKey: "v10",
-    plan: shown,
-    shown,
-    beats: timeline(shown.shots),
-    editing: false,
-    locked: false,
-    blocked: false,
-    pan: false,
-    comparing: false,
-    previewing: false,
-    updated: false,
-    compare: undefined,
-    index: 0,
-    selection: undefined,
-    selectedItems: [],
-    selectItem: () => {},
-    edit: undefined,
-    choose: () => {},
-    cancel: () => {},
-    dispatch,
-    change: () => {},
-    refit: () => {},
   });
 
   const rows = nodes.filter((node) => node.type === "row");
@@ -157,7 +111,7 @@ const nodesInput = (
   edit: undefined,
   choose: () => {},
   cancel: () => {},
-  dispatch,
+  dispatch: () => {},
   change: () => {},
   refit: () => {},
   ...fields,
@@ -267,7 +221,10 @@ test("binding follows the displayed cuts and live row drag in paint order, never
   const { id: _, ...legacy } = shot("legacy");
   const shown = plan("Before", [legacy, shot("shown")]);
   const input = nodesInput({ plan: saved, shown, compare: undefined });
-  input.book = { ...input.book, versions: [board("v1", { plan: saved })] };
+  input.book = {
+    ...input.book,
+    versions: [{ ...version("v1"), value: { kind: "board", plan: saved } }],
+  };
   input.canvas = {
     items: [
       { kind: "row", id: "active", version: "v2", x: 0, y: 0 },
@@ -278,7 +235,8 @@ test("binding follows the displayed cuts and live row drag in paint order, never
 
   const layout = buildCanvasNodes(input);
   const drag = { id: rowNodeId("active"), position: { x: 100, y: 20 } };
-  const { targets } = dragPreview(layout, [], drag, undefined);
+  const { nodes, targets } = dragPreview(layout, [], drag, undefined);
+  expect(targets).toEqual(canvasTargets(nodes));
 
   expect(targets.map((box) => box.target)).toEqual([
     { row: "back", cut: "old" },
@@ -286,6 +244,15 @@ test("binding follows the displayed cuts and live row drag in paint order, never
     { item: "note" },
   ]);
   expect(targets[1]).toMatchObject({ x: 418, y: 84, w: 266, h: 312 });
+
+  for (const [id, index, x, y] of [
+    [rowNodeId("back"), 0, 116, 84],
+    [shotNodeId("shown", 2), 1, 100, 20],
+  ] as const) {
+    const live = dragPreview(layout, [], { ...drag, id }, undefined);
+    expect(live.targets[index]).toMatchObject({ x, y });
+    expect(live.targets).toEqual(canvasTargets(live.nodes));
+  }
 
   const offset = { ids: ["note"], dx: 6, dy: -9 };
   const preview = dragPreview(layout, [], undefined, offset);
@@ -296,6 +263,149 @@ test("binding follows the displayed cuts and live row drag in paint order, never
   });
   const temp = buildCanvasNodes({ ...input, pageKey: "unplaced" });
   expect(temp.targets.some((box) => "cut" in box.target && box.target.cut === "shown")).toBe(false);
+});
+
+type Store = ReturnType<typeof useReactFlowStoreApi<CanvasFlowNode>>;
+
+function positions(store: Store) {
+  return [...store.nodesStore.getState().nodeLookup.values()].map(({ id, position, internals }) => [
+    id,
+    position,
+    internals.positionAbsolute,
+    internals.userNode.position,
+  ]);
+}
+
+test("detached drag tracks React Flow positions, snaps back and forgets a removed grip", async () => {
+  const shown = plan("Shots", [shot("one"), shot("two")]);
+  const input = nodesInput({ plan: shown, shown, compare: undefined });
+  input.canvas = {
+    items: [
+      { kind: "row", id: "active", version: "v2", x: 30, y: 50 },
+      { kind: "row", id: "back", version: "v1", x: -80, y: 10 },
+      ...["a", "b", "c"].map((id, x) => ({ kind: "note" as const, id, text: "", x, y: 20 })),
+    ],
+  };
+  const layout = buildCanvasNodes(input);
+  const selected = ["a", "b"];
+  const frames = new Map<number, FrameRequestCallback>();
+
+  const win: Pick<Window, "requestAnimationFrame" | "cancelAnimationFrame"> = {
+    requestAnimationFrame: (cb) => frames.set(frames.size + 1, cb).size,
+    cancelAnimationFrame: (id) => frames.delete(id),
+  };
+
+  let live: Store,
+    reference: Store,
+    scene: ReturnType<typeof useCanvasDrag>,
+    replace: (next: typeof layout) => void;
+
+  function Reference() {
+    const store = useReactFlowStoreApi<CanvasFlowNode>();
+    useLayoutEffect(() => {
+      reference = store;
+    });
+
+    return null;
+  }
+
+  function Probe() {
+    const [current, setCurrent] = useState(layout);
+    const store = useReactFlowStoreApi<CanvasFlowNode>();
+    // SAFETY: The drag hook only schedules and cancels frames on this window.
+    const drag = useCanvasDrag(current, selected, win as Window);
+    useLayoutEffect(() => {
+      replace = setCurrent;
+      live = store;
+      scene = drag;
+    }, [drag, store]);
+    useLayoutEffect(() => store.optionsStore.getState().setNodes(current.nodes), [current, store]);
+
+    return createElement(ReactFlowProvider, null, createElement(Reference));
+  }
+
+  const tree = createElement(ReactFlowProvider, null, createElement(Probe));
+  const opened = await controller(page, itemWith([page.feedback]), false, true, tree);
+  const position = { x: 110, y: 220 };
+  // SAFETY: Neither drag callback reads mouse-specific fields.
+  const event = new Event("mousemove") as MouseEvent;
+  const offset = { ids: ["b"], dx: 4, dy: -9 };
+
+  function start(id: string) {
+    const node = layout.nodes.find((n) => n.id === id)!;
+    scene.onNodeDragStart(event, node, [node]);
+    scene.onNodeDrag(event, { ...node, position }, [node]);
+  }
+
+  function check(expected: CanvasFlowNode[]) {
+    expect(frames.size).toBe(1);
+    frames.get(1)!(0);
+    frames.clear();
+    reference.optionsStore.getState().setNodes(expected);
+    expect(positions(live)).toEqual(positions(reference));
+  }
+
+  try {
+    const resting = positions(live!);
+
+    for (const id of [
+      rowNodeId("active"),
+      rowNodeId("back"),
+      shotNodeId("one", 1),
+      freeNodeId("c"),
+      freeNodeId("a"),
+    ]) {
+      start(id);
+      check(dragPreview(layout, selected, { id, position }, undefined).nodes);
+      scene!.finish();
+      scene!.restore();
+      expect(positions(live!)).toEqual(resting);
+    }
+
+    start(freeNodeId("a"));
+    scene!.finish();
+    expect(frames.size).toBe(0);
+    start(freeNodeId("a"));
+
+    const next = buildCanvasNodes({
+      ...input,
+      canvas: { items: input.canvas.items.filter((i) => i.id !== "a") },
+    });
+
+    await act(() => replace(next));
+    expect(frames.size).toBe(0);
+    const afterRemoval = positions(live!);
+    figureTools.set({ gesture: true, drag: offset });
+    check(dragPreview(next, [], undefined, offset).nodes);
+    figureTools.reset();
+    expect(positions(live!)).toEqual(afterRemoval);
+    expect(scene!.finish().board).toBe(next);
+  } finally {
+    figureTools.reset();
+    await opened.unmount();
+  }
+});
+
+const bindBox = (item: string, x: number) => ({
+  target: { item },
+  x,
+  y: 0,
+  w: 10,
+  h: 10,
+  outline: "roundrect" as const,
+  radius: 2,
+});
+
+test("connector bindings resolve dragged cards, resting cards and figures together", () => {
+  const lookup = composeLookup(
+    targetMapOf([bindBox("moving", 10), bindBox("still", 20)]),
+    targetMapOf([bindBox("figure-1", 30)]),
+    targetMapOf([bindBox("moving", 40)]),
+  );
+
+  expect(lookup({ item: "moving" })?.x).toBe(40);
+  expect(lookup({ item: "still" })?.x).toBe(20);
+  expect(lookup({ item: "figure-1" })?.x).toBe(30);
 });
 
 test("a grip moves selected cards and figures together without moving a selected row", () => {
