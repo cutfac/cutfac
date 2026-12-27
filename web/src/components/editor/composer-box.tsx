@@ -23,13 +23,18 @@ import { videoId } from "../../../../src/core/sceneSchema.ts";
 import type { AgentChoice, AgentStatus, Delivery, ItemPointer } from "../../api.ts";
 import { useMessages } from "../../i18n/index.ts";
 import { MOD_KEY } from "../../lib/edit-commands.ts";
-import { typingFeedbackCommand } from "../../lib/feedback.ts";
-import type { PointerInput } from "../../lib/item-pointer.ts";
+import type { SavedExternalHandoff } from "../../lib/external-handoff.ts";
+import { feedbackCommand, typingFeedbackCommand } from "../../lib/feedback.ts";
+import { captureFrame } from "../../lib/frame-capture.ts";
+import { pointerOf, type PointerInput } from "../../lib/item-pointer.ts";
 import { statusOf, type ModelPicks, type PickModel } from "../../lib/models.ts";
+import { partGate } from "../../lib/part-gate.ts";
+import type { Player } from "../../lib/player.ts";
 import type { PromptSuggestion } from "../../lib/requests.ts";
-import { hasRange, type Target } from "../../lib/target.ts";
+import { cutRef, hasRange, isEmptyTarget, type Target } from "../../lib/target.ts";
 import { VersionsPicker } from "./composer-pickers.tsx";
 import { useDictation } from "./dictation.tsx";
+import { ExternalHandoffBanner, ExternalHandoffButton } from "./external-handoff.tsx";
 import { ModelPicker } from "./model-picker.tsx";
 import { PointerChips } from "./pointer-chips.tsx";
 import { SelectionPill, type SelectionGrip } from "./selection-pill.tsx";
@@ -45,6 +50,44 @@ export function scopeOf(target: Target, hasContent: boolean): Scope {
   if (hasRange(target)) return "range";
 
   return "whole";
+}
+
+export function selectionGrip(
+  target: Target,
+  player: Player,
+  source: Parameters<typeof partGate>[0],
+): SelectionGrip | undefined {
+  const { item, off } = source;
+
+  if (item.id !== videoId(item.id)) return;
+
+  const gate = partGate(source);
+
+  if ("reason" in gate) return gate;
+
+  if (isEmptyTarget(target) || target.lost) return { reason: off.noFilm };
+
+  return {
+    capture() {
+      const key = crypto.randomUUID();
+      const { start: timecode, end, region } = target;
+      const shot = cutRef(target);
+
+      const pointer = {
+        ...pointerOf({ id: item.id, created: item.doc.created }),
+        part: {
+          key,
+          revision: gate.revision,
+          ...(!region && Option.isSome(shot) && { shot: shot.value }),
+          ...(timecode !== undefined && { timecode }),
+          ...(end !== undefined && { end }),
+          ...(region && { region }),
+        },
+      };
+
+      return { key, pointer, frame: captureFrame(player) };
+    },
+  };
 }
 
 export interface ComposerBoxProps {
@@ -73,6 +116,9 @@ export interface ComposerBoxProps {
   sending: boolean;
   followUp?: Delivery | undefined;
   onSend: (delivery: Delivery) => void;
+  onHandoff?: (() => void) | undefined;
+  handoff?: SavedExternalHandoff | undefined;
+  onDismissHandoff?: () => void;
   /** Offered in place of send while the box is empty, when there is a run to stop. */
   onStop: Option.Option<() => void>;
   versions: number;
@@ -110,6 +156,9 @@ export function ComposerBox({
   sending,
   followUp,
   onSend,
+  onHandoff,
+  handoff,
+  onDismissHandoff,
   onStop,
   versions,
   onVersions,
@@ -306,7 +355,19 @@ export function ComposerBox({
               files={() => openFiles.current?.()}
               choose={pointerInput && (() => setChoosing(true))}
             />
-            <span className="ml-auto" />
+            {onHandoff ? (
+              <div className="@container flex min-w-8 flex-1">
+                <ExternalHandoffButton
+                  ready={ready && !voice.locked && Option.isNone(feedbackCommand(body))}
+                  onHandoff={() => {
+                    voice.cancel();
+                    onHandoff();
+                  }}
+                />
+              </div>
+            ) : (
+              <span className="ml-auto" />
+            )}
             {live && !waiting && !voice.locked && body.trim() !== "" ? (
               <InputGroupButton
                 variant="quiet"
@@ -343,6 +404,9 @@ export function ComposerBox({
             )}
           </InputGroupAddon>
         </InputGroup>
+        {handoff && onDismissHandoff && (
+          <ExternalHandoffBanner handoff={handoff} onDismiss={onDismissHandoff} />
+        )}
         {waiting && <p className="px-1 text-xs text-muted-foreground">{t.pointers.wait}</p>}
         {/* The settings for the request sit under it, quiet until pointed at. In a narrow chat the
             model's name gives way first. */}

@@ -13,31 +13,32 @@ import type { PickedIdea } from "@/components/first-ideas";
 import { attachPointer } from "@/components/item-pointer-provider";
 import { useMessageDraft, type ReuseMessage } from "@/components/sent-message";
 
-import { videoId } from "../../../../src/core/sceneSchema.ts";
-import {
-  type AgentChoice,
-  type AgentStatus,
-  type Delivery,
-  type ItemDetail,
-  type ItemPointer,
-  type Media,
+import type {
+  AgentChoice,
+  AgentStatus,
+  Delivery,
+  ItemDetail,
+  ItemPointer,
+  Media,
 } from "../../api.ts";
-import { agentInstalled } from "../../hooks.ts";
 import { useMessages } from "../../i18n/index.ts";
 import { takeBlankCanvasDraft } from "../../lib/blank-canvas-draft.ts";
 import type { PrepareFootage } from "../../lib/clip-edit.ts";
 import { validOutline, type CreativeRequest } from "../../lib/creative.ts";
 import { MOD_KEY } from "../../lib/edit-commands.ts";
 import { useEditorSession, useSessionField } from "../../lib/editor-session.ts";
+import {
+  buildExternalHandoffPrompt,
+  type SavedExternalHandoff,
+} from "../../lib/external-handoff.ts";
 import { feedbackCommand } from "../../lib/feedback.ts";
 import { useFollowUp } from "../../lib/follow-up.ts";
-import { captureFrame } from "../../lib/frame-capture.ts";
 import { saveDetails } from "../../lib/item-details.ts";
-import { pointerOf, type PointerInput } from "../../lib/item-pointer.ts";
+import type { PointerInput } from "../../lib/item-pointer.ts";
 import type { ModelPicks, PickModel } from "../../lib/models.ts";
 import { draftTitle } from "../../lib/newVideo.ts";
 import { sendFailed } from "../../lib/notify.ts";
-import { partGate, type SelectionFilm } from "../../lib/part-gate.ts";
+import type { SelectionFilm } from "../../lib/part-gate.ts";
 import {
   addDraftPointer,
   remainingPointers,
@@ -46,53 +47,25 @@ import {
 } from "../../lib/pointer-draft.ts";
 import { releaseParts } from "../../lib/pointer-frames.ts";
 import { alreadyPosted, takeHandedPointers, type FirstDraft } from "../../lib/pointer-handoff.ts";
-import type { ChatPrompt } from "../../lib/requests.ts";
+import { requestNumber, type ChatPrompt } from "../../lib/requests.ts";
 import type { OnRun } from "../../lib/run.ts";
 import { shotNumbers, validPlan } from "../../lib/storyboard.ts";
-import { cutRef, isEmptyTarget, type Target } from "../../lib/target.ts";
+import { isEmptyTarget, type Target } from "../../lib/target.ts";
 import { AttachmentChips, attachedReferences, type Attachments } from "./attachments.tsx";
 import { selectionChip, selectionCounts, selectionItems } from "./canvas-data.ts";
-import { ComposerBox, scopeOf } from "./composer-box.tsx";
+import { ComposerBox, scopeOf, selectionGrip } from "./composer-box.tsx";
+import { copyHandoffPrompt } from "./external-handoff.tsx";
 import { KeptRow } from "./kept-row.tsx";
 import { usePlanning } from "./planning-context.ts";
 import { editInput, sendRequest, sendWithDraftPointers } from "./request-send.ts";
-import type { SelectionGrip } from "./selection-pill.tsx";
 import { useSelectedCanvas } from "./story-selection.ts";
 import { useOpenCutOnCanvas } from "./use-open-cut.ts";
+
+export { preferredAgent } from "../../lib/preferred-agent.ts";
 
 export { editInput, postRequest, sendRequest, type SentTo } from "./request-send.ts";
 
 export const PinPlanningChat = createContext<((pinned: boolean) => void) | undefined>(undefined);
-
-/** The agent to send to: the workspace default if it is installed, else one that is. */
-export function preferredAgent(
-  preferred: AgentChoice | undefined,
-  statuses: ReadonlyArray<AgentStatus> | undefined,
-): AgentChoice {
-  if (preferred === undefined) return "queue";
-
-  if (statuses === undefined) return preferred;
-
-  if (preferred === "antigravity")
-    return statuses.some((s) => s.agent === preferred && s.installed && !s.outdated)
-      ? preferred
-      : "queue";
-
-  if (preferred === "queue" || agentInstalled(statuses, preferred)) return preferred;
-
-  return statuses.find((status) => status.installed)?.agent ?? "queue";
-}
-
-/**
- * A video still untitled, such as one whose first request was only a link, takes its title from
- * the next request it gets.
- */
-function nameUntitled(item: ItemDetail, request: string) {
-  Option.match(draftTitle(request), {
-    onNone: () => undefined,
-    onSome: (title) => void saveDetails(item, { title }, true).catch(sendFailed),
-  });
-}
 
 export interface ComposerProps {
   blocked?: boolean;
@@ -124,10 +97,6 @@ export interface ComposerProps {
   editorRequest?: () => (feedbackId: string) => Promise<void>;
 }
 
-/**
- * Where an edit is asked for. It shows what the request points at, offers a few starting
- * points, and sends to the chosen agent (or copies a prompt to paste into one).
- */
 export function Composer({
   blocked,
   item,
@@ -170,6 +139,10 @@ export function Composer({
 
   const body = activeSelection?.text ?? draft;
   const [picked, setPicked] = useState<PickedIdea>();
+  const [handoff, setHandoff] = useState<SavedExternalHandoff>();
+
+  if (handoff && handoff.itemId !== item.id) setHandoff(undefined);
+
   const session = useEditorSession();
   const firstDraft = useSyncExternalStore(session.subscribe, () => session.firstDraft);
   const restored = firstDraft?.pick;
@@ -236,7 +209,6 @@ export function Composer({
       (!activeSelection.pending && !running && Option.isNone(feedbackCommand(text))));
 
   const attaching = files.uploading > 0 || attachedReferences(item, files.paths).length > 0;
-  const settings = picks[agent];
 
   const pointerInput: PointerInput = {
     ownerId: item.id,
@@ -284,41 +256,27 @@ export function Composer({
     return takeHandedPointers(item.id, (incoming, first) => receive(incoming, first));
   }, [hydrated, item.id, session]);
 
-  function grip(): SelectionGrip | undefined {
-    if (item.id !== videoId(item.id)) return;
+  async function handoffToExternal() {
+    if (!ready || planning || answering || crossRow || Option.isSome(feedbackCommand(text))) return;
+    const staged = requestPointers(session.get("pointers"));
+    await send("queue", (savedItem, feedbackId) => {
+      const itemId = savedItem.id;
 
-    const off = t.pointers.gripOff;
+      const prompt = buildExternalHandoffPrompt({
+        itemId,
+        feedbackId,
+        requestNumber: requestNumber(savedItem, feedbackId),
+        note: text,
+        target,
+        pointers: staged,
+      });
 
-    const gate = partGate({ item, film: selectionFilm, revision, off });
-
-    if ("reason" in gate) return gate;
-
-    if (isEmptyTarget(target) || target.lost) return { reason: off.noFilm };
-
-    return {
-      capture() {
-        const key = crypto.randomUUID();
-        const { start: timecode, end, region } = target;
-        const shot = cutRef(target);
-
-        const pointer = {
-          ...pointerOf({ id: item.id, created: item.doc.created }),
-          part: {
-            key,
-            revision: gate.revision,
-            ...(!region && Option.isSome(shot) && { shot: shot.value }),
-            ...(timecode !== undefined && { timecode }),
-            ...(end !== undefined && { end }),
-            ...(region && { region }),
-          },
-        };
-
-        return { key, pointer, frame: captureFrame(session.player) };
-      },
-    };
+      setHandoff({ itemId, feedbackId, prompt });
+      copyHandoffPrompt(prompt);
+    });
   }
 
-  async function send(delivery: Delivery) {
+  async function send(delivery: Delivery, external?: (item: ItemDetail, id: string) => void) {
     if (!ready) return;
 
     if (controller && planning && Option.isNone(feedbackCommand(text))) {
@@ -340,7 +298,14 @@ export function Composer({
     }
 
     const land = editorRequest?.();
-    const accepted = (_item: ItemDetail, id: string) => land?.(id);
+
+    const accepted = (savedItem: ItemDetail, id: string) => {
+      external?.(savedItem, id);
+
+      return land?.(id);
+    };
+
+    const destination = external ? "queue" : agent;
     setSending(true);
 
     try {
@@ -349,8 +314,8 @@ export function Composer({
       const request = (taken: ReadonlyArray<ItemPointer>) =>
         editInput(
           text,
-          agent,
-          settings,
+          destination,
+          picks[destination],
           media,
           target,
           versions,
@@ -363,12 +328,17 @@ export function Composer({
       // An answer goes to the question; the videos attached wait for the next request.
       const sentTo = answering
         ? await sendRequest(item, request([]), accepted, onRun, prepare)
-        : await sendWithDraftPointers(session, item, request, accepted, onRun, prepare);
+        : await sendWithDraftPointers(session, item, request, accepted, onRun, prepare, {
+            skipAutoCopy: !!external,
+          });
 
       if (sentTo === "kept") return;
 
       if (!planning && sentTo === "item" && item.doc.title === t.newItem.untitled) {
-        nameUntitled(item, picked?.prompt === text ? picked.title : text);
+        const title = draftTitle(picked?.prompt === text ? picked.title : text);
+
+        if (Option.isSome(title))
+          void saveDetails(item, { title: title.value }, true).catch(sendFailed);
       }
 
       if (!shots) setBody((current) => (current === body ? "" : current));
@@ -396,7 +366,12 @@ export function Composer({
       // requests, they only crowd it.
       ideas={!answering && !(isEmptyTarget(target) && item.doc.feedback.length > 0)}
       target={target}
-      grip={grip()}
+      grip={selectionGrip(target, session.player, {
+        item,
+        film: selectionFilm,
+        revision,
+        off: t.pointers.gripOff,
+      })}
       selectionLabel={
         activeSelection && activeSelection.items.length > 0 && boardPage && controller
           ? selectionChip(
@@ -471,6 +446,9 @@ export function Composer({
       sending={sending}
       followUp={steering && !planning ? mode : undefined}
       onSend={(delivery) => void send(delivery)}
+      onHandoff={!planning && !answering && !crossRow ? handoffToExternal : undefined}
+      handoff={handoff}
+      onDismissHandoff={() => setHandoff(undefined)}
       onStop={running ? Option.some(onStop) : Option.none()}
       versions={versions}
       onVersions={setVersions}

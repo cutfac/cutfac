@@ -89,6 +89,10 @@ export type SentTo = "item" | "team" | "kept";
 
 type Accepted = (item: ItemDetail, feedbackId: string) => void | Promise<void>;
 
+interface SendOptions {
+  readonly skipAutoCopy?: boolean;
+}
+
 export function requestAttempt(itemId: string, input: EditInput) {
   const fingerprint = requestFingerprint(itemId, input);
   const requestKey = requestKeyFor(requestKeys, fingerprint, () => crypto.randomUUID());
@@ -108,6 +112,7 @@ export async function sendRequest(
   onRun: OnRun,
   prepare?: PrepareFootage,
   canSend?: () => boolean,
+  options?: SendOptions,
 ): Promise<SentTo> {
   const feedback = feedbackCommand(input.body);
 
@@ -146,7 +151,7 @@ export async function sendRequest(
     const ready: EditInput = prepared ? { ...input, ...prepared } : input;
 
     const receipt = store.current(ticket)
-      ? await postRequest(settled, ready, undefined, canSend)
+      ? await postRequest(settled, ready, undefined, canSend, options)
       : undefined;
 
     if (!store.current(ticket) || !receipt) {
@@ -198,13 +203,14 @@ export async function sendWithDraftPointers(
   onAccepted: Accepted | undefined,
   onRun: OnRun,
   prepare?: PrepareFootage,
+  options?: SendOptions,
 ): Promise<SentTo> {
   const taken = session.get("pointers");
   const sent = { id: item.id, created: item.doc.created, pointerTokens: pointerTokens(taken) };
   const input = request(requestPointers(taken));
 
   const ready = withFirstCreative(input, session.firstDraft);
-  const sentTo = await sendRequest(item, ready, onAccepted, onRun, prepare);
+  const sentTo = await sendRequest(item, ready, onAccepted, onRun, prepare, undefined, options);
 
   if (sentTo !== "kept") session.clearFirstDraft();
 
@@ -238,6 +244,7 @@ export async function postRequest(
   input: EditInput,
   { fingerprint, requestKey } = requestAttempt(item.id, input),
   canSend?: () => boolean,
+  options?: SendOptions,
 ): Promise<EditReceipt | undefined> {
   const { pointers } = input;
   const store = itemStore(item.id, item);
@@ -373,7 +380,7 @@ export async function postRequest(
 
   for (const warning of receipt.warnings) toast.warning(warning);
 
-  if (receipt.sent === "queue") {
+  if (receipt.sent === "queue" && !options?.skipAutoCopy) {
     copyPrompt(
       requestNumber(receipt.item, receipt.feedbackId),
       api.editPrompt(item.id, receipt.feedbackId).then(({ prompt }) => prompt),

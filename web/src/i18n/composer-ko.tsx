@@ -95,6 +95,15 @@ export const composerKo: ComposerMessages = {
   composer: {
     queue: "프롬프트 복사",
     queueHint: "에이전트 실행 안 함",
+    handoff: {
+      button: "외부 에이전트",
+      hint: "앱에서 에이전트를 실행하지 않고 요청을 저장한 뒤 외부 에이전트에 보낼 프롬프트를 복사해요.",
+      saved: "외부 에이전트에 보낼 요청을 저장했어요",
+      copy: "프롬프트 복사",
+      copied: "프롬프트를 복사했어요. 에이전트 채팅창에 붙여넣으세요.",
+      dismiss: "프롬프트 닫기",
+      copyFailed: "프롬프트를 복사하지 못했어요. 아래 내용을 선택해서 직접 복사해 주세요.",
+    },
     ideasHeading: "에이전트에게 요청",
     ideas: {
       range: ["이 부분 잘라 줘", "이 부분 빠르게 해 줘", "여기에 자막 넣어 줘", "더 밝게 해 줘"],

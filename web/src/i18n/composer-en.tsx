@@ -95,6 +95,15 @@ export const composerEn = {
     /** The agent choice that sends nothing and copies the prompt instead. */
     queue: "Copy prompt",
     queueHint: "Doesn't run an agent",
+    handoff: {
+      button: "Hand off",
+      hint: "Save this request and copy a prompt for an external agent without running one in Cutfac.",
+      saved: "Saved for an external agent",
+      copy: "Copy prompt",
+      copied: "Prompt copied. Paste it into your agent’s chat.",
+      dismiss: "Dismiss handoff",
+      copyFailed: "Couldn’t copy the prompt. Select the text below and copy it manually.",
+    },
     /** Small heading over the starting points, so the chips read as requests to the agent. */
     ideasHeading: "Ask the agent",
     /** Starting points for the common edits, so the first request is one click and a tweak away. */
