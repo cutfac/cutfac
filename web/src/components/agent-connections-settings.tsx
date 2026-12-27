@@ -7,6 +7,7 @@ import {
   selectPromptAgent,
 } from "@/components/agent-connections";
 import { AgentPermissions } from "@/components/agent-permissions";
+import { ClaudeAllowPresetCard } from "@/components/claude-allow-preset";
 import { ExternalAccessControls } from "@/components/external-access-settings";
 import { OutdatedAgentNote } from "@/components/outdated-agent";
 import { ErrorAlert, Section } from "@/components/page";
@@ -56,6 +57,7 @@ export function AiAgentsSection({
   const s = t.setup;
   const headless = desktop?.headless;
   const [report, setReport] = useState<ConnectionReport>();
+  const claudeDetected = report?.results.some((r) => r.agent === "claude" && r.detected) ?? false;
   const [accessRefresh, setAccessRefresh] = useState(0);
   const [loadError, setLoadError] = useState<string>();
   const [failures, setFailures] = useState<Partial<Record<AgentName, string>>>({});
@@ -206,6 +208,7 @@ export function AiAgentsSection({
       {headless?.externalAccess !== undefined && (
         <ExternalAccessControls reloadSignal={accessRefresh} />
       )}
+      <ClaudeAllowPresetCard claudeDetected={claudeDetected} />
     </Section>
   );
 }

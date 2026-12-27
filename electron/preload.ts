@@ -25,6 +25,8 @@ import {
   CHOOSE_CONNECTIONS_CHANNEL,
   DISMISS_NOTICE_CHANNEL,
   EXTERNAL_ACCESS_CHANNEL,
+  CLAUDE_ALLOW_PRESET_CHANNEL,
+  SET_CLAUDE_ALLOW_PRESET_CHANNEL,
   SET_EXTERNAL_ACCESS_CHANNEL,
   REVOKE_EXTERNAL_CLIENT_CHANNEL,
   APPROVAL_REQUESTS_CHANNEL,
@@ -240,7 +242,13 @@ const readPrompts = Schema.decodeOption(
       clientKey: promptText(160),
       label: promptText(128),
       version: Schema.optionalKey(promptText(128)),
-      operation: Schema.Literals(["state", "show", "presence"]),
+      operation: Schema.Literals([
+        "state",
+        "show",
+        "presence",
+        "list_workspaces",
+        "switch_workspace",
+      ]),
     }),
   ),
   { onExcessProperty: "error" },
@@ -254,6 +262,9 @@ const bridge = {
     chooseConnections: (choices) => ipcRenderer.invoke(CHOOSE_CONNECTIONS_CHANNEL, choices),
     dismissNotice: () => ipcRenderer.invoke(DISMISS_NOTICE_CHANNEL),
     externalAccess: () => ipcRenderer.invoke(EXTERNAL_ACCESS_CHANNEL),
+    claudeAllowPreset: () => ipcRenderer.invoke(CLAUDE_ALLOW_PRESET_CHANNEL),
+    setClaudeAllowPreset: (enabled: boolean) =>
+      ipcRenderer.invoke(SET_CLAUDE_ALLOW_PRESET_CHANNEL, enabled),
     setExternalAccess: (enabled) => ipcRenderer.invoke(SET_EXTERNAL_ACCESS_CHANNEL, enabled),
     revokeExternalClient: (key) => ipcRenderer.invoke(REVOKE_EXTERNAL_CLIENT_CHANNEL, key),
     onApprovalRequests: (listener) => {

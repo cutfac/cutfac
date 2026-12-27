@@ -262,6 +262,68 @@ test("approval retries the same client on failure and advances the queue after e
   expect(ui.host.textContent).toBe("");
 });
 
+const preset = {
+  path: "/My Home/.claude/settings.json",
+  rule: "mcp__cutfac-dev",
+  enabled: false,
+} as const;
+
+test("Claude permissions preview is selectable before opting in and still removable without Claude", async () => {
+  const { ClaudeAllowPresetCard } = await import("../web/src/components/claude-allow-preset.tsx");
+
+  const setClaudeAllowPreset = mock<NonNullable<Headless["setClaudeAllowPreset"]>>()
+    .mockResolvedValueOnce({ ...preset, enabled: true })
+    .mockResolvedValueOnce(preset);
+
+  await using ui = await mount({ claudeAllowPreset: async () => preset, setClaudeAllowPreset });
+
+  const show = (claudeDetected: boolean) =>
+    ui.render(createElement(ClaudeAllowPresetCard, { claudeDetected }));
+
+  await show(false);
+  expect(ui.host.textContent).toBe("");
+  await show(true);
+
+  for (const preview of [preset.path, preset.rule]) {
+    const el = elements(ui.host).find((node) => node.textContent === preview);
+    expect(el?.getAttribute("class")).toContain("select-text");
+  }
+
+  expect(setClaudeAllowPreset).not.toHaveBeenCalled();
+  await ui.click("Allow automatically");
+  expect(setClaudeAllowPreset).toHaveBeenLastCalledWith(true);
+  await show(false);
+  await ui.click("Remove");
+  expect(setClaudeAllowPreset).toHaveBeenLastCalledWith(false);
+  expect(ui.host.textContent).toBe("");
+});
+
+test("Claude permissions show write failures and block edits after a collision on refocus", async () => {
+  const { ClaudeAllowPresetCard } = await import("../web/src/components/claude-allow-preset.tsx");
+  const collision = "Claude settings.json is not valid JSON.";
+
+  const claudeAllowPreset = mock<NonNullable<Headless["claudeAllowPreset"]>>()
+    .mockResolvedValueOnce(preset)
+    .mockResolvedValueOnce({ ...preset, collision });
+
+  await using ui = await mount({
+    claudeAllowPreset,
+    setClaudeAllowPreset: async () => {
+      throw new Error("Read only");
+    },
+  });
+
+  await ui.render(createElement(ClaudeAllowPresetCard, { claudeDetected: true }));
+  await ui.click("Allow automatically");
+  expect(ui.alert()).toContain("Read only");
+  await act(async () => {
+    window.dispatchEvent(new Event("focus"));
+  });
+  expect(ui.alert()).toContain(collision);
+  const button = elements(ui.host).find((node) => node.localName === "button");
+  expect(button?.hasAttribute("disabled")).toBe(true);
+});
+
 test("presence normalizes aliases, clears stale activity and keeps per-client work in the tooltip", async () => {
   const { AgentPresence } = await import("../web/src/components/desktop-control.tsx");
   const onPresence = mock<Headless["onPresence"]>(() => () => {});

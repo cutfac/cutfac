@@ -13,6 +13,16 @@ export const settingsKo: SettingsMessages = {
       queue: "복사해서 붙여넣기",
     },
     connectTitle: "AI 에이전트",
+    claudeAllowPreset: {
+      title: "Claude Code가 매번 묻지 않고 컷팩 도구 사용",
+      description:
+        "연결과는 별도로 선택할 수 있어요. permissions.allow에서 아래 규칙 하나만 추가하거나 삭제해요.",
+      file: "파일",
+      rule: "규칙",
+      allow: "자동 허용",
+      remove: "삭제",
+      error: (detail) => `Claude Code 권한을 변경하지 못했어요: ${detail}`,
+    },
     externalAccess: {
       title: "외부 에이전트 접근 허용",
       descriptionOn:

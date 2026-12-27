@@ -1,23 +1,26 @@
 import { Effect, Latch, Ref, Schema } from "effect";
 
 import { ConnectionChoice, ConnectionReport } from "../src/core/agentConnections.ts";
+import { inspectClaudeAllowPreset, setClaudeAllowPreset } from "../src/core/claudeAllowPreset.ts";
 import { ApprovalDecision, clientKeySchema } from "../src/core/externalAccess.ts";
 import { AGENTS, type AgentName } from "../src/core/schema.ts";
 import { fromBoard } from "./appIpc.ts";
 import { ControlAccess } from "./controlAccess.ts";
 import {
   CHOOSE_CONNECTIONS_CHANNEL,
+  CLAUDE_ALLOW_PRESET_CHANNEL,
   CONNECTIONS_CHANNEL,
   DISMISS_NOTICE_CHANNEL,
   EXTERNAL_ACCESS_CHANNEL,
   REQUEST_APPROVALS_CHANNEL,
   RESPOND_APPROVAL_CHANNEL,
   REVOKE_EXTERNAL_CLIENT_CHANNEL,
+  SET_CLAUDE_ALLOW_PRESET_CHANNEL,
   SET_CONNECTION_CHANNEL,
   SET_EXTERNAL_ACCESS_CHANNEL,
 } from "./ipc.ts";
 import { answer, listen } from "./ipcHandlers.ts";
-import { runCli, SidecarFailed } from "./sidecar.ts";
+import { Install, runCli, SidecarFailed } from "./sidecar.ts";
 
 const notice = Ref.makeUnsafe<ConnectionReport["notice"]>([]);
 
@@ -132,6 +135,16 @@ export function handleConnections() {
 }
 
 export function handleExternalAccess() {
+  answer(CLAUDE_ALLOW_PRESET_CHANNEL, fromBoard, noInput, () =>
+    Effect.flatMap(Install, ({ packaged }) => inspectClaudeAllowPreset({ packaged })),
+  );
+  answer(
+    SET_CLAUDE_ALLOW_PRESET_CHANNEL,
+    fromBoard,
+    { schema: Schema.Boolean, what: "Claude auto-allow preset" },
+    (enabled) =>
+      Effect.flatMap(Install, ({ packaged }) => setClaudeAllowPreset(enabled, { packaged })),
+  );
   answer(EXTERNAL_ACCESS_CHANNEL, fromBoard, noInput, () =>
     ControlAccess.use((access) => access.snapshot),
   );

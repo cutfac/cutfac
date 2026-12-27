@@ -8,6 +8,10 @@ export const DISMISS_NOTICE_CHANNEL = "cutfac:dismiss-notice";
 
 export const EXTERNAL_ACCESS_CHANNEL = "cutfac:external-access";
 
+export const CLAUDE_ALLOW_PRESET_CHANNEL = "cutfac:claude-allow-preset";
+
+export const SET_CLAUDE_ALLOW_PRESET_CHANNEL = "cutfac:set-claude-allow-preset";
+
 export const SET_EXTERNAL_ACCESS_CHANNEL = "cutfac:set-external-access";
 
 export const REVOKE_EXTERNAL_CLIENT_CHANNEL = "cutfac:revoke-external-client";

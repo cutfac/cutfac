@@ -13,6 +13,16 @@ export const settingsEn = {
       queue: "Copy-paste queue",
     } satisfies Record<AgentChoice, string>,
     connectTitle: "AI agents",
+    claudeAllowPreset: {
+      title: "Let Claude Code use Cutfac tools without asking",
+      description:
+        "This is optional and separate from connecting. Only the rule below changes in permissions.allow.",
+      file: "File",
+      rule: "Rule",
+      allow: "Allow automatically",
+      remove: "Remove",
+      error: (detail: string) => `Could not update Claude Code permissions: ${detail}`,
+    },
     externalAccess: {
       title: "Allow external agents",
       descriptionOn: "Connected or approved local agents can read and edit your open workspace.",

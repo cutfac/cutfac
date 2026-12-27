@@ -1,4 +1,5 @@
 import type { ConnectionChoice, ConnectionReport } from "../../src/core/agentConnections.ts";
+import type { ClaudeAllowPreset } from "../../src/core/claudeAllowPreset.ts";
 import type {
   ApprovalDecision,
   ApprovalPrompt,
@@ -16,6 +17,8 @@ import type { BriefDraft } from "./lib/brief.ts";
 import type { UpdateNotice, UpdateStatus } from "./lib/updates.ts";
 
 export type { UpdateNotice, UpdateStatus };
+
+export type { ClaudeAllowPreset };
 
 export type { ApprovalDecision, ApprovalPrompt, ApprovedClient, ExternalAccessSnapshot };
 
@@ -282,6 +285,8 @@ export interface CutfacDesktop {
     chooseConnections(choices: readonly ConnectionChoice[]): Promise<ConnectionReport>;
     dismissNotice(): Promise<void>;
     externalAccess(): Promise<ExternalAccessSnapshot>;
+    readonly claudeAllowPreset?: () => Promise<ClaudeAllowPreset>;
+    readonly setClaudeAllowPreset?: (enabled: boolean) => Promise<ClaudeAllowPreset>;
     setExternalAccess(enabled: boolean): Promise<ExternalAccessSnapshot>;
     revokeExternalClient(clientKey: string): Promise<ExternalAccessSnapshot>;
     onApprovalRequests(listener: (prompts: readonly ApprovalPrompt[]) => void): () => void;

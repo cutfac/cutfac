@@ -1,6 +1,6 @@
-import { Effect, FileSystem, Option, Path } from "effect";
+import { Effect, FileSystem, Option, Path, Schema } from "effect";
 
-import { codexHome } from "./agentConfig.ts";
+import { claudeConfigDir, codexHome } from "./agentConfig.ts";
 import { AppData } from "./appData.ts";
 import { withCodexLock, withLockPath } from "./codexLock.ts";
 import { newUuid } from "./crypto.ts";
@@ -77,12 +77,23 @@ const info = Effect.fnUntraced(function* (file: string) {
   );
 });
 
-const location = Effect.fnUntraced(function* (key: AgentName | "preferences") {
+type GlobalKey = AgentName | "preferences" | "claude-settings";
+
+export class GlobalFileError extends Schema.TaggedError<GlobalFileError>()("GlobalFileError", {
+  message: Schema.String,
+}) {}
+
+const location = Effect.fnUntraced(function* (key: GlobalKey) {
   const path = yield* Path.Path;
 
   switch (key) {
     case "preferences":
       return path.join(yield* directory(yield* AppData, "app data"), "agent-connections.json");
+    case "claude-settings":
+      return path.join(
+        yield* directory(yield* claudeConfigDir, "CLAUDE_CONFIG_DIR"),
+        "settings.json",
+      );
     case "claude": {
       const root = yield* home;
       const dir = Option.orElse(yield* envVar("CLAUDE_CONFIG_DIR"), () => Option.some(root));
@@ -178,7 +189,7 @@ const snapshot = Effect.fnUntraced(function* (file: string) {
   return Option.some({ text, mode: mode & 0o777, ino: Option.getOrNull(ino) });
 });
 
-export const globalFile = Effect.fn("globalFile")(function* (key: AgentName | "preferences") {
+const openGlobalFile = Effect.fn("globalFile")(function* (key: GlobalKey) {
   const file = yield* location(key);
   const original = yield* snapshot(file);
   const fs = yield* FileSystem.FileSystem;
@@ -232,3 +243,16 @@ export const globalFile = Effect.fn("globalFile")(function* (key: AgentName | "p
 
   return { file, text, save };
 });
+
+const claudeSettings = openGlobalFile("claude-settings").pipe(
+  Effect.mapError(({ message }) => new GlobalFileError({ message })),
+);
+
+export function globalFile(key: "claude-settings"): typeof claudeSettings;
+export function globalFile(key: AgentName | "preferences"): ReturnType<typeof openGlobalFile>;
+export function globalFile(
+  key: GlobalKey,
+): typeof claudeSettings | ReturnType<typeof openGlobalFile>;
+export function globalFile(key: GlobalKey) {
+  return key === "claude-settings" ? claudeSettings : openGlobalFile(key);
+}
