@@ -12,12 +12,16 @@ for structured fields; write media directly into folders.
 ## Start of every task
 
 1. Call `get_skill` and `workspace_overview` first; act on `notices`. Work directly with Cutfac
-   tools. When available, call `get_app_state` for the focused item, `playhead` (seconds) and
-   `selection` (range in seconds, cut IDs or canvas item IDs). Missing or null means no reported
-   value, not time zero. Use `show({ id, time })`
-   to point at an existing item (optional time in seconds), or `show({})` to bring the app forward.
-   If the workspace changed, ask the user to switch back or reconnect. For setup, use the connection
-   prompt in Settings → AI agents, restart the agent and verify Cutfac is listed.
+   tools. When available, call `get_app_state` for the desktop's focused item, `playhead` (seconds)
+   and `selection` (range in seconds, cut IDs or canvas item IDs). `selection.pointers` reports
+   pointed frame regions and times plus staged item pointers. Missing or null means no reported
+   value, not time zero. Use `show({ id, time })` to point at an existing item (optional time in
+   seconds), or `show({})` to bring the app forward.
+   `list_workspaces` lists known Cutfac workspaces and marks the active one. On the user's request,
+   `switch_workspace({ root })` switches Cutfac Desktop to an existing workspace and rebinds a
+   desktop-derived session. Sessions pinned by `--workspace` or cwd refuse to rebind; reconnect
+   in the intended workspace instead. For setup, use the connection prompt in Settings → AI agents,
+   restart the agent and verify Cutfac is listed.
 2. Read `brief.md` and `about.md` when present. A `> Not read yet` section was only scraped: read
    its source and rewrite it before relying on it (see Learn). Never invent features or UI; show
    only screens and footage the user gave.

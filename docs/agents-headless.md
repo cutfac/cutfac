@@ -2,7 +2,7 @@
 
 This contract lets a person's own agent in any folder use Cutfac MCP tools directly. The desktop
 board reflects file changes live through the existing watcher and refresh path. Editing stays
-direct: no delegation tool, in-app agent run, or changes to agent permissions.
+direct: no delegation tool, in-app agent run, or required changes to agent permissions.
 
 ## Phases
 
@@ -13,6 +13,8 @@ direct: no delegation tool, in-app agent run, or changes to agent permissions.
   tools, undo/redo, and local-path media import.
 - **Phase 3 — Access control & Richer presence:** global external access, client approvals and
   live activity for direct MCP editing.
+- **Phase 4 — Final Headless Polish:** workspace discovery and switching, board pointers,
+  external-agent handoff, and an opt-in Claude Code tool auto-allow preset.
 
 ## User-scope connections
 
@@ -35,10 +37,10 @@ The config engine edits only known adapters' user-scope entries. It preserves un
 comments, key order, newline style, and file mode, and replaces files atomically; if a
 format-preserving edit is impossible it fails without writing. A malformed config, unowned key,
 or malformed marked entry is a collision: make no change, add no alternate key, and report the
-file and fix. Removal applies only to an entry verified as owned at removal time. Never write
-permission files, allow rules, approval or sandbox settings, or trust markers. Project- and
-local-scope registrations stay untouched; board-launched runs keep their own `--run` ownership
-and consent rules.
+file and fix. Removal applies only to an entry verified as owned at removal time. Connect, refresh,
+and onboarding never touch agent permission files, allow rules, approval or sandbox settings,
+or trust markers. Project- and local-scope registrations stay untouched; board-launched runs keep
+their own `--run` ownership and consent rules.
 
 Explicit-off choices, onboarding results, and notice dismissal live in per-ownership app data
 shared by CLI and app, with connection mutations serialized across processes. Explicit off always
@@ -57,6 +59,14 @@ dismissal remembered. Settings > AI agents shows status and live toggles that ap
 and report failures inline; a running agent still needs its own restart. Onboarding and Settings
 both offer a copy prompt with the exact connect command, restart, verification that Cutfac is
 listed, and calls to `get_skill` and `workspace_overview` first and then `get_app_state`.
+
+### Optional Claude Code tool auto-allow
+
+Settings → AI agents offers a separate, explicit action that never runs automatically. It inspects
+and edits only `<claudeConfigDir>/settings.json`. Before applying, it previews the exact file path
+and the single `permissions.allow` rule: `mcp__cutfac` for packaged builds or `mcp__cutfac-dev`
+for source builds. The edit preserves formatting and unrelated settings. A collision stops the
+edit without writing.
 
 ## CLI
 
@@ -93,29 +103,30 @@ bypasses workspace root guards. The switch controls desktop access, not independ
 
 ## Workspace binding, MCP tools, and live files
 
-At stdio startup, resolve and pin the workspace once: valid explicit `--workspace`, else cwd or
+At stdio startup, resolve the workspace: valid explicit `--workspace`, else cwd or
 nearest ancestor workspace, else the desktop's active workspace from the control socket. An
 invalid explicit value fails without fallback. If the socket is unavailable, a packaged macOS
 server runs `open -g -b com.cutfac.app` and retries for a bounded time without foregrounding it;
 source builds never launch the app and instead print the actionable start command
 (`bun run desktop:dev` here). A reachable app with no workspace, or no workspace after retry,
-fails without creating anything. Non-macOS packaged builds are manual. The pinned root never
-changes for the session.
+fails without creating anything. Non-macOS packaged builds are manual.
 
-File tools use the existing `Workspace` guard on the pinned root, need no app, HTTP, or socket,
+File tools use the existing `Workspace` guard on the bound root, need no app, HTTP, or socket,
 and keep existing consent checks. A file change made through MCP is picked up by the desktop's
 existing watcher and SSE refresh when that workspace is open; there is no file-change socket
 message or HTTP write.
 
 - **Desktop-derived sessions** (bound from app state) recheck the desktop on every tool call. If
-  the app is unavailable, file tools stay available on the pinned root and app-only tools report
-  unavailable. On any observed mismatch, block all further workspace calls, including file reads
-  and writes, while the active root differs, with bound-vs-active guidance to switch back or
-  reconnect in a new session. Never silently retarget; calls may resume once the active root
-  matches again.
+  the app is unavailable, file tools stay available on the bound root and app-only tools report
+  unavailable. An observed mismatch blocks workspace reads and writes until the roots match again
+  or an explicit switch succeeds. Never silently retarget.
 - **Explicit `--workspace` and cwd sessions** stay pinned regardless of desktop state. File tools
-  are unaffected by switches or unavailability. App-only tools, including `show`, require a
+  are unaffected by switches or unavailability. `get_app_state` and `show` require a
   reachable desktop whose active root matches the pin.
+- **`list_workspaces`** (read-only) lists known desktop workspaces and marks the active one.
+- **`switch_workspace({ root })`** (write) switches the desktop to an existing workspace. On
+  success a desktop-derived session rebinds its `Workspace` root, clears any mismatch lock and
+  reconnects presence on the new root. Pinned sessions refuse rebinding with an explicit error.
 - **`get_app_state`** takes no arguments and returns the matching state directly:
   `{ workspace: { root, name }, tabs: string[], focusedItem: string | null, playhead?: number | null, selection?: ControlSelection | null }`.
   The playhead and selection describe only the focused item (see protocol below). On failure it
@@ -123,9 +134,15 @@ message or HTTP write.
   reconnect.
 - **`show({ id?, time? })`** is a Phase 1 tool. With `id` it opens or focuses that item; `time` is
   finite, non-negative seconds and requires `id`. Empty `show` foregrounds the app. It uses the
-  pinned root, acts only when the desktop active root matches, changes no files, and succeeds
+  bound root, acts only when the desktop active root matches, changes no files, and succeeds
   when delivery to the app is acknowledged, not when video decoding or playback is guaranteed.
 - Tool instructions, skill, and copy prompt call `get_skill` and `workspace_overview` first.
+
+### Board handoff
+
+The board's external-agent action saves the pointed request without starting an in-app agent run.
+It copies a short prompt with the item ID and feedback ID, directing the external agent to
+`get_app_state` for live context and `list_open_feedback` for the saved request.
 
 ## Phase 2 editing tools
 
@@ -204,8 +221,8 @@ directory is mode `0700` and the socket mode `0600`. The same-user boundary rest
 ownership, mode, and path checks: the host checks the exact path, refuses symlinks, wrong
 ownership, or wrong modes, and does not unlink a live socket. Any process running as the same OS
 user can connect while enabled. There is no process authentication, no peer-credential call, no
-TCP or HTTP form, and no arbitrary command, shell, filesystem, URL, or navigation operation. `root`
-is compared with the active workspace root; `id` is validated in that workspace.
+TCP or HTTP form, and no arbitrary command, shell, filesystem, URL, or navigation operation.
+`show` and `presence` require the active root; `id` is validated in that workspace.
 
 Frames are UTF-8 JSON, one object per `\n`-terminated line, bounded at exactly 64 KiB per line,
 decoded by strict closed v1 Schema. Unknown versions, operations, and fields are rejected;
@@ -215,14 +232,17 @@ state. Accepted requests are:
 
 ```json
 {"v":1,"op":"state"}
+{"v":1,"op":"list_workspaces"}
+{"v":1,"op":"switch_workspace","root":"/abs/workspace"}
 {"v":1,"op":"show","root":"/abs/workspace","id":"item-id","time":12.5,"agent":"codex","client":{"name":"codex"}}
 {"v":1,"op":"presence","root":"/abs/workspace","agent":"codex","clientInfo":{"name":"codex","version":"1.0.0"},"working":true,"activity":"Importing media","itemId":"item-id"}
 {"v":1,"op":"presence","root":"/abs/workspace","agent":"codex","clientInfo":{"name":"codex","version":"1.0.0"},"working":false}
 ```
 
-`state` and `show` accept optional `agent: string` and `client: { name: string, version?: string }`
-metadata in v1. `presence` uses `agent` and `clientInfo` for the same approval check. For `show`,
-`id` and `time` are optional and omitted when absent; `time` requires `id`. Responses are:
+All operations except `presence` accept optional `agent: string` and
+`client: { name: string, version?: string }` metadata. `presence` uses `agent` and `clientInfo`
+for the same approval check. For `show`, `id` and `time` are optional and omitted when absent;
+`time` requires `id`. Example responses:
 
 ```json
 {"v":1,"ok":true,"state":{"workspace":{"root":"/abs/workspace","name":"Workspace name"},"tabs":["item-2","item-1"],"focusedItem":"item-2"}}
@@ -232,12 +252,21 @@ metadata in v1. `presence` uses `agent` and `clientInfo` for the same approval c
 - Once approved, `state` returns the active workspace snapshot; `tabs` holds deduplicated
   item IDs in most-recently-used order, `focusedItem` an item ID or `null`. No active workspace
   returns `ok:false`.
-- Phase 2 extends `ControlState` additively within v1. Older snapshots may omit `playhead` and
+- `list_workspaces` returns `{ v: 1, ok: true, workspaces: [{ root, name, active }], state? }`.
+  `switch_workspace` requires `root`, clears old-root presence on switch and returns
+  `{ v: 1, ok: true, state }`. Both go through `ControlAccess.authorize`. Existing-workspace
+  validation requires `cutfac.yaml`, rejects symlinks and root escapes, and never writes files
+  or creates a workspace.
+- `ControlState` evolves additively within v1. Older snapshots may omit `playhead` and
   `selection`; each may also be `null`. Non-null values require non-null `focusedItem`.
   `playhead` is finite, non-negative seconds. `ControlSelection` is
-  `{ range?: { from, until }, cuts?: string[], items?: string[] }` with at least one field.
-  Range endpoints are finite seconds with `0 <= from <= until`. Each supplied list contains
-  1–256 unique printable, nonblank IDs of at most 256 characters (cuts or canvas items).
+  `{ range?: { from, until }, cuts?: string[], items?: string[], pointers?: Pointer[] }`
+  with at least one field. Range endpoints are finite seconds with `0 <= from <= until`.
+  Each supplied cut or canvas item list contains 1–256 unique printable, nonblank IDs of at most
+  256 characters.
+  In both `ControlState` and `get_app_state`, `selection.pointers` is a bounded array of validated
+  `{ time, end?, region?: { x, y, w, h }, media? }` snapshots from the focused item's active
+  target region or range and staged pointers.
   Requests and responses remain closed, including nested selection fields
   (`onExcessProperty: "error"`); older strict readers need updating to accept new fields.
 - `show` accepts only the active workspace root. With `id` it opens or focuses the item; with
@@ -279,9 +308,9 @@ switching workspaces, revoking approval or turning external access off clears pr
 - **`web/` board:** onboarding, notice, Settings toggles and revocation, approval and copy prompts,
   tab/focus reporting, `show` delivery, and live activity through preload. Workspace content
   refreshes only through existing server events.
-- **`src/mcp` stdio server:** resolves and pins the workspace, serves file tools through
-  `Workspace`, calls the desktop client, enforces per-call rechecks, and wraps `get_app_state`
-  and `show`. It sends client metadata and brackets tool calls with presence updates. It writes
+- **`src/mcp` stdio server:** manages workspace binding, serves file tools through `Workspace`,
+  calls the desktop client for state, discovery, switching and `show`, and enforces per-call
+  rechecks. It sends client metadata and brackets tool calls with presence updates. It writes
   no configs or off state.
 - **`src/server` and skill:** keep watcher, SSE, consent, and run ownership unchanged and expose no
   socket route. Skill and tool text put `get_skill` and `workspace_overview` first.
@@ -326,9 +355,6 @@ write real configs, app data, or workspaces, and reach no external network.
 
 ## Open decisions
 
-- **Agent permission allow rules:** none are added. Whether Cutfac should later offer an optional
-  preset is undecided; any preset would be a separate explicit user action with preview and never
-  part of connect, refresh, or onboarding.
 - Multi-window `show` routing and how tabs and focus from several windows aggregate.
 - Out-of-range `show` times (refuse or clamp) and whether seeking pauses playback.
 - How a client resolves identical user-scope and project-scope names in one session.
