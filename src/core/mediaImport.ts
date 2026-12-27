@@ -69,6 +69,7 @@ export const importMedia = Effect.fn("items.importMedia")(function* <E = never>(
             // holds it gets the file, and under a name no file of its own has.
             const current = yield* getItem(id);
             yield* checkOwner(ifMatch, ownerOf(current));
+            yield* before ?? Effect.void;
             let name = `${tag}${stem}.${ext}`;
 
             for (let n = 2; !(yield* ws.claimFile(`${current.dir}/${name}`)); n++) {
@@ -77,10 +78,9 @@ export const importMedia = Effect.fn("items.importMedia")(function* <E = never>(
 
             const target = `${current.dir}/${name}`;
 
-            yield* (before ?? Effect.void).pipe(
-              Effect.andThen(ws.publish(staged, target)),
-              Effect.onError(() => Effect.ignore(ws.remove(target))),
-            );
+            yield* ws
+              .publish(staged, target)
+              .pipe(Effect.onError(() => Effect.ignore(ws.remove(target))));
 
             return { item: yield* getItem(id), name };
           }),

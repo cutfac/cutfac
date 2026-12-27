@@ -240,6 +240,22 @@ it.live("rejects traversal, hidden destinations, nested media and invalid item I
   }),
 );
 
+it.live("a rejected import never exposes an empty media file during the run check", () =>
+  Effect.gen(function* () {
+    const { id, source, ws, item } = yield* fixture;
+    const stopped = new Conflict({ message: ENDED });
+
+    const before = Effect.gen(function* () {
+      const entries = yield* ws.list(item.dir);
+      expect(entries.filter(({ name }) => name.endsWith(".png"))).toEqual([]);
+
+      return yield* stopped;
+    });
+
+    expect(yield* Effect.flip(importLocalMedia(id, { source, before }))).toBe(stopped);
+  }),
+);
+
 for (const target of ["media", "references"] as const) {
   it.live(`a run stopped during staging leaves no ${target} behind`, () =>
     Effect.gen(function* () {
