@@ -4,6 +4,7 @@ import { useEffect, useEffectEvent, useRef, useState, type ReactNode } from "rea
 
 import { EmptyBoard } from "@/components/empty-board";
 import { ItemMenu } from "@/components/item-menu";
+import { usePointerItems } from "@/components/item-pointer-provider";
 import { ErrorAlert, PageHeader } from "@/components/page";
 import { Button, buttonVariants } from "@/components/ui/button";
 import {
@@ -98,16 +99,22 @@ function LearnHint() {
 
 export function Board() {
   const t = useMessages();
-  const { state: load, data: items, reload, setData } = useLive("items", api.items);
+  const { state: load, data: items, reload, setData } = usePointerItems();
   const { data: formats } = useLive("formats", api.formats);
   const [showArchived, setShowArchived] = useState(false);
   const [format, setFormat] = useState<string | null>(null);
   const [layout, setLayout] = useState(readLayout);
   const busy = items?.some((item) => isBusy(itemWork(item, failureSeen))) ?? false;
+  const mountedRefresh = useRef(busy || LiveState.$is("Failed")(load));
   const reloadItems = useEffectEvent(reload);
 
   // A render saves how far it is where the file watcher doesn't look, so the tiles ask again.
   useEffect(() => {
+    if (mountedRefresh.current) {
+      mountedRefresh.current = false;
+      reloadItems();
+    }
+
     if (!busy) return;
 
     const timer = setInterval(() => reloadItems(), BUSY_POLL_MS);

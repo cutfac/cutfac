@@ -249,7 +249,7 @@ function CheckAgain() {
   function retry() {
     setChecking(true);
     void api
-      .agents()
+      .agents({ fresh: true })
       .then(publishAgentStatuses, sendFailed)
       .finally(() => setChecking(false));
   }

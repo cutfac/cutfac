@@ -1,5 +1,5 @@
 import { CheckIcon, FolderOpenIcon } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { AiAgentsSection } from "@/components/agent-connections-settings";
 import { AgentPermissions } from "@/components/agent-permissions";
@@ -45,7 +45,20 @@ import { type PermissionView, permissionsApi } from "../permissionsApi.ts";
 /** Settings: the agents and what their runs may do, the workspace folder, and the tools for video work. */
 export function Setup() {
   const t = useMessages();
-  const { state: agentsLoad, data: agents, reload } = useLive("agents", api.agents);
+  const freshMount = useRef(true);
+
+  const {
+    state: agentsLoad,
+    data: agents,
+    reload,
+  } = useLive("agents", () => {
+    if (!freshMount.current) return api.agents();
+
+    freshMount.current = false;
+
+    return api.agents({ fresh: true });
+  });
+
   const { data: ws } = useLive("workspace", api.workspace);
 
   const { state: permissionsLoad, data: permissions } = useLive(

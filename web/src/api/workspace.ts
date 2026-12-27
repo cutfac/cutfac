@@ -111,7 +111,8 @@ export const workspaceApi = {
   health: () => request(Ok, "/api/health"),
   workspace: () => request(WorkspaceInfo, "/api/workspace"),
   plan: () => request(Plan, "/api/plan"),
-  agents: () => request(Schema.Array(AgentStatus), "/api/agents"),
+  agents: (options?: { readonly fresh?: boolean }) =>
+    request(Schema.Array(AgentStatus), options?.fresh ? "/api/agents?fresh=1" : "/api/agents"),
   updateAgent: (agent: AgentName) =>
     send(Schema.Array(AgentStatus), "POST", "/api/agents/update", { agent }),
   connectAgent: (agent: AgentName) =>

@@ -3,6 +3,7 @@ import { useEffect, useEffectEvent, useState, useSyncExternalStore } from "react
 
 import { MAIN_NAV } from "@/components/app-sidebar";
 import { CanvasCommandItem, inGroupOrder } from "@/components/editor/canvas-palette";
+import { usePointerItems } from "@/components/item-pointer-provider";
 import { StatusDot } from "@/components/status-dot";
 import {
   Command,
@@ -17,9 +18,8 @@ import {
 import { useSidebar } from "@/components/ui/sidebar-provider";
 import { openWorkspace } from "@/components/workspace-menu";
 
-import { api } from "../api.ts";
 import { desktop } from "../desktop.ts";
-import { href, useLive } from "../hooks.ts";
+import { href } from "../hooks.ts";
 import { useMessages } from "../i18n/index.ts";
 import { APP_KEYS, onAppCommand, type AppCommand, type BoardCommand } from "../lib/app-commands.ts";
 import {
@@ -74,11 +74,11 @@ interface PaletteCommandsProps {
   onChoose: () => void;
 }
 
-/** What the palette lists; mounted only while it is open, so the videos are fresh each time. */
+/** What the palette lists; mounted only while it is open. */
 function PaletteCommands({ editing, onChoose }: PaletteCommandsProps) {
   const t = useMessages();
   const { toggleSidebar } = useSidebar();
-  const { data: items } = useLive("items", api.items);
+  const { data: items } = usePointerItems();
   const current = items?.find((item) => item.id === editing);
   const videos = items?.toSorted((a, b) => b.updatedAt - a.updatedAt) ?? [];
 

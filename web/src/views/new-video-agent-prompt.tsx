@@ -31,7 +31,7 @@ export function AgentPrompt({
   const change = (next: boolean) => {
     setOpen(next);
 
-    if (!next) void api.agents().then(publishAgentStatuses, sendFailed);
+    if (!next) void api.agents({ fresh: true }).then(publishAgentStatuses, sendFailed);
   };
 
   return (

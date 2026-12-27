@@ -121,14 +121,26 @@ let statusRevision = 0;
 
 let refreshSeq = 0;
 
-let checkingAgents: ReturnType<typeof api.agents> | undefined;
+let checkingAgents:
+  | ReturnType<typeof Promise.withResolvers<ReadonlyArray<AgentStatus>>>
+  | undefined;
 
-export function checkAgents() {
-  checkingAgents ??= api.agents().finally(() => {
-    checkingAgents = undefined;
-  });
+export function checkAgents(fresh = false) {
+  if (!fresh && checkingAgents) return checkingAgents.promise;
 
-  return checkingAgents;
+  const pending = Promise.withResolvers<ReadonlyArray<AgentStatus>>();
+  const request = fresh ? api.agents({ fresh: true }) : api.agents();
+  request
+    .finally(() => {
+      if (checkingAgents === pending) checkingAgents = undefined;
+    })
+    .then(pending.resolve, pending.reject);
+
+  // Existing discovery listeners must not publish a cached answer ahead of a fresh check.
+  checkingAgents?.resolve(pending.promise);
+  checkingAgents = pending;
+
+  return pending.promise;
 }
 
 const agentListeners = new Set<(list: ReadonlyArray<AgentStatus>) => void>();
@@ -145,12 +157,12 @@ export const agentStatusRevision = () => statusRevision;
 
 export function refreshAgentStatuses() {
   const turn = ++refreshSeq;
-  const pending = checkingAgents;
+  const pending = checkingAgents?.promise;
 
   const start = () => {
     const before = statusRevision;
 
-    return api.agents().then(
+    return api.agents({ fresh: true }).then(
       (fresh) => {
         if (turn === refreshSeq && statusRevision === before) publishAgentStatuses(fresh);
       },
@@ -192,7 +204,7 @@ export function useAgentDiscovery(fresh: boolean) {
     agentListeners.add(receive);
 
     if (fresh || attempt > 0 || performance.now() - checkedAt > 15000)
-      checkAgents().then(
+      checkAgents(fresh || attempt > 0).then(
         (list) => {
           if (current) publishAgentStatuses(list);
         },
