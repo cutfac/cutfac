@@ -28,6 +28,8 @@ export const ANY_CHANGE = "";
 
 type Outcome<A> = Effect.Effect<A, WorkspaceError>;
 
+export type ImportSource = string | Stream.Stream<Uint8Array, PlatformError>;
+
 export interface FileStat {
   readonly size: number;
   /** Milliseconds since the epoch. */
@@ -61,11 +63,7 @@ export class Workspace extends Context.Service<
     readonly replacePrivateText: (rel: string, text: string) => Outcome<void>;
     readonly writeBytes: (rel: string, bytes: Uint8Array) => Effect.Effect<void, WorkspaceError>;
     readonly readYaml: <A, I>(rel: string, schema: Schema.Codec<A, I>) => Outcome<A>;
-    readonly writeYaml: <A, I>(
-      rel: string,
-      schema: Schema.Codec<A, I>,
-      value: A,
-    ) => Effect.Effect<void, WorkspaceError>;
+    readonly writeYaml: <A, I>(rel: string, schema: Schema.Codec<A, I>, value: A) => Outcome<void>;
     readonly mkdir: (rel: string) => Effect.Effect<void, WorkspaceError>;
     /** Take a new file or folder name once; false if taken, even across processes. */
     readonly claimFolder: (rel: string) => Effect.Effect<boolean, WorkspaceError>;
@@ -74,7 +72,7 @@ export class Workspace extends Context.Service<
     /** Copy a folder and everything in it, keeping files already at the destination. */
     readonly copyTree: (fromRel: string, toRel: string) => Effect.Effect<void, WorkspaceError>;
     /** Copy a file from outside the workspace (an upload, a download, a CLI argument) into it. */
-    readonly importFile: (source: string, toRel: string) => Effect.Effect<void, WorkspaceError>;
+    readonly importFile: (source: ImportSource, toRel: string) => Outcome<void>;
     readonly stat: (rel: string) => Effect.Effect<FileStat, WorkspaceError>;
     readonly touch: (rel: string) => Effect.Effect<void, WorkspaceError>;
     /** Direct children, without dotfiles, sorted by name. Empty when the folder is missing. */
@@ -85,10 +83,7 @@ export class Workspace extends Context.Service<
     /** Up to `maxBytes` from the start of a file the user named, inside the workspace or not. */
     readonly peekText: (full: string, maxBytes: number) => Effect.Effect<string, WorkspaceError>;
     /** Up to `maxBytes` of a file the user named, as bytes, such as an image. */
-    readonly peekBytes: (
-      full: string,
-      maxBytes: number,
-    ) => Effect.Effect<Uint8Array, WorkspaceError>;
+    readonly peekBytes: (full: string, maxBytes: number) => Outcome<Uint8Array>;
     /** Serialize effects sharing a key, such as one file's read-modify-write; not reentrant. */
     readonly exclusive: <A, E, R>(
       key: string,
@@ -304,10 +299,14 @@ const open = Effect.fn("Workspace.open")(function* (start: string) {
       .pipe(Effect.mapError(fileFailure(`copy ${fromRel} to`, toRel)));
   });
 
-  const importFile = Effect.fn("Workspace.importFile")(function* (source: string, toRel: string) {
-    const to = yield* abs(toRel);
-    yield* ensureParent(to, toRel);
-    yield* replace(toRel, to, (temp) => fs.copyFile(source, temp));
+  const importFile = Effect.fn("Workspace.importFile")(function* (from: ImportSource, to: string) {
+    const full = yield* abs(to);
+    yield* ensureParent(full, to);
+    yield* replace(to, full, (temp) =>
+      Stream.isStream(from)
+        ? Stream.run(from, fs.sink(temp, { flag: "wx" }))
+        : fs.copyFile(from, temp),
+    );
   });
 
   const statFull = (full: string, relPath: string) =>

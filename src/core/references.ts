@@ -12,7 +12,7 @@ import { fileKey } from "./fileName.ts";
 import { getItem, type Item } from "./itemRead.ts";
 import { checkOwner, type IfMatch, ownerOf } from "./itemRevision.ts";
 import { extension, type MediaKind, mediaKind } from "./media.ts";
-import { Workspace, type WorkspaceService } from "./workspace.ts";
+import { type ImportSource, Workspace, type WorkspaceService } from "./workspace.ts";
 import { STATE_DIR } from "./workspaceRoot.ts";
 
 /** The folder in an item for what the user hands the agent to work from: a logo, a script, photos. */
@@ -89,8 +89,8 @@ export interface Reference {
 }
 
 export interface ReferenceUpload {
-  /** Where the file is now, such as an upload's temporary copy. */
-  readonly source: string;
+  /** A temporary upload path or the contents of an already opened file. */
+  readonly source: ImportSource;
   /** Its path in what the user dropped: `logo.png`, or `photos/2024/a.jpg` inside a folder. */
   readonly path: string;
 }
@@ -195,13 +195,13 @@ function nestedPaths() {
 /** What the caller requires to still hold, such as the owner of the item taking the files. */
 export type ReferenceCheck = Effect.Effect<
   void,
-  StaleRevision | NotFound | InvalidRequest | WorkspaceError,
+  StaleRevision | NotFound | InvalidRequest | WorkspaceError | Conflict,
   Workspace
 >;
 
 const publishReference = Effect.fnUntraced(function* (
   root: string,
-  source: string,
+  source: ImportSource,
   to: string,
   held: Effect.Effect<void, Conflict | WorkspaceError>,
   check?: ReferenceCheck,
@@ -214,6 +214,7 @@ const publishReference = Effect.fnUntraced(function* (
 
   const reserve = Effect.gen(function* () {
     yield* held;
+    yield* ws.safeDirectory(root);
 
     if (!(yield* ws.claimFile(staged)))
       return yield* new Conflict({
@@ -229,7 +230,7 @@ const publishReference = Effect.fnUntraced(function* (
         .pipe(
           Effect.andThen(held),
           Effect.andThen(check ?? Effect.void),
-          Effect.andThen(parent === root ? Effect.void : ws.mkdir(parent)),
+          Effect.andThen(parent === root ? Effect.void : ws.safeDirectory(parent)),
           Effect.andThen(ws.publish(staged, to)),
         ),
     () => Effect.ignore(ws.remove(staged)),
@@ -305,6 +306,25 @@ export const addReferences = Effect.fn("references.addReferences")(function* (
       return added;
     }),
   );
+});
+
+export const itemOwnerCheck = (id: string, ifMatch: IfMatch | undefined): ReferenceCheck =>
+  ifMatch === undefined
+    ? Effect.void
+    : Effect.flatMap(getItem(id), (item) => checkOwner(ifMatch, ownerOf(item)));
+
+export const addItemReferences = Effect.fn("references.addItemReferences")(function* (
+  id: string,
+  uploads: ReadonlyArray<ReferenceUpload>,
+  ifMatch?: IfMatch,
+  before?: ReferenceCheck,
+) {
+  const item = yield* getItem(id);
+  yield* checkOwner(ifMatch, ownerOf(item));
+  const check = Effect.andThen(itemOwnerCheck(id, ifMatch), before ?? Effect.void);
+  const added = yield* addReferences(itemReferences(item), uploads, check);
+
+  return { item: yield* getItem(id), added };
 });
 
 const topLevelName = (path: string) =>

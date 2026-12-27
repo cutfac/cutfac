@@ -7,7 +7,7 @@ import { restoreCode, restoreCodeFrom } from "./editCode.ts";
 import { keptFile, itemRel, variantCodeDir } from "./editFiles.ts";
 import { showsBaseline, snapshotAfterInLock } from "./editSnapshots.ts";
 import { hasVersions, markKept, pendingVariants, versionChoices } from "./editVariants.ts";
-import { Conflict, InvalidRequest } from "./errors.ts";
+import { Conflict, InvalidRequest, type NotFound, type WorkspaceError } from "./errors.ts";
 import { recordMedia } from "./historyMedia.ts";
 import { type IfMatch, checkMatch, ownerOf } from "./itemRevision.ts";
 import {
@@ -35,6 +35,8 @@ interface Checked {
   readonly film: string;
 }
 
+type Before = Effect.Effect<void, WorkspaceError | Conflict | NotFound | InvalidRequest, Workspace>;
+
 /**
  * Run the user's decision on a request under the film lock, once the item and film are still the
  * ones `ifMatch` names: a StaleRevision leaves everything as it was. `work` checks the request's
@@ -45,10 +47,12 @@ const decide = <A, E, R>(
   feedbackId: string,
   ifMatch: IfMatch | undefined,
   work: (checked: Checked) => Effect.Effect<A, E, R>,
+  before?: Before,
 ) =>
   withFilmLock(
     { id },
     Effect.gen(function* () {
+      if (before !== undefined) yield* before;
       const item = yield* getItem(id);
       const owner = ownerOf(item);
       yield* checkMatch(ifMatch, "item", owner, item.revision);
@@ -88,8 +92,9 @@ export const restoreBefore = Effect.fn("edits.restoreBefore")(function* (
   id: string,
   feedbackId: string,
   ifMatch?: IfMatch,
+  before?: Before,
 ) {
-  return yield* decide(id, feedbackId, ifMatch, ({ entry }) =>
+  const restore = ({ entry }: Checked) =>
     Effect.gen(function* () {
       // Versions not picked from, or a pick undone, already left the media as it was.
       const asItWas = hasVersions(entry) && entry.decision !== "approved";
@@ -106,7 +111,7 @@ export const restoreBefore = Effect.fn("edits.restoreBefore")(function* (
       const item = yield* snapshotAfterInLock(id, feedbackId);
       const f = yield* findFeedback(item, feedbackId);
       const { media } = f;
-      const before = f.context?.before;
+      const beforeFile = f.context?.before;
 
       if (f.context?.beforeRevision !== undefined) {
         if (!asItWas)
@@ -117,12 +122,12 @@ export const restoreBefore = Effect.fn("edits.restoreBefore")(function* (
             f.context.afterRevision ?? f.context.beforeRevision,
           );
       } else if (!asItWas) {
-        if (media === undefined || before === undefined) return yield* noBefore;
+        if (media === undefined || beforeFile === undefined) return yield* noBefore;
 
         const ws = yield* Workspace;
-        yield* ws.copy(`${item.dir}/${before}`, `${item.dir}/${media}`);
+        yield* ws.copy(`${item.dir}/${beforeFile}`, `${item.dir}/${media}`);
         yield* restoreComposition(item, media);
-        yield* recordMedia(item, [{ media, file: before }], { cause: "restore", feedbackId });
+        yield* recordMedia(item, [{ media, file: beforeFile }], { cause: "restore", feedbackId });
       }
 
       if (f.context?.beforeRevision === undefined) yield* restoreCode(item, feedbackId);
@@ -140,8 +145,9 @@ export const restoreBefore = Effect.fn("edits.restoreBefore")(function* (
       return yield* f.context?.beforeRevision !== undefined && asItWas
         ? clearReview(item, restored)
         : restored;
-    }),
-  );
+    });
+
+  return yield* decide(id, feedbackId, ifMatch, restore, before);
 });
 
 /** The take `variantId` of a request, which must still be the one the user saw. */
@@ -179,8 +185,9 @@ export const pickVariant = Effect.fn("edits.pickVariant")(function* (
   variantId: string,
   ifMatch?: IfMatch,
   take?: SeenTake,
+  before?: Before,
 ) {
-  return yield* decide(id, feedbackId, ifMatch, ({ item: read, entry, film }) =>
+  const pick = ({ item: read, entry, film }: Checked) =>
     Effect.gen(function* () {
       const { variants, chosen } = yield* chosenTake(entry, variantId, take);
 
@@ -231,6 +238,7 @@ export const pickVariant = Effect.fn("edits.pickVariant")(function* (
       });
 
       return yield* markKept(item, feedbackId, chosen.label, file);
-    }),
-  );
+    });
+
+  return yield* decide(id, feedbackId, ifMatch, pick, before);
 });

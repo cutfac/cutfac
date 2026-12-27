@@ -1,4 +1,4 @@
-import { Effect, Option, Result, Schema } from "effect";
+import { Context, Effect, Option, Result, Schema } from "effect";
 
 import { Conflict, InvalidRequest, WorkspaceError } from "./errors.ts";
 import { planFile } from "./itemLock.ts";
@@ -78,6 +78,13 @@ export const readPlanning = Effect.fn("planning.read")(function* (item: Item) {
   return (yield* loadPlanning(item)).book;
 });
 
+const shownPlanning = (book: Planning) => ({ planning: { ...book, canvas: canvasOf(book) } });
+
+export const planningAnswer = ({ book, revision }: { book: Planning; revision: string }) => ({
+  ...shownPlanning(book),
+  revision,
+});
+
 /** The plan as the board shows it, with the token of the bytes read, even if they don't decode. */
 export const planningRevisionDetail = Effect.fn("planning.revisionDetail")(function* (item: Item) {
   const read = yield* Effect.result(planningText(item));
@@ -89,7 +96,7 @@ export const planningRevisionDetail = Effect.fn("planning.revisionDetail")(funct
 
   const shown = yield* bookOf(item, text).pipe(
     Effect.match({
-      onSuccess: (planning) => ({ planning: { ...planning, canvas: canvasOf(planning) } }),
+      onSuccess: shownPlanning,
       onFailure: (error) => ({ planningError: error.message }),
     }),
   );
@@ -100,6 +107,11 @@ export const planningRevisionDetail = Effect.fn("planning.revisionDetail")(funct
 export const planningDetail = Effect.fn("planning.detail")(function* (item: Item) {
   return (yield* planningRevisionDetail(item)).shown;
 });
+
+/** Recheck permission under the lock, after staging stills but before publishing any files. */
+export const BeforePlanningCommit = Context.Reference<
+  Effect.Effect<void, Conflict | InvalidRequest | WorkspaceError, Workspace>
+>("cutfac/BeforePlanningCommit", { defaultValue: () => Effect.void });
 
 /** Validate the exact bytes first, so rejected books never publish the pictures they refer to. */
 export const commitPlanning = Effect.fn("planning.save")(function* <E, R>(
@@ -122,6 +134,7 @@ export const commitPlanning = Effect.fn("planning.save")(function* <E, R>(
 
   if (!readable) return yield* new InvalidRequest({ message: "This plan could not be saved." });
 
+  yield* Effect.flatten(BeforePlanningCommit);
   yield* publish;
   yield* ws.writeText(planFile(item), content);
 

@@ -15,11 +15,11 @@ import { PlanningChange } from "../core/planning.ts";
 import { planningRevisionDetail } from "../core/planningFile.ts";
 import { changePlanningWithRevision } from "../core/planningStore.ts";
 import {
-  addReferences,
+  addItemReferences,
+  itemOwnerCheck,
   itemReferences,
   listReferences,
   removeReference,
-  type ReferenceCheck,
 } from "../core/references.ts";
 import { readRender } from "../core/render.ts";
 import { DRAFT_FRAME, MAX_PREVIEW_BYTES } from "../core/renderProgress.ts";
@@ -52,12 +52,6 @@ const ReferenceBody = Schema.Struct({
 
 /** A video link to download into an item's references. */
 const LinkBody = Schema.Struct({ url: Schema.NonEmptyString, ifMatch: Schema.optional(IfMatch) });
-
-/** Re-read the item: copying what was dropped can take until after another video took the id. */
-const ownerCheck = (id: string, ifMatch: IfMatch | undefined): ReferenceCheck =>
-  ifMatch === undefined
-    ? Effect.void
-    : Effect.flatMap(getItem(id), (item) => checkOwner(ifMatch, ownerOf(item)));
 
 const FrameRateQuery = Schema.Struct({ id: Schema.NonEmptyString, file: Schema.NonEmptyString });
 
@@ -168,12 +162,9 @@ const itemSummary = Effect.fn("server.itemSummary")(function* (
 const addReferencesRoute = Effect.fn("server.addReferences")(function* (id: string) {
   const form = yield* HttpServerRequest.schemaBodyMultipart(ReferencesForm);
   const ifMatch = form.owner === undefined ? undefined : { owner: form.owner };
-  const item = yield* getItem(id);
-  yield* checkOwner(ifMatch, ownerOf(item));
-  const uploads = yield* uploadsOf(form);
-  const added = yield* addReferences(itemReferences(item), uploads, ownerCheck(id, ifMatch));
+  const { item, added } = yield* addItemReferences(id, yield* uploadsOf(form), ifMatch);
 
-  return { item: yield* itemDetail(yield* getItem(id)), added };
+  return { item: yield* itemDetail(item), added };
 });
 
 export const itemRoutes = HttpRouter.addAll([
@@ -248,7 +239,7 @@ export const itemRoutes = HttpRouter.addAll([
         const { url, ifMatch } = yield* HttpServerRequest.schemaBodyJson(LinkBody);
         const item = yield* getItem(id);
         yield* checkOwner(ifMatch, ownerOf(item));
-        const added = yield* addLinkedVideo(itemReferences(item), url, ownerCheck(id, ifMatch));
+        const added = yield* addLinkedVideo(itemReferences(item), url, itemOwnerCheck(id, ifMatch));
 
         return { item: yield* itemDetail(yield* getItem(id)), added: [added] };
       }),

@@ -3,7 +3,7 @@ import { HttpRouter, HttpServerRequest } from "effect/http";
 
 import { RunRegistry } from "../core/agentRun.ts";
 import { Conflict } from "../core/errors.ts";
-import { redo, restoreVersion, undo, updateDetails } from "../core/history.ts";
+import { ACTIVE_RUN_CONFLICT, redo, restoreVersion, undo, updateDetails } from "../core/history.ts";
 import { IfMatch } from "../core/itemRevision.ts";
 import type { Item } from "../core/items.ts";
 import { ItemPatch } from "../core/schema.ts";
@@ -29,9 +29,7 @@ const travel = <E, R>(change: (id: string) => Effect.Effect<Item, E, R>) =>
       const runs = yield* RunRegistry;
 
       if (yield* runs.isRunning(id)) {
-        return yield* new Conflict({
-          message: "An agent is working on this item; wait for it or stop it first",
-        });
+        return yield* new Conflict({ message: ACTIVE_RUN_CONFLICT });
       }
 
       return yield* itemDetail(yield* change(id));
