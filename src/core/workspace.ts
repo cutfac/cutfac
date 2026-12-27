@@ -14,7 +14,7 @@ import {
 import type { PlatformError } from "effect/PlatformError";
 import { parse, stringify } from "yaml";
 
-import { changeFeed } from "./changeFeed.ts";
+import { changeHub } from "./changeFeed.ts";
 import { WorkspaceError } from "./errors.ts";
 import { byteLength, MAX_FILE_NAME_BYTES } from "./fileName.ts";
 import { replaceFile } from "./replaceFile.ts";
@@ -91,6 +91,7 @@ export class Workspace extends Context.Service<
     ) => Effect.Effect<A, E, R>;
     /** Changed paths (no dot dirs, dist, node_modules); lag sends ANY_CHANGE; ends if unwatchable. */
     readonly changes: Stream.Stream<string>;
+    readonly watchChanges: (matches: (path: string) => boolean) => Stream.Stream<string>;
     readonly fileChanges: (file: string) => Stream.Stream<void>;
     readonly safeDirectory: (dir: string) => Effect.Effect<void, WorkspaceError>;
     readonly regularFile: (rel: string) => Effect.Effect<string, WorkspaceError>;
@@ -401,11 +402,8 @@ const open = Effect.fn("Workspace.open")(function* (start: string) {
             Effect.withSpan("Workspace.peekBytes"),
           );
 
-  const layerScope = yield* Effect.scope;
-
   const source = fs.watch(root, { recursive: true }).pipe(
     Stream.map((event) => event.path.split(path.sep).join("/")),
-    Stream.filter((changed) => !ignoredChange(changed)),
     Stream.catch((error) =>
       Stream.fromEffect(Effect.logWarning(`Not watching ${root}: ${error.message}`)).pipe(
         Stream.drain,
@@ -413,7 +411,8 @@ const open = Effect.fn("Workspace.open")(function* (start: string) {
     ),
   );
 
-  const changes = yield* changeFeed(source, layerScope, { anyChange: ANY_CHANGE });
+  const hub = yield* changeHub(source, yield* Effect.scope, { anyChange: ANY_CHANGE });
+  const changes = hub.subscribe((changed) => !ignoredChange(changed));
 
   const { stampOf, ...files } = yield* workspaceFiles({ root, abs, rel });
 
@@ -469,6 +468,7 @@ const open = Effect.fn("Workspace.open")(function* (start: string) {
     peekBytes,
     exclusive,
     changes,
+    watchChanges: hub.subscribe,
     fileChanges,
     fastIdentity: (file) =>
       stampOf(file).pipe(

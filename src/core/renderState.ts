@@ -14,7 +14,7 @@ import { STATE_DIR } from "./workspaceRoot.ts";
  */
 export const RENDERS_DIR = `${STATE_DIR}/renders`;
 
-const statePath = (item: string) => `${RENDERS_DIR}/${fileKey(item)}.json`;
+export const renderStatePath = (item: string) => `${RENDERS_DIR}/${fileKey(item)}.json`;
 
 /** Old renders use the item alone. New stop requests must never land on the next render. */
 export const stopPath = (item: string, jobId?: string) =>
@@ -63,7 +63,7 @@ const decodeState = Schema.decodeUnknownOption(RenderJson);
  * The item's latest render, if it had one. A render still marked running whose process is gone
  * was cut off, when its agent quit say, so it reads as stopped, ended at its last save.
  */
-export const readRender = (item: string) => readRenderAt(statePath(item));
+export const readRender = (item: string) => readRenderAt(renderStatePath(item));
 
 const readRenderAt = Effect.fn("render.readRenderAt")(function* (path: string) {
   const ws = yield* Workspace;
@@ -113,7 +113,7 @@ export const discardRunning = Effect.fn("render.discardRunning")(function* (init
   const ws = yield* Workspace;
 
   if (!(yield* ownsRender(initial))) return;
-  yield* ws.remove(statePath(initial.item));
+  yield* ws.remove(renderStatePath(initial.item));
   yield* ws.remove(stopPath(initial.item, initial.jobId));
 });
 
@@ -135,7 +135,7 @@ export const writeRender = Effect.fn("render.writeRender")(function* (state: Ren
   const ws = yield* Workspace;
   const text = yield* Schema.encodeEffect(RenderJson)(state).pipe(Effect.orDie);
 
-  yield* ws.writeText(statePath(state.item), text);
+  yield* ws.writeText(renderStatePath(state.item), text);
 });
 
 export class ExportStopped extends Schema.TaggedError<ExportStopped>()("ExportStopped", {}) {}

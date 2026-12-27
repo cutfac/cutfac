@@ -1,4 +1,4 @@
-import { Effect, Ref, Schema } from "effect";
+import { Effect, Exit, Ref, Schema } from "effect";
 import { HttpRouter, HttpServerRequest } from "effect/http";
 
 import {
@@ -42,29 +42,50 @@ export const ownLaunch = Effect.fnUntraced(function* (cli: CliEntry | undefined,
   return mcpLaunch(cli, ws.root);
 });
 
-// Share a running CLI probe across composers. The next request after it finishes checks again.
+const AGENT_STATUS_TTL = "60 seconds";
+
+const INCOMPLETE_AGENT_STATUS_TTL = "5 seconds";
+
+const AgentsQuery = Schema.Struct({ fresh: Schema.optionalKey(Schema.String) });
+
+const makeProbe = () =>
+  Effect.cachedWithTTL(agentStatus(), (exit) => {
+    if (Exit.isFailure(exit)) return 0;
+
+    return exit.value.some((agent) => agent.installed && agent.version === undefined)
+      ? INCOMPLETE_AGENT_STATUS_TTL
+      : AGENT_STATUS_TTL;
+  });
+
 export const agentRoutes = (cli: CliEntry | undefined) =>
   HttpRouter.addAll(
     Effect.gen(function* () {
-      const probe = yield* Ref.make(yield* Effect.cachedWithTTL(agentStatus(), 0));
+      const probe = yield* Ref.make(yield* makeProbe());
 
       const status = {
         read: Effect.flatMap(Ref.get(probe), (current) => current),
-        invalidate: Effect.flatMap(Effect.cachedWithTTL(agentStatus(), 0), (fresh) =>
-          Ref.set(probe, fresh),
-        ),
+        invalidate: Effect.flatMap(makeProbe(), (fresh) => Ref.set(probe, fresh)),
       };
 
       return [
-        json("GET", "/api/agents", status.read),
+        json(
+          "GET",
+          "/api/agents",
+          Effect.gen(function* () {
+            const { fresh } = yield* HttpServerRequest.schemaSearchParams(AgentsQuery);
+
+            if (fresh === "1" || fresh === "true") yield* status.invalidate;
+
+            return yield* status.read;
+          }),
+        ),
         json(
           "POST",
           "/api/agents/update",
           Effect.gen(function* () {
             const { agent } = yield* HttpServerRequest.schemaBodyJson(AgentBody);
 
-            yield* updateAgent(agent);
-            yield* status.invalidate;
+            yield* updateAgent(agent).pipe(Effect.ensuring(status.invalidate));
 
             return yield* status.read;
           }),
@@ -101,7 +122,7 @@ export const agentRoutes = (cli: CliEntry | undefined) =>
             const { agent } = yield* HttpServerRequest.schemaBodyJson(AgentBody);
             const server = yield* ownLaunch(cli, "run `cutfac agent-setup --connect` instead");
 
-            return yield* connectAgent(agent, server);
+            return yield* Effect.ensuring(connectAgent(agent, server), status.invalidate);
           }),
         ),
       ];

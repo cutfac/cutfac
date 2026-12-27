@@ -13,6 +13,30 @@ import { fakeAgents, tempWorkspace } from "./support.ts";
 const it = testEffect(Layer.merge(tempWorkspace("Routes"), fakeAgents));
 
 describe("routes", () => {
+  it.live("only built assets are immutable and missing assets never fall back to the SPA", () =>
+    Effect.gen(function* () {
+      const ws = yield* Workspace;
+      yield* ws.writeText("board/index.html", "<main>Board</main>");
+      yield* ws.writeText("board/assets/app-abc123.js", "export {}");
+      const { send } = yield* boardServer({ webDir: `${ws.root}/board` });
+      const asset = yield* send("/assets/app-abc123.js");
+      expect(asset.status).toBe(200);
+      expect(asset.headers.get("cache-control")).toBe("public, max-age=31536000, immutable");
+      const html = { headers: { accept: "text/html" } };
+
+      for (const path of ["/assets/missing.js", "/assets/missing"]) {
+        expect((yield* send(path, html)).status).toBe(404);
+      }
+
+      for (const path of ["/", "/some-client-route"]) {
+        const page = yield* send(path, html);
+        expect(page.status).toBe(200);
+        expect(page.headers.get("cache-control")).toBe("no-cache");
+        expect(yield* Effect.promise(() => page.text())).toBe("<main>Board</main>");
+      }
+    }),
+  );
+
   it.live("health and unknown API routes", () =>
     Effect.gen(function* () {
       const { send } = yield* boardServer();

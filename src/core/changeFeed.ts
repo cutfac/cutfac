@@ -8,6 +8,7 @@ interface Pending {
 }
 
 interface Subscriber {
+  readonly matches?: ((path: string) => boolean) | undefined;
   readonly pending: Pending;
   readonly wake: Queue.Queue<void>;
 }
@@ -17,7 +18,11 @@ export interface ChangeFeedOptions {
   readonly anyChange: string;
 }
 
-export const changeFeed = Effect.fnUntraced(function* (
+export interface ChangeHub {
+  readonly subscribe: (matches?: (path: string) => boolean) => Stream.Stream<string>;
+}
+
+export const changeHub = Effect.fnUntraced(function* (
   source: Stream.Stream<string>,
   scope: Scope.Scope,
   options: ChangeFeedOptions,
@@ -36,6 +41,7 @@ export const changeFeed = Effect.fnUntraced(function* (
   const publish = (path: string) =>
     Effect.sync(() => {
       for (const subscriber of subscribers) {
+        if (subscriber.matches?.(path) === false) continue;
         const pending = subscriber.pending;
 
         if (pending.any || pending.paths.has(path)) continue;
@@ -60,11 +66,12 @@ export const changeFeed = Effect.fnUntraced(function* (
 
   const ensureStarted = Effect.gen(function* () {
     if (yield* Ref.modify(started, (value) => [value, true])) return;
-    yield* Effect.forkIn(runSource, scope);
+    yield* Effect.forkIn(runSource, scope, { startImmediately: true });
   });
 
-  const subscribe = Effect.gen(function* () {
+  const register = Effect.fnUntraced(function* (matches?: (path: string) => boolean) {
     const subscriber: Subscriber = {
+      matches,
       pending: { paths: new Set(), any: false },
       wake: yield* Queue.sliding<void>(1),
     };
@@ -115,11 +122,20 @@ export const changeFeed = Effect.fnUntraced(function* (
       }
     });
 
-  return Stream.unwrap(
-    Effect.gen(function* () {
-      const subscriber = yield* subscribe;
+  const hub: ChangeHub = {
+    subscribe: (matches) =>
+      Stream.unwrap(
+        Effect.map(register(matches), (subscriber) =>
+          Stream.unfold(undefined, () => next(subscriber)),
+        ),
+      ),
+  };
 
-      return Stream.unfold(undefined, () => next(subscriber));
-    }),
-  );
+  return hub;
 });
+
+export const changeFeed = (
+  source: Stream.Stream<string>,
+  scope: Scope.Scope,
+  options: ChangeFeedOptions,
+) => Effect.map(changeHub(source, scope, options), (hub) => hub.subscribe());

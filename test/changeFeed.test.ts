@@ -1,12 +1,38 @@
 import { describe, expect } from "bun:test";
 
-import { Deferred, Effect, Queue, Ref, Stream } from "effect";
+import { Deferred, Effect, Fiber, Queue, Ref, Stream } from "effect";
 
-import { MAX_PENDING, changeFeed } from "../src/core/changeFeed.ts";
+import { MAX_PENDING, changeFeed, changeHub } from "../src/core/changeFeed.ts";
 import { ANY_CHANGE } from "../src/core/workspace.ts";
 import { it } from "./effect.ts";
 
 describe("the change feed", () => {
+  it.effect("subscribers independently filter one shared source before delivery", () =>
+    Effect.gen(function* () {
+      const starts = yield* Ref.make(0);
+      const gate = yield* Deferred.make<void>();
+
+      const source = Stream.fromEffect(
+        Effect.andThen(
+          Ref.update(starts, (n) => n + 1),
+          Deferred.await(gate),
+        ),
+      ).pipe(Stream.drain, Stream.concat(Stream.make(".cutfac/renders/clip.json", "items/clip")));
+
+      const hub = yield* changeHub(source, yield* Effect.scope, { anyChange: ANY_CHANGE });
+
+      const collect = (matches: (path: string) => boolean) =>
+        Effect.forkScoped(Stream.runCollect(hub.subscribe(matches)), { startImmediately: true });
+
+      const files = yield* collect((path) => !path.startsWith("."));
+      const renders = yield* collect((path) => path.startsWith(".cutfac/renders/"));
+      yield* Deferred.succeed(gate, undefined);
+      expect(yield* Fiber.join(files)).toEqual(["items/clip"]);
+      expect(yield* Fiber.join(renders)).toEqual([".cutfac/renders/clip.json"]);
+      expect(yield* Ref.get(starts)).toBe(1);
+    }),
+  );
+
   it.effect("overflow sends ANY_CHANGE once, then normal paths again", () =>
     Effect.gen(function* () {
       const scope = yield* Effect.scope;

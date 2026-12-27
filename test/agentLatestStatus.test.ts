@@ -4,6 +4,7 @@ import { join } from "node:path";
 
 import { Deferred, Effect, Fiber, FileSystem, Layer, Option, Ref, Schema } from "effect";
 import { HttpClient, HttpClientResponse } from "effect/http";
+import { TestClock } from "effect/testing";
 
 import { AgentLatest } from "../src/core/agentLatest.ts";
 import { agentStatus } from "../src/core/agents.ts";
@@ -70,6 +71,60 @@ const answeringVersion = (version: string) =>
   `if [ "$1" = "--version" ]; then echo "${version}"; exit 0; fi\nexit 1\n`;
 
 describe("agent status and updates from the registry", () => {
+  agentIt.live("GET /api/agents reuses a probe until refresh, connection or a failed update", () =>
+    Effect.gen(function* () {
+      const fakes = yield* FakeAgentDir;
+      const { service, asked } = latestService({ claude: "2.1.400" });
+      yield* fakes.bin("claude", answeringVersion("2.1.300 (Claude Code)"));
+
+      const { send, sendJson } = yield* workspaceRoutes(
+        agentRoutes({ command: "cutfac", args: [] }),
+      ).pipe(Effect.provideService(AgentLatest, service));
+
+      const read = (query = "") =>
+        Effect.flatMap(send(`/api/agents${query}`), (response) =>
+          decodedOf(Schema.Array(WebAgentStatus), response),
+        );
+
+      yield* read();
+      yield* read();
+      expect(asked).toEqual(["claude"]);
+      yield* read("?fresh=1");
+      expect(asked).toHaveLength(2);
+      const connected = yield* sendJson("POST", "/api/agents/connect", { agent: "claude" });
+      expect(connected.status).toBe(200);
+      expect((yield* read()).find((entry) => entry.agent === "claude")?.connected).toBe(true);
+      expect(asked).toHaveLength(3);
+
+      const failed = yield* sendJson("POST", "/api/agents/update", { agent: "claude" });
+      expect(failed.ok).toBe(false);
+      const beforeRead = asked.length;
+      yield* read();
+      expect(asked).toHaveLength(beforeRead + 1);
+    }),
+  );
+
+  agentIt.effect("an installed CLI with no version is retried after five seconds", () =>
+    Effect.gen(function* () {
+      const fakes = yield* FakeAgentDir;
+      yield* fakes.bin("claude", "exit 1");
+      const { send } = yield* workspaceRoutes(agentRoutes(undefined));
+
+      const read = Effect.gen(function* () {
+        const statuses = yield* decodedOf(Schema.Array(WebAgentStatus), yield* send("/api/agents"));
+
+        return statuses.find((entry) => entry.agent === "claude");
+      });
+
+      expect((yield* read)?.installed).toBe(true);
+      yield* fakes.bin("claude", answeringVersion("2.1.300 (Claude Code)"));
+      yield* TestClock.adjust("4 seconds");
+      expect((yield* read)?.version).toBeUndefined();
+      yield* TestClock.adjust("1 second");
+      expect((yield* read)?.version).toBe("2.1.300");
+    }),
+  );
+
   agentIt.live("agentStatus offers an update unless the installed agent is outdated", () =>
     Effect.gen(function* () {
       const fakes = yield* FakeAgentDir;

@@ -8,7 +8,7 @@ import { openFeedback, requireItemDir } from "../core/items.ts";
 import { getFormat, listFormats } from "../core/library.ts";
 import { ANY_CHANGE, Workspace } from "../core/workspace.ts";
 import { planStatus } from "../plan.ts";
-import { renderChanges, renderEvents } from "./render.ts";
+import { renderEvents, sharedRenderChanges } from "./render.ts";
 import { json, raw, withId } from "./respond.ts";
 import { runEvents } from "./runStream.ts";
 import { eventStream, sseEvent } from "./sse.ts";
@@ -35,9 +35,8 @@ const EventsQuery = Schema.Struct({ id: Schema.optionalKey(Schema.NonEmptyString
  * Workspace paths that changed on disk, renders starting or ending, and items whose agent asks the
  * board or has its asking settled, so agent work appears without a reload.
  */
-const changesRoute = Effect.gen(function* () {
+const changesRoute = Effect.fnUntraced(function* (renders: Stream.Stream<Uint8Array>) {
   const ws = yield* Workspace;
-  const renders = yield* renderChanges;
   const runs = yield* RunRegistry;
 
   const { id } = yield* HttpServerRequest.schemaSearchParams(EventsQuery);
@@ -91,12 +90,18 @@ const changesRoute = Effect.gen(function* () {
   );
 });
 
-export const workspaceRoutes = HttpRouter.addAll([
-  json("GET", "/api/workspace", workspaceInfo),
-  json("GET", "/api/plan", planStatus()),
-  json("GET", "/api/feedback", openFeedback()),
-  json("GET", "/api/formats", listFormats()),
-  json("GET", "/api/formats/status", formatStatuses()),
-  json("GET", "/api/format", withId(getFormat)),
-  raw("GET", "/api/events", changesRoute),
-]);
+export const workspaceRoutes = HttpRouter.addAll(
+  Effect.gen(function* () {
+    const renders = yield* sharedRenderChanges(yield* Workspace, yield* Effect.scope);
+
+    return [
+      json("GET", "/api/workspace", workspaceInfo),
+      json("GET", "/api/plan", planStatus()),
+      json("GET", "/api/feedback", openFeedback()),
+      json("GET", "/api/formats", listFormats()),
+      json("GET", "/api/formats/status", formatStatuses()),
+      json("GET", "/api/format", withId(getFormat)),
+      raw("GET", "/api/events", changesRoute(renders)),
+    ];
+  }),
+);

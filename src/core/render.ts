@@ -51,6 +51,7 @@ export {
   RENDER_STATUSES,
   RenderState,
   readRender,
+  renderStatePath,
   requestStop,
   runningRenders,
 } from "./renderState.ts";

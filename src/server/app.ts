@@ -63,12 +63,27 @@ const MAX_UPLOAD_BYTES = 8 * 1024 ** 3;
 /** The built board, with unknown paths falling back to its index for client-side routing. */
 const boardRoutes = (webDir: string) =>
   HttpRouter.addAll(
-    Effect.map(
-      HttpStaticServer.make({ root: webDir, spa: true, cacheControl: "no-cache" }),
-      (handler) => [
-        HttpRouter.route("GET", "*", Effect.catch(handler, HttpServerRespondable.toResponse)),
-      ],
-    ),
+    Effect.gen(function* () {
+      const assets = yield* HttpStaticServer.make({
+        root: webDir,
+        cacheControl: "public, max-age=31536000, immutable",
+      });
+
+      const spa = yield* HttpStaticServer.make({
+        root: webDir,
+        spa: true,
+        cacheControl: "no-cache",
+      });
+
+      return [
+        HttpRouter.route(
+          "GET",
+          "/assets/*",
+          Effect.catch(assets, HttpServerRespondable.toResponse),
+        ),
+        HttpRouter.route("GET", "*", Effect.catch(spa, HttpServerRespondable.toResponse)),
+      ];
+    }),
   );
 
 /**
