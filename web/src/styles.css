@@ -45,9 +45,13 @@
   --color-codex-from: #b1a7ff;
   --color-codex-via: #7a9dff;
   --color-codex-to: #3941ff;
-  --color-antigravity-from: #4285f4;
-  --color-antigravity-via: #34a853;
-  --color-antigravity-to: #9b72cb;
+  --color-antigravity-from: #3186ff;
+  --color-antigravity-via: #00b95c;
+  --color-antigravity-to: #fc413d;
+  --color-antigravity-blue-soft: #749bff;
+  --color-antigravity-yellow: #fbbc04;
+  --color-antigravity-yellow-bright: #ffe432;
+  --color-antigravity-yellow-light: #ffee48;
 }
 
 @theme inline {
