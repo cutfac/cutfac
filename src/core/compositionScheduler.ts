@@ -1,3 +1,5 @@
+import { availableParallelism } from "node:os";
+
 import { Clock, Deferred, Effect, Exit, Option, Ref, Schema, Scope } from "effect";
 import type { ChildProcessSpawner } from "effect/process";
 
@@ -14,7 +16,17 @@ export type Priority = "selection" | "export";
 
 const rank = { selection: 0, export: 1 };
 
-const limits = { picture: 2, sound: 1, gpu: 1 };
+export function schedulerLimits(cores: number) {
+  const safe = Number.isFinite(cores) ? cores : 1;
+
+  return {
+    picture: Math.max(2, Math.min(6, Math.floor(safe / 3))),
+    sound: Math.max(1, Math.min(2, Math.floor(safe / 4))),
+    gpu: 1,
+  };
+}
+
+export const limits = schedulerLimits(availableParallelism());
 
 type Lane = keyof typeof limits;
 
@@ -52,7 +64,7 @@ const jobs = Ref.makeUnsafe<Queue>({
 function dispatch(queue: Queue, lane: Lane, now: number) {
   let free = limits[lane] - queue.running[lane];
 
-  if (free === 0) return;
+  if (free <= 0) return;
   const waiting: Task[] = [];
 
   for (const task of queue.tasks.values()) {

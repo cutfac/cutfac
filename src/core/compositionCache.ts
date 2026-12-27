@@ -22,7 +22,7 @@ import {
 } from "./compositionEncode.ts";
 import { encodeGpuPictures } from "./compositionGpuCache.ts";
 import { gpuParts, pictureQueue } from "./compositionGpuPlan.ts";
-import { materialize, CACHE, type Priority } from "./compositionScheduler.ts";
+import { materialize, CACHE, limits, type Priority } from "./compositionScheduler.ts";
 import { sha256 } from "./crypto.ts";
 import { CommandFailed } from "./errors.ts";
 import { gpuCompatibility } from "./gpuFrameExporter.ts";
@@ -309,7 +309,7 @@ const preparePictures = Effect.fnUntraced(function* (
 
           return fresh ? part.until - part.from : 0;
         }),
-      { concurrency: 2 },
+      { concurrency: limits.picture },
     );
 
     const encoded = results.reduce((n, r) => n + r, 0);

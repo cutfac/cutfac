@@ -356,8 +356,9 @@ intervals, which can be shorter than the segments the encoder needs.
 A shared queue orders requested ranges ahead of full exports. It favors the focus
 frame, raises a job's priority when a foreground request joins it and ages queued jobs to
 prevent starvation. Cancelling one consumer keeps a shared encode alive for the others.
-The last cancellation releases the work and scratch files. The process runs up to two
-picture encodes and one audio mix, with workspace file claims coordinating separate processes.
+The last cancellation releases the work and scratch files. The process runs two to six
+picture encodes and one or two audio mixes, depending on the available CPU count, with
+workspace file claims coordinating separate processes.
 Footage uses two to four filter threads per encode, depending on the available CPU count.
 
 Segment keys include layer values, source bytes, frame rate, dimensions, local timing, fades,
