@@ -1,5 +1,5 @@
 import { useMachine } from "@xstate/react";
-import { Option } from "effect";
+import { Equal, Option } from "effect";
 import {
   createContext,
   use,
@@ -11,6 +11,7 @@ import {
   type ReactNode,
 } from "react";
 
+import { selectionIds } from "../../lib/desktop-control-state.ts";
 import { useEditorSession, useSessionField } from "../../lib/editor-session.ts";
 import {
   keepPrompt,
@@ -64,6 +65,31 @@ export function StoryProvider({ children }: { children: ReactNode }) {
   const { selection, items, text, cuts } = state.context;
   const plan = page.kind === "board" ? page.plan : undefined;
   const asking = state.matches({ ready: "asking" });
+  const selecting = asking || state.matches({ ready: "marking" }) || state.matches("submitting");
+
+  useLayoutEffect(() => {
+    const shots = selection?.shotIds ?? selection?.selected.map((n) => plan?.shots[n - 1]?.id);
+
+    const cutIds = selecting
+      ? selectionIds([...(shots ?? []), ...cuts.map((cut) => cut.shotId)])
+      : undefined;
+
+    const itemIds = selecting ? selectionIds(items) : undefined;
+
+    const next =
+      cutIds || itemIds
+        ? { ...(cutIds && { cuts: cutIds }), ...(itemIds && { items: itemIds }) }
+        : undefined;
+
+    if (!Equal.equals(session.get("storySelection"), next)) session.set("storySelection", next);
+  }, [session, selecting, selection, plan, cuts, items]);
+
+  useLayoutEffect(
+    () => () => {
+      if (session.get("storySelection") !== undefined) session.set("storySelection", undefined);
+    },
+    [session],
+  );
 
   // updateShot writes the session draft before the provider renders the new plan.
   const resolve = useCallback(

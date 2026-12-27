@@ -9,7 +9,7 @@ import type { AppCommand, EditCommand, OnboardingStep } from "../web/src/desktop
 import { closeNotifications } from "./attention.ts";
 import { changingWorkspace } from "./boardDocument.ts";
 import { BOARD_URL, boardPage, itemPage, onboardingPage, originOf } from "./boardPages.ts";
-import { bringToFront, createBoardWindow, isAppUrl } from "./boardWindow.ts";
+import { bringToFront, createBoardWindow, isAppUrl, isBackgroundLaunch } from "./boardWindow.ts";
 import { handleDevTools } from "./devTools.ts";
 import { showStartFailure } from "./dialogs.ts";
 import { APP_COMMAND_CHANNEL, EDIT_COMMAND_CHANNEL, LICENSE_KEY_REQUEST_CHANNEL } from "./ipc.ts";
@@ -20,6 +20,10 @@ import { loadPage, loadWindowPlace, saveWorkspace } from "./settings.ts";
 import { WorkspaceServer } from "./workspaceServer.ts";
 
 export const devUrl = Option.map(devLaunch, ({ url }) => url);
+
+const backgroundLaunch = isBackgroundLaunch(process.argv);
+
+const inactive = Option.exists(devLaunch, ({ restart }) => restart) || backgroundLaunch;
 
 const preloadPath = fileURLToPath(new URL("./preload.cjs", import.meta.url));
 
@@ -47,7 +51,7 @@ const windowNow = Effect.gen(function* () {
   const created = createBoardWindow(yield* loadWindowPlace, {
     preload: preloadPath,
     boardArguments: devTools?.boardArguments,
-    inactive: Option.exists(devLaunch, ({ restart }) => restart),
+    inactive,
     guard: readNow(guardWindow),
   });
 
@@ -70,7 +74,14 @@ const show = Effect.fn("main.show")(function* (url: string, title: string) {
     try: () => window.loadURL(url),
     catch: (cause) =>
       new BoardNotShown({ message: `Could not load ${url}: ${describeError(cause)}` }),
-  }).pipe(Effect.tapError(() => Effect.sync(() => window.show())));
+  }).pipe(
+    Effect.tapError(() =>
+      Effect.sync(() => {
+        if (inactive) window.showInactive();
+        else window.show();
+      }),
+    ),
+  );
 
   window.webContents.navigationHistory.clear();
 });

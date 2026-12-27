@@ -1,9 +1,11 @@
 import { Match } from "effect";
 import { type CSSProperties, useEffect, useLayoutEffect, useState } from "react";
 
+import { ConnectionNotice } from "@/components/agent-connections";
 import { AnnouncementDialog } from "@/components/announcement-dialog";
 import { AppSidebar } from "@/components/app-sidebar";
 import { CommandPalette } from "@/components/command-palette";
+import { AgentPresence, DesktopSeek, useDesktopControl } from "@/components/desktop-control";
 import { DesktopLicense } from "@/components/desktop-license";
 import { ItemPointerProvider } from "@/components/item-pointer-provider";
 import { NewVideoLinks } from "@/components/new-video-links";
@@ -100,6 +102,7 @@ function Shell({ view, id }: { view: string; id: string | undefined }) {
     [sessions],
   );
   const editing = view === "item" && id ? id : undefined;
+  const seek = useDesktopControl(ws, sessions, editing);
   const [canvasSidebar, setCanvasSidebar] = useState<boolean>();
   const [sidebarOpen, setSidebarOpen] = useSidebarOpen();
   const [sidebarWidth, setSidebarWidth] = useSidebarWidth();
@@ -150,12 +153,14 @@ function Shell({ view, id }: { view: string; id: string | undefined }) {
       />
       <SidebarInset className="min-h-0 min-w-0 md:peer-data-[collapsible=offcanvas]:ml-1.5">
         <TitleBar
+          trailing={ws && desktop?.headless && <AgentPresence key={ws.root} root={ws.root} />}
           lead={
             editing !== undefined && ws ? (
               <EditorTabs key={ws.root} sessions={sessions} route={editing} />
             ) : undefined
           }
         >
+          {ws && desktop?.headless && <ConnectionNotice />}
           {Match.value(workspace.state).pipe(
             Match.tag("Failed", ({ error }) => (
               <div className="shrink-0 px-6 pb-2">
@@ -168,7 +173,9 @@ function Shell({ view, id }: { view: string; id: string | undefined }) {
             ws && (
               <EditorSessionScope key={`${ws.root}/${editing}`} id={editing} sessions={sessions}>
                 <CanvasSidebar value={setCanvasSidebar}>
-                  <ItemView id={editing} workspace={ws} />
+                  <DesktopSeek value={seek}>
+                    <ItemView id={editing} workspace={ws} />
+                  </DesktopSeek>
                 </CanvasSidebar>
               </EditorSessionScope>
             )
@@ -209,7 +216,7 @@ function useConnectAgents(root: string | undefined, skipped: boolean): void {
       return;
     }
 
-    if (setupDeferred(root)) return;
+    if (desktop.headless || setupDeferred(root)) return;
 
     void checkAgents().then(
       (statuses) => {

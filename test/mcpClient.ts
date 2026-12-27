@@ -4,6 +4,7 @@ import {
   type Cause,
   Deferred,
   Effect,
+  Fiber,
   FileSystem,
   HashMap,
   Option,
@@ -80,6 +81,7 @@ const teamSite = Effect.gen(function* () {
 });
 
 export interface McpOptions {
+  readonly workspace?: boolean;
   readonly agents?: FakeAgentDir["Service"];
   readonly env?: Readonly<Record<string, string>>;
   readonly args?: ReadonlyArray<string>;
@@ -107,7 +109,13 @@ export const mcpServer = Effect.fnUntraced(function* (root: string, options: Mcp
   const handle = yield* spawner.spawn(
     ChildProcess.make(
       process.execPath,
-      ["--no-env-file", CLI, "mcp", "--workspace", root, ...(options.args ?? [])],
+      [
+        "--no-env-file",
+        CLI,
+        "mcp",
+        ...(options.workspace === false ? [] : ["--workspace", root]),
+        ...(options.args ?? []),
+      ],
       {
         cwd: root,
         env: {
@@ -140,7 +148,12 @@ export const mcpServer = Effect.fnUntraced(function* (root: string, options: Mcp
     Effect.forkScoped,
   );
 
-  yield* handle.stderr.pipe(Stream.runDrain, Effect.orDie, Effect.forkScoped);
+  const stderr = yield* handle.stderr.pipe(
+    Stream.decodeText(),
+    Stream.mkString,
+    Effect.orDie,
+    Effect.forkScoped,
+  );
 
   const send = (message: {
     readonly id?: number;
@@ -190,11 +203,15 @@ export const mcpServer = Effect.fnUntraced(function* (root: string, options: Mcp
       clientInfo: { name: "test", version: "0" },
     },
     Schema.Struct({ protocolVersion: Schema.String }),
+  ).pipe(
+    Effect.raceFirst(
+      Effect.flatMap(Fiber.join(stderr), (message) => Effect.fail(new McpFailed({ message }))),
+    ),
   );
 
   yield* send({ method: "notifications/initialized" });
 
-  return { request, call, teamFeedback: team.received };
+  return { request, call, teamFeedback: team.received, disconnect: Queue.end(lines) };
 });
 
 export type McpServer = Effect.Success<ReturnType<typeof mcpServer>>;

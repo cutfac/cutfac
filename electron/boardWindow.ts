@@ -7,6 +7,7 @@ import {
   type WebContents,
 } from "electron";
 
+import { BACKGROUND_LAUNCH_FLAG } from "../src/desktopControlProtocol.ts";
 import { watchDownloadDocument } from "./boardDocument.ts";
 import { onboardingStep, originOf } from "./boardPages.ts";
 import { License } from "./license.ts";
@@ -18,6 +19,9 @@ import { appState, boardWindow, forkInMain, readNow, runNow } from "./runtime.ts
 import { saveOnboarding, savePage, saveWindowPlace } from "./settings.ts";
 import { SystemAccess } from "./systemAccess.ts";
 import { placeWindow, type WindowPlace } from "./windowPlace.ts";
+
+export const isBackgroundLaunch = (argv: readonly string[]) =>
+  argv.includes(BACKGROUND_LAUNCH_FLAG);
 
 export const isAppUrl = (url: string) => Option.contains(originOf(url), readNow(appState.origin));
 
@@ -117,10 +121,15 @@ export function createBoardWindow(
   const { webContents } = created;
 
   created.once("ready-to-show", () => {
-    if (placed?.maximized) created.maximize();
+    if (options.inactive) {
+      // Maximizing a hidden window can show it before showInactive gets a chance.
+      created.showInactive();
 
-    if (options.inactive) created.showInactive();
-    else created.show();
+      if (placed?.maximized) created.maximize();
+    } else {
+      if (placed?.maximized) created.maximize();
+      created.show();
+    }
   });
   created.on("focus", () => {
     forkInMain(Effect.flatMap(License, (license) => license.refresh));
@@ -142,7 +151,9 @@ export function createBoardWindow(
   created.on("page-title-updated", (event) => event.preventDefault());
 
   keepInsideApp(webContents, isAppUrl);
-  watchDownloadDocument(webContents, runNow);
+  watchDownloadDocument(webContents, (revoke) =>
+    runNow(Effect.andThen(Ref.set(appState.snapshot, Option.none()), revoke)),
+  );
   followPages(webContents);
   webContents.on("context-menu", (_event, params) =>
     showTextMenu(created, params, MESSAGES[readNow(appState.locale)]),

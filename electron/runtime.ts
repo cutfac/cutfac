@@ -9,6 +9,7 @@ import { LogDir, logToFile } from "../src/core/logFile.ts";
 import { errorReports } from "../src/errorReports.ts";
 import { AgentFixes } from "./agents.ts";
 import { AppState } from "./appState.ts";
+import { controlLayer } from "./controlHost.ts";
 import { devLaunchOf, type DevLaunch } from "./devEnv.ts";
 import { Downloads } from "./downloads.ts";
 import { FirstWorkspace } from "./firstWorkspace.ts";
@@ -87,6 +88,7 @@ const license = Layer.unwrap(
 const updates = Updates.layer(boardNotices(boardWindow));
 
 export const appServices = Layer.mergeAll(
+  controlLayer(() => app.getPath("userData")),
   Downloads.layer({
     downloads: () => app.getPath("downloads"),
     choose: (suggestion) => chooseDownload(boardWindow(), suggestion),

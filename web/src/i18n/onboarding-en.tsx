@@ -1,3 +1,5 @@
+import type { ReactNode } from "react";
+
 import type { AgentSetup } from "../desktop.ts";
 
 type FixState = Exclude<AgentSetup["state"], "ready">;
@@ -58,6 +60,45 @@ export const onboardingEn = {
       "Cutfac saves your sources without sending them to another agent. To read them now or import templates, choose a different agent for that task.",
     picked: "Using this one",
     next: "Next",
+  },
+  connections: {
+    title: "Use Cutfac from your agent's chat",
+    body: "Choose the agents that can use Cutfac tools in any folder. Unchecked agents stay off.",
+    loading: "Checking agent connections…",
+    checkFailed: "Could not check agent connections",
+    retry: "Try again",
+    connectOn: (agent: string) => `Let ${agent} use Cutfac in any folder`,
+    connected: "Connected",
+    off: "Off",
+    notConnected: "Not connected yet",
+    notDetected: "Not detected",
+    saving: "Saving connections…",
+    save: "Save connections",
+    saveFailed: "Could not save agent connections",
+    choicesSaved: "Connection choices saved.",
+    resultError: (agent: string, detail: string) => `${agent}: ${detail}`,
+    continueWithout: "Continue without connecting",
+    copyPrompt: "Copy prompt for your agent",
+    copyPromptFor: (agent: string) => `Copy prompt for ${agent}`,
+    promptCopied: (agent: string) => `Prompt for ${agent} copied. Paste it into ${agent}.`,
+    promptUnavailable: "Turn on a detected agent to copy a prompt.",
+    prompt: (args: { command: string; server: string; agent: string; label: string }) =>
+      [
+        `Connect Cutfac to ${args.label} only, so ${args.label} can use Cutfac's tools in any folder.`,
+        `1. In a terminal, run: ${args.command} --agent ${args.agent}`,
+        `2. Restart ${args.label}.`,
+        `3. Check that ${args.server} is listed in ${args.label}'s MCP servers.`,
+        "4. Call get_skill and workspace_overview first, then get_app_state.",
+        "Leave my other agent connections and permission settings unchanged.",
+      ].join("\n"),
+    notice: (agents: string, settings: ReactNode) => (
+      <>
+        Cutfac tools are connected for {agents}. Change this in {settings}.
+      </>
+    ),
+    settingsLink: "Settings > AI agents",
+    dismissNotice: "Dismiss",
+    dismissFailed: (detail: string) => `Could not dismiss the notice: ${detail}`,
   },
   access: {
     title: "Let your agent see and use your screen",

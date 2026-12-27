@@ -6,6 +6,7 @@ import { Cause, Console, Effect, FileSystem, Layer, Option, Path, Schema } from 
 import { Argument, CliError, Command, Flag } from "effect/cli";
 import { FetchHttpClient } from "effect/http";
 
+import { connectCommand } from "./connect.ts";
 import { AgentSetupJson } from "./core/agentReadiness.ts";
 import {
   type CliEntry,
@@ -18,20 +19,17 @@ import { agentSetup } from "./core/agentSetup.ts";
 import { resolveAntigravityServerName, withoutFeedback } from "./core/antigravity.ts";
 import { COMPILED } from "./core/build.ts";
 import { codexCleanup } from "./core/codexCleanup.ts";
-import { envVar } from "./core/env.ts";
-import { CommandFailed, describeError, InvalidRequest } from "./core/errors.ts";
+import { CommandFailed, describeError } from "./core/errors.ts";
 import { learn, learnInputOf } from "./core/learn.ts";
 import { logDir, logToFile } from "./core/logFile.ts";
-import { type RunToken, RunTokenJson } from "./core/runOwnership.ts";
 import { AGENTS } from "./core/schema.ts";
 import { syncSkill } from "./core/skill.ts";
 import { Workspace } from "./core/workspace.ts";
 import { CONFIG_FILE, initWorkspace } from "./core/workspaceRoot.ts";
 import { trustCreated } from "./core/workspaceTrust.ts";
 import { errorReports } from "./errorReports.ts";
-import { RenderStdio } from "./mcp/renderStdio.ts";
-import { McpRun } from "./mcp/runGuard.ts";
 import * as Mcp from "./mcp/server.ts";
+import { mcpCommand } from "./mcpCommand.ts";
 import { appData } from "./plan.ts";
 import { serverLayer } from "./server/app.ts";
 
@@ -262,54 +260,6 @@ const serve = Command.make(
   }),
 ).pipe(Command.withDescription("Serve the web board and local API"));
 
-const decodeRun = (value: Option.Option<string>) =>
-  Option.isNone(value)
-    ? Effect.succeed(Option.none<RunToken>())
-    : Schema.decodeEffect(RunTokenJson)(value.value).pipe(
-        Effect.mapError(() => new InvalidRequest({ message: "Invalid --run token" })),
-        Effect.asSome,
-      );
-
-const mcp = Command.make(
-  "mcp",
-  {
-    workspace: workspaceFlag,
-    run: Flag.String("run").pipe(
-      Flag.withDescription("Run token from the board's agent run"),
-      Flag.optional,
-    ),
-    noFeedback: Flag.Boolean("no-feedback").pipe(
-      Flag.withDescription(
-        "Omit send_feedback_to_cutfac when the client cannot enforce per-call consent",
-      ),
-      Flag.withDefault(false),
-    ),
-  },
-  ({ workspace, run, noFeedback }) =>
-    Effect.gen(function* () {
-      const token = yield* decodeRun(run);
-      const board = Option.contains(yield* envVar("CUTFAC_ACP_BOARD"), "1");
-
-      if (board && Option.isNone(token)) {
-        return yield* new InvalidRequest({
-          message: "Use the MCP server supplied by the board. A board launch requires --run.",
-        });
-      }
-
-      // stdout carries the protocol, so nothing here may print to it.
-      return yield* Layer.launch(
-        Mcp.makeMcpLayer({ feedback: !board && !noFeedback }).pipe(
-          Layer.provide([
-            Layer.merge(RenderStdio.layer, McpRun.layer(token)),
-            appData,
-            Workspace.layer(workspace),
-            processLog("mcp"),
-          ]),
-        ),
-      );
-    }),
-).pipe(Command.withDescription("Run the MCP server over stdio for connected agents"));
-
 const learnCommand = Command.make(
   "learn",
   {
@@ -468,7 +418,8 @@ const cutfac = Command.make("cutfac").pipe(
   Command.withSubcommands([
     init,
     serve,
-    mcp,
+    mcpCommand.pipe(Command.provide(processLog("mcp")), Command.provide(appData)),
+    connectCommand({ ...CLI, command: process.execPath }),
     learnCommand,
     agentSetupCommand,
     codexCleanupCommand,

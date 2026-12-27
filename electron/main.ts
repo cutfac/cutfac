@@ -1,7 +1,10 @@
-import { Effect, Fiber, Option, Queue, Ref } from "effect";
+import path from "node:path";
+
+import { Effect, Fiber, Option, Queue, Ref, Schema } from "effect";
 import { app, BrowserWindow, clipboard, dialog, Menu, nativeTheme, session } from "electron";
 
 import { describeError } from "../src/core/errors.ts";
+import { ControlState } from "../src/desktopControlProtocol.ts";
 import type { OnboardingStep } from "../web/src/desktop.ts";
 import { resolveLocale } from "../web/src/i18n/locale.ts";
 import { fromBoard, registerAppIpc } from "./appIpc.ts";
@@ -20,13 +23,28 @@ import {
 } from "./appWindow.ts";
 import { handleAttention } from "./attention.ts";
 import { registerBoardScheme, serveBoard, servePlayback } from "./boardProtocol.ts";
-import { bringToFront, isAppUrl, isFromApp, rememberPlace } from "./boardWindow.ts";
+import {
+  bringToFront,
+  isAppUrl,
+  isBackgroundLaunch,
+  isFromApp,
+  rememberPlace,
+} from "./boardWindow.ts";
+import { handleConnections, refreshConnections } from "./connectionHandlers.ts";
+import { acknowledgeShow, reportState, replayPresence } from "./controlHost.ts";
 import { deactivateThisMac } from "./deactivateMac.ts";
 import { DEV_APP } from "./devApp.ts";
+import { DEV_ENV, isolatedData } from "./devEnv.ts";
 import { showStartFailure } from "./dialogs.ts";
 import { handleDictation } from "./dictationHandlers.ts";
 import { isGpuWindow } from "./gpuRenderer.ts";
-import { QUITTING_CHANNEL } from "./ipc.ts";
+import {
+  CONTROL_DELIVERED_CHANNEL,
+  CONTROL_STATE_CHANNEL,
+  QUITTING_CHANNEL,
+  REQUEST_PRESENCE_CHANNEL,
+} from "./ipc.ts";
+import { listen } from "./ipcHandlers.ts";
 import { handleLinks } from "./links.ts";
 import { menuTemplate } from "./menu.ts";
 import { MESSAGES } from "./messages.ts";
@@ -53,9 +71,24 @@ const messages = () => MESSAGES[readNow(appState.locale)];
 // its own, so it runs beside the released app and the Dev Panel never resets the user's settings.
 app.setName(app.isPackaged ? "Cutfac" : DEV_APP.name);
 
+const devHome = app.isPackaged ? undefined : process.env[DEV_ENV.home];
+
+if (devHome !== undefined) {
+  if (!path.isAbsolute(devHome)) throw new Error(`${DEV_ENV.home} must be absolute`);
+  process.env["HOME"] = devHome;
+  app.setPath("home", devHome);
+  app.setPath("userData", isolatedData(devHome));
+  app.setPath("sessionData", isolatedData(devHome));
+  app.setPath("videos", path.join(devHome, "Movies"));
+  app.setPath("downloads", path.join(devHome, "Downloads"));
+  app.setAppLogsPath(path.join(devHome, "Library", "Logs", DEV_APP.name));
+}
+
 function start(): void {
   registerBoardScheme();
-  app.on("second-instance", bringToFront);
+  app.on("second-instance", (_event, argv) => {
+    if (!isBackgroundLaunch(argv)) bringToFront();
+  });
 
   // A quit under way ends the app itself, even when an update's installer closes the windows.
   app.on("window-all-closed", () => {
@@ -167,6 +200,25 @@ function start(): void {
   });
 
   registerAppIpc({ setMenu, requestLicenseKey });
+  handleConnections();
+  listen(
+    CONTROL_DELIVERED_CHANNEL,
+    fromBoard,
+    { schema: Schema.String.check(Schema.isUUID(4)), what: "show acknowledgement" },
+    (token, event) => acknowledgeShow(event.senderFrame, token),
+  );
+  listen(
+    CONTROL_STATE_CHANNEL,
+    fromBoard,
+    { schema: ControlState, what: "board state" },
+    (state, event) => reportState(event.senderFrame, state),
+  );
+  listen(
+    REQUEST_PRESENCE_CHANNEL,
+    fromBoard,
+    { schema: Schema.Undefined, what: "input" },
+    () => replayPresence,
+  );
   handleUpdates({ quit, locale: () => readNow(appState.locale) });
   handleDictation(fromBoard);
   handleAttention({
@@ -229,7 +281,13 @@ const boot = Effect.fn("main.boot")(function* (setMenu: Effect.Effect<void, neve
 
   const saved = yield* loadWorkspace;
 
-  if (Option.isSome(saved) && (yield* activate(saved.value))) return;
+  if (Option.isSome(saved)) {
+    const [, opened] = yield* Effect.all([refreshConnections, activate(saved.value)], {
+      concurrency: 2,
+    });
+
+    if (opened) return;
+  }
 
   if (yield* Ref.get(appState.quitting)) return;
 

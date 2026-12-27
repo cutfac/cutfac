@@ -1,5 +1,5 @@
 import { Option } from "effect";
-import { useSyncExternalStore } from "react";
+import { use, useEffect, useSyncExternalStore } from "react";
 
 import { secondsAt, totalFrames, type LiveComposition } from "../../../../src/core/composition.ts";
 import { mediaStamp } from "../../../../src/core/videoPreviewSchema.ts";
@@ -10,12 +10,15 @@ import { filmStore } from "../../lib/film-store.ts";
 import type { Player } from "../../lib/player.ts";
 import { useSyncPlayingCut } from "../../lib/playing-cut.ts";
 import { renderedName, shellRender } from "../../lib/render.ts";
+import { routeOf } from "../../lib/route.ts";
 import type { LiveRun } from "../../lib/run.ts";
 import type { Target } from "../../lib/target.ts";
 import { useVideoPreview } from "../../lib/video-preview.ts";
+import { DesktopSeek } from "../desktop-control.tsx";
 import { useComposition } from "./composition.tsx";
 import { useVersionPreview } from "./history.tsx";
 import { mediaUrl, shownMedia } from "./item-media.tsx";
+import { openOn } from "./open-editor.ts";
 import { useItemRender } from "./render-card.tsx";
 import { aspectRatio } from "./stage.tsx";
 import { useClipEditing } from "./use-clip-editing.ts";
@@ -148,6 +151,49 @@ export function useEditorPlayback(
 
   const video = media?.kind === "video";
   const videoSrc = !live && video && item ? playbackUrl(versionView.src(item, media)) : undefined;
+
+  const seek = use(DesktopSeek);
+  const restoring = session.waiting();
+
+  const firstVideo =
+    seek && !video ? files.find((entry) => entry.kind === "video")?.name : undefined;
+
+  useEffect(() => {
+    if (
+      !seek ||
+      restoring ||
+      seek.id !== id ||
+      !item ||
+      (source === undefined && !composition.error)
+    )
+      return;
+    const [view, route] = routeOf(location.hash);
+
+    if (view !== "item" || route !== id) return;
+
+    if (video) {
+      if (!openOn(session)) session.set("storyPick", null);
+      player.showAt(seek.time);
+    } else if (firstVideo && media) {
+      session.set("previewId", undefined);
+      session.set("media", firstVideo);
+
+      return;
+    } else if (!media && firstVideo) return;
+    seek.done();
+  }, [
+    seek,
+    restoring,
+    id,
+    item,
+    source,
+    composition.error,
+    video,
+    firstVideo,
+    media,
+    session,
+    player,
+  ]);
 
   const scene = live?.film.scenes.length === 1 ? live.film.scenes[0] : undefined;
 

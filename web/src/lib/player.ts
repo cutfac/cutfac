@@ -40,14 +40,11 @@ export class Player {
   #origin = 0;
   #period = 0;
   #resume: Resume | undefined;
-  /** A time to jump to once the next file loads, for a jump that also switches the file. */
   #cue: number | undefined;
   #cueSrc: string | undefined;
-  /** Whether to play the next file once it loads, as a finished render's does. */
   #playOnLoad = false;
   /** Whether the last preview to detach was a composition, so a remount keeps its play state. */
   #compositionDetached = false;
-  /** Kept here so a muted editor stays muted when an agent's render swaps the file. */
   #muted = false;
   readonly #listeners = new Set<() => void>();
 
@@ -84,7 +81,6 @@ export class Player {
     return this.#cue ?? this.#state.time;
   }
 
-  /** Ref callback for the `<video>`; returns the cleanup React runs when it unmounts. */
   attach = (video: HTMLVideoElement | null, display?: ScrubDisplay) => {
     if (video === null) return undefined;
 
@@ -385,8 +381,16 @@ export class Player {
     this.#playOnLoad = play;
   }
 
-  /** Play from `time` now if the requested source has loaded, or once it does. */
   playFrom(time: number, expectedSrc?: string) {
+    this.#jump(time, true, expectedSrc);
+  }
+
+  showAt(time: number) {
+    this.pause();
+    this.#jump(time, false);
+  }
+
+  #jump(time: number, play: boolean, expectedSrc?: string) {
     const video = this.#video;
 
     const ready =
@@ -398,13 +402,13 @@ export class Player {
           (video.readyState >= HTMLMediaElement.HAVE_METADATA ||
             this.#state.settledSrc === expectedSrc);
 
-    if (!ready) return this.seekOnLoad(time, true, expectedSrc);
+    if (!ready) return this.seekOnLoad(time, play, expectedSrc);
     this.#clearCue();
     this.seek(time);
-    this.play();
+
+    if (play) this.play();
   }
 
-  /** Pause and nudge the playhead, for stepping to the exact moment. */
   step(seconds: number) {
     this.pause();
     this.seek(this.#state.time + seconds);

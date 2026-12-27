@@ -58,6 +58,45 @@ export const onboardingKo: OnboardingMessages = {
     picked: "이걸로 쓸게요",
     next: "다음",
   },
+  connections: {
+    title: "에이전트 채팅에서 컷팩 쓰기",
+    body: "어느 폴더에서든 컷팩 도구를 쓸 에이전트를 골라 주세요. 선택을 끄면 연결도 꺼져요.",
+    loading: "에이전트 연결을 확인하는 중…",
+    checkFailed: "에이전트 연결을 확인하지 못했어요",
+    retry: "다시 시도",
+    connectOn: (agent) => `${agent}에서 어느 폴더든 컷팩 쓰기`,
+    connected: "연결됨",
+    off: "꺼짐",
+    notConnected: "아직 연결되지 않음",
+    notDetected: "감지되지 않음",
+    saving: "연결을 저장하는 중…",
+    save: "연결 저장",
+    saveFailed: "에이전트 연결을 저장하지 못했어요",
+    choicesSaved: "연결 선택을 저장했어요.",
+    resultError: (agent, detail) => `${agent}: ${detail}`,
+    continueWithout: "연결 없이 계속",
+    copyPrompt: "에이전트용 프롬프트 복사",
+    copyPromptFor: (agent) => `${agent}용 프롬프트 복사`,
+    promptCopied: (agent) => `${agent}용 프롬프트를 복사했어요. ${agent}에 붙여 넣어 주세요.`,
+    promptUnavailable: "감지된 에이전트를 켜면 프롬프트를 복사할 수 있어요.",
+    prompt: (args) =>
+      [
+        `${args.label}에서만 컷팩을 연결해 주세요. 어느 폴더에서든 ${args.label}가 컷팩의 MCP 도구를 쓸 수 있게 하려는 거예요.`,
+        `1. 터미널에서 실행: ${args.command} --agent ${args.agent}`,
+        `2. ${args.label}를 다시 시작해 주세요.`,
+        `3. ${args.label}의 MCP 서버 목록에 ${args.server}가 있는지 확인해 주세요.`,
+        "4. get_skill과 workspace_overview를 먼저 호출한 뒤 get_app_state를 호출해 주세요.",
+        "다른 에이전트의 연결과 권한 설정은 바꾸지 마세요.",
+      ].join("\n"),
+    notice: (agents, settings) => (
+      <>
+        {agents}에서 컷팩 도구를 쓸 수 있게 연결됐어요. 바꾸려면 {settings}에서 바꿔 주세요.
+      </>
+    ),
+    settingsLink: "설정 > AI 에이전트",
+    dismissNotice: "알림 닫기",
+    dismissFailed: (detail) => `알림을 닫지 못했어요: ${detail}`,
+  },
   access: {
     title: "에이전트가 화면을 보고 쓸 수 있게 해 주세요",
     body: "영상에 쓸 화면을 녹화하고, 부탁하면 앱을 직접 써요.",

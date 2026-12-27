@@ -102,7 +102,7 @@ export function OnboardingFrame({
         <div
           key={step}
           className={cn(
-            "mx-auto my-auto flex w-full animate-in flex-col gap-8 py-10 duration-300 fade-in slide-in-from-bottom-2",
+            "mx-auto my-auto flex w-full shrink-0 animate-in flex-col gap-8 py-10 duration-300 fade-in slide-in-from-bottom-2",
             wide ? "max-w-lg" : "max-w-md",
           )}
         >

@@ -11,6 +11,7 @@ import { Effect, Fiber, FileSystem, Option, Schedule } from "effect";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import { run } from "../src/core/process.ts";
+import { DEV_ENV } from "./devEnv.ts";
 
 const PID_WAIT = "15 seconds";
 
@@ -71,7 +72,7 @@ const spawnApp = Effect.fnUntraced(function* ({ executable, root, args, env }: L
     ChildProcess.make(executable, [root, ...args], {
       cwd: root,
       env,
-      extendEnv: true,
+      extendEnv: env[DEV_ENV.home] === undefined,
       ...inherited,
     }),
   );
@@ -115,7 +116,7 @@ const openApp = Effect.fnUntraced(function* (
         root,
         ...args,
       ],
-      inherited,
+      env[DEV_ENV.home] === undefined ? inherited : { ...inherited, env, extendEnv: false },
     ),
   );
 

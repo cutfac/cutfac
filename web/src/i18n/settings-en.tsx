@@ -12,9 +12,11 @@ export const settingsEn = {
       antigravity: "Antigravity",
       queue: "Copy-paste queue",
     } satisfies Record<AgentChoice, string>,
-    connectTitle: "Your agents",
+    connectTitle: "AI agents",
     connectBody:
       "Work you start from the board runs your agent with Cutfac's tools, connected or not. Connect it to use Cutfac from your agent's own chat too.",
+    connectBodyHeadless:
+      "Choose the agents that can use Cutfac from their own chat in any folder. Changes apply right away; restart a running agent to use them there.",
     agentsError: "Could not check for installed agents",
     followUp: {
       title: "Chat",
@@ -49,6 +51,13 @@ export const settingsEn = {
     connecting: "Connecting…",
     connect: "Connect",
     notInstalled: "Not installed",
+    connectionDetected: "Detected on this Mac, not connected yet.",
+    connectionConnected: "Connected. This agent can use Cutfac in any folder.",
+    connectionOff: "Off. Cutfac won't reconnect it automatically.",
+    connectionNotDetected: "Not detected on this Mac.",
+    connectionToggle: (agent: string) => `Let ${agent} use Cutfac from its own chat`,
+    connectionError: (agent: string, detail: string) =>
+      `Could not change ${agent}'s connection: ${detail}`,
     agentOutdated: (agent: string, version: string, minimum: string) =>
       `You have ${agent} ${version}. Cutfac supports ${minimum} or later.`,
     agentUpdateAvailable: (agent: string, version: string, latest: string) =>

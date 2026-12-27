@@ -3,26 +3,32 @@ import { McpProtocol, McpServer, Toolkit } from "effect/ai";
 
 import { version } from "../../package.json" with { type: "json" };
 import { SERVER_NAME } from "../core/agents.ts";
+import { AppToolkit, appHandlers } from "./app.ts";
 import { BriefToolkit, briefHandlers } from "./brief.ts";
 import { ComposeMemory } from "./composeMemory.ts";
 import { EditsToolkit, editsHandlers } from "./edits.ts";
 import { FeedbackPrompt, FeedbackToolkit, feedbackHandlers } from "./feedback.ts";
 import { FormatsToolkit, formatsHandlers } from "./formats.ts";
+import { HistoryToolkit, historyHandlers } from "./history.ts";
 import { ItemsToolkit, itemsHandlers } from "./items.ts";
 import { LearnToolkit, learnHandlers } from "./learn.ts";
+import { MediaImportToolkit, mediaImportHandlers } from "./mediaImport.ts";
 import { OverviewToolkit, overviewHandlers } from "./overview.ts";
+import { PlanningToolkit, planningHandlers } from "./planning.ts";
 import { RenderToolkit, renderHandlers } from "./render.ts";
 import { ReviewToolkit, reviewHandlers } from "./review.ts";
 import { SkillSync, SkillToolkit, skillHandlers } from "./skill.ts";
 import { StyleCheckToolkit, styleCheckHandlers } from "./styleCheck.ts";
+import { VariantsToolkit, variantsHandlers } from "./variants.ts";
 
 export const MCP_VERSION = version;
 
 const INSTRUCTIONS =
-  "Cutfac workspace tools. Start with workspace_overview and act on its notices first. Items, learned sources, and formats are folders on disk; " +
-  "keep source material in the item's references/ folder. Use add_video_reference to download a linked video. Downloads, questions and analysis alone leave the current cut untouched. " +
+  "Call get_skill and workspace_overview first and act on notices. When available, get_app_state gives desktop focus, playhead (seconds) and selection (time range, cuts, canvas items). Use show to point at an item. For setup use the connection prompt in Settings > AI agents, restart the agent and verify Cutfac is listed. " +
+  "Use import_local_media for existing local regular files (media or references), add_video_reference for linked videos. Downloads, questions and analysis alone leave the cut untouched. " +
+  "Read planning and storyboard books with get_planning. Use its owner and revision in ifMatch for update_planning and create_film_row. " +
   "Planning requests can start without a brief or topic. Return ideas, an outline, concepts, selected changes or alternatives in resolve_feedback.planning and leave media alone. For production from a plan, pass feedbackId alongside film to compose and preserve shot IDs as scene IDs where possible. " +
-  "Use compose for editable films. After command or patch use updated.revision. Save each take with save_variant before editing again; it defaults to your last compose revision. Compare matching clips. After a pick, restore or conflict, reread compose. To keep part of a take, recompose that range. " +
+  "Use compose for editable films. After command or patch use updated.revision. Save each take with save_variant before editing again; it defaults to your last compose revision. Compare matching clips. Use pick_variant for a whole take, preview_variant_merge then merge_variant for part, restore_edit to roll back. Use undo_item or redo_item for history only when no board run is active. Reread compose after decisions or conflicts. " +
   "Use render on the exact live revision, including GPU films via Cutfac Desktop on macOS. desktopRender means an authorized connection for the item, not guaranteed hardware support. Review with render({id,composition:revision,range:{from:n,until:n+1}}) for a frame or extend until for a clip. Pass output to review_media as file with clip-relative seconds. No verify_item for ranges. " +
   "Only for a requested final MP4 call render({id,composition:revision,publish:true}), never with range. For template outputs use render and [9x16]-style filename prefixes in the item's absDir. While running repeat render({id}). After successful delivery check_style_frames for approved artwork, then verify_item and review_media before resolving. Report blockers, not completion. " +
   "Read brief.md and about.md (their paths are in workspace_overview) before writing copy; when the user changes what the videos are for or where they go, save it with update_brief. Resolve each open feedback entry after addressing it. " +
@@ -38,6 +44,10 @@ const CutfacBoardToolkit = Toolkit.merge(
   ItemsToolkit,
   ReviewToolkit,
   EditsToolkit,
+  VariantsToolkit,
+  PlanningToolkit,
+  HistoryToolkit,
+  MediaImportToolkit,
   FormatsToolkit,
   SkillToolkit,
   BriefToolkit,
@@ -51,7 +61,9 @@ export const CutfacToolkit = Toolkit.merge(CutfacBoardToolkit, FeedbackToolkit);
  * The workspace tools over stdio. Stdout carries the protocol, so logs go to stderr.
  * Needs the workspace, Stdio, and the platform services the core uses.
  */
-export const makeMcpLayer = (options: { readonly feedback?: boolean } = {}) => {
+export const makeMcpLayer = (
+  options: { readonly feedback?: boolean; readonly external?: boolean } = {},
+) => {
   const tools =
     options.feedback === false
       ? McpServer.toolkit(CutfacBoardToolkit)
@@ -59,7 +71,12 @@ export const makeMcpLayer = (options: { readonly feedback?: boolean } = {}) => {
           Layer.provide(feedbackHandlers),
         );
 
-  return tools.pipe(
+  const enabled =
+    options.external === true
+      ? Layer.merge(tools, McpServer.toolkit(AppToolkit).pipe(Layer.provide(appHandlers)))
+      : tools;
+
+  return enabled.pipe(
     Layer.provide(
       Layer.mergeAll(
         overviewHandlers,
@@ -67,6 +84,10 @@ export const makeMcpLayer = (options: { readonly feedback?: boolean } = {}) => {
         itemsHandlers,
         reviewHandlers,
         editsHandlers,
+        variantsHandlers,
+        planningHandlers,
+        historyHandlers,
+        mediaImportHandlers,
         formatsHandlers,
         skillHandlers,
         briefHandlers,

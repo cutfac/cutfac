@@ -13,6 +13,9 @@ export interface SessionFields {
   storyPromptDrafts: ReadonlyMap<string, ReadonlyMap<string, string>>;
   draftTokens: ReadonlyMap<string, string | null>;
   storyPick: StoryPick | null | undefined;
+  readonly storySelection?:
+    | { readonly cuts?: readonly string[]; readonly items?: readonly string[] }
+    | undefined;
   canvasJump: string | undefined;
   storyJump: { version: string; target: StoryTarget; preserveFraming?: boolean } | undefined;
   storyDrafts: ReadonlyMap<string, Concept>;

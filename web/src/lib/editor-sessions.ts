@@ -6,6 +6,7 @@ import { EditorSession } from "./editor-session.ts";
 import {
   hasDraft,
   promptOverflow,
+  readRecentTabs,
   readSessions,
   readTabRoutes,
   readTabs,
@@ -38,6 +39,7 @@ export class EditorSessions {
   #trimOwed = false;
   #active: string | undefined;
   #tabs: OpenTabs = NO_TABS;
+  #recent: readonly string[];
   readonly #views = new Map<string, EditorSnapshot>();
   #queued = false;
 
@@ -54,6 +56,7 @@ export class EditorSessions {
     this.#trimPrompts();
     this.#drafts = new Set([...this.#views.values()].flatMap((v) => (hasDraft(v) ? [v.id] : [])));
     this.#tabs = restoreTabs(readTabs(workspace, saved), readTabRoutes(workspace, saved));
+    this.#recent = this.#ordered(readRecentTabs(workspace, saved));
   }
 
   #persist() {
@@ -62,9 +65,13 @@ export class EditorSessions {
     queueMicrotask(() => {
       this.#queued = false;
       this.write?.(
-        writeSessions(this.workspace, [...this.#views.values()], this.#tabs.ids, [
-          ...this.#tabs.routes,
-        ]),
+        writeSessions(
+          this.workspace,
+          [...this.#views.values()],
+          this.#tabs.ids,
+          [...this.#tabs.routes],
+          this.#recent,
+        ),
       );
     });
   }
@@ -164,8 +171,16 @@ export class EditorSessions {
     }
   }
 
-  #setTabs(tabs: OpenTabs) {
+  #ordered(previous: readonly string[]) {
+    const open = new Set(this.#tabs.ids);
+
+    return [...previous.filter((id) => open.delete(id)), ...open];
+  }
+
+  #setTabs(tabs: OpenTabs, focused?: string) {
     this.#tabs = tabs;
+    // The tab eviction clock also advances on background opens, which aren't focus changes.
+    this.#recent = this.#ordered(focused ? [focused, ...this.#recent] : this.#recent);
     this.#persist();
 
     for (const listener of this.#listeners) listener();
@@ -178,6 +193,7 @@ export class EditorSessions {
   };
   drafts = () => this.#drafts;
   tabs = () => this.#tabs;
+  recentTabs = () => this.#recent;
 
   markBusy(ids: ReadonlySet<string>) {
     if (Option.isSome(this.#busy)) {
@@ -217,7 +233,7 @@ export class EditorSessions {
     const evicted = this.#tabs.ids.filter((id) => !next.ids.includes(id));
 
     for (const id of evicted) this.#leave(id);
-    this.#setTabs(next);
+    this.#setTabs(next, this.#active);
   }
 
   /** Opens a video as a tab without going to it, as a modified click on a link does in a browser. */
@@ -256,6 +272,10 @@ export class EditorSessions {
   invalidate = (affects: (id: string) => boolean = () => true) => {
     for (const [id, session] of this.#items) if (affects(id)) session.clearView();
   };
+
+  peek(id: string): EditorSession | undefined {
+    return this.#items.get(id);
+  }
 
   open(id: string) {
     const existing = this.#items.get(id);

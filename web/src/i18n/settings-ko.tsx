@@ -12,9 +12,11 @@ export const settingsKo: SettingsMessages = {
       antigravity: "Antigravity",
       queue: "복사해서 붙여넣기",
     },
-    connectTitle: "에이전트",
+    connectTitle: "AI 에이전트",
     connectBody:
       "보드에서 시작한 작업은 연결하지 않아도 컷팩의 도구로 에이전트를 실행해요. 연결하면 에이전트 자체 채팅에서도 컷팩을 쓸 수 있어요.",
+    connectBodyHeadless:
+      "어느 폴더에서든 자기 채팅에서 컷팩을 쓸 에이전트를 골라 주세요. 바꾸면 바로 적용되고, 실행 중인 에이전트는 다시 시작해야 써요.",
     agentsError: "설치된 에이전트를 확인하지 못했어요",
     followUp: {
       title: "채팅",
@@ -50,6 +52,12 @@ export const settingsKo: SettingsMessages = {
     connecting: "연결하는 중…",
     connect: "연결",
     notInstalled: "설치 안 됨",
+    connectionDetected: "이 Mac에서 찾았지만 아직 연결되지 않았어요.",
+    connectionConnected: "연결됐어요. 이제 어느 폴더에서든 이 에이전트로 컷팩을 쓸 수 있어요.",
+    connectionOff: "꺼짐. 컷팩이 자동으로 다시 연결하지 않아요.",
+    connectionNotDetected: "이 Mac에서 찾지 못했어요.",
+    connectionToggle: (agent) => `${agent}에서 컷팩 쓰기`,
+    connectionError: (agent, detail) => `${agent} 연결을 바꾸지 못했어요: ${detail}`,
     agentOutdated: (agent, version, minimum) =>
       `${agent} ${version} 사용 중 · 컷팩은 ${minimum} 이상을 지원해요.`,
     agentUpdateAvailable: (agent, version, latest) =>

@@ -26,7 +26,7 @@ import { FetchHttpClient, HttpClient } from "effect/http";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import { DEV_APP, devElectron } from "./devApp.ts";
-import { DEV_ENV } from "./devEnv.ts";
+import { DEV_ENV, isolatedData, isolatedEnv } from "./devEnv.ts";
 import { type AppProcess, launchApp } from "./devLaunch.ts";
 import { bindPort, freePort } from "./ports.ts";
 import { scriptLog } from "./script.ts";
@@ -84,14 +84,36 @@ const program = Effect.gen(function* () {
 
   const cdpPort = yield* bindPort(9222).pipe(Effect.catch(() => freePort(Option.none())));
 
-  const appEnv = { [DEV_ENV.serverPort]: String(serverPort), [DEV_ENV.url]: devUrl };
+  const home = yield* Config.option(Config.String(DEV_ENV.home));
+
+  if (Option.isSome(home)) {
+    if (!path.isAbsolute(home.value)) {
+      yield* log(`${DEV_ENV.home} must be an absolute directory.`);
+
+      return 1;
+    }
+
+    for (const dir of [
+      isolatedData(home.value),
+      path.join(home.value, "Movies"),
+      path.join(home.value, "Downloads"),
+    ]) {
+      yield* fs.makeDirectory(dir, { recursive: true, mode: 0o700 });
+    }
+  }
+
+  const appEnv = {
+    [DEV_ENV.serverPort]: String(serverPort),
+    [DEV_ENV.url]: devUrl,
+    ...(Option.isSome(home) && isolatedEnv(home.value, yield* Config.NonEmptyString("PATH"))),
+  };
 
   const spawnLogged = (command: string, args: ReadonlyArray<string>) =>
     spawner.spawn(
       ChildProcess.make(command, args, {
         cwd: root,
         env: appEnv,
-        extendEnv: true,
+        extendEnv: Option.isNone(home),
         stdin: "ignore",
         stdout: "inherit",
         stderr: "inherit",
@@ -156,7 +178,10 @@ const program = Effect.gen(function* () {
       const app = yield* launchApp({
         executable: yield* Fiber.join(executable),
         root,
-        args: [`--remote-debugging-port=${cdpPort}`],
+        args: [
+          `--remote-debugging-port=${cdpPort}`,
+          ...(Option.isSome(home) ? [`--user-data-dir=${isolatedData(home.value)}`] : []),
+        ],
         env: again ? { ...appEnv, [DEV_ENV.restart]: "1" } : appEnv,
         background: again,
       }).pipe(Scope.provide(scope));

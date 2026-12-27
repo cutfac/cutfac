@@ -1,3 +1,21 @@
+export const CONNECTIONS_CHANNEL = "cutfac:connections";
+
+export const SET_CONNECTION_CHANNEL = "cutfac:set-connection";
+
+export const CHOOSE_CONNECTIONS_CHANNEL = "cutfac:choose-connections";
+
+export const DISMISS_NOTICE_CHANNEL = "cutfac:dismiss-notice";
+
+export const CONTROL_STATE_CHANNEL = "cutfac:control-state";
+
+export const CONTROL_SHOW_CHANNEL = "cutfac:control-show";
+
+export const CONTROL_DELIVERED_CHANNEL = "cutfac:control-delivered";
+
+export const CONTROL_PRESENCE_CHANNEL = "cutfac:control-presence";
+
+export const REQUEST_PRESENCE_CHANNEL = "cutfac:request-presence";
+
 export const LOAD_EDITORS_CHANNEL = "cutfac:load-editors";
 
 export const SAVE_EDITORS_CHANNEL = "cutfac:save-editors";

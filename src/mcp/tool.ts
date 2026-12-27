@@ -24,6 +24,7 @@ import { answeredWithError } from "../core/logFile.ts";
 import type { Workspace } from "../core/workspace.ts";
 import { FreeLimitReached } from "../plan.ts";
 import { type McpRun, guardRun } from "./runGuard.ts";
+import { McpSession } from "./session.ts";
 
 export const describe = (description: string) => ({ description });
 
@@ -115,14 +116,25 @@ type ToolServices =
 /** Runs a core operation as a tool's result, with the services captured when the server starts. */
 export const toolRunner = Effect.gen(function* () {
   const services = yield* Effect.context<ToolServices>();
+  const session = yield* McpSession;
+
+  const call = <A, E extends { readonly message: string }>(
+    effect: Effect.Effect<A, E, ToolServices>,
+  ) =>
+    Effect.acquireUseRelease(
+      session.begin,
+      () => Effect.provideContext(effect, services),
+      () => session.end,
+    ).pipe(logFailure);
 
   const run = <A, E extends { readonly message: string }>(
     effect: Effect.Effect<A, E, ToolServices>,
-  ) => Effect.provideContext(effect, services).pipe(logFailure);
+  ) => call(Effect.andThen(session.check, effect));
 
   return Object.assign(run, {
+    app: call,
     write: <A, E extends { readonly message: string }>(effect: Effect.Effect<A, E, ToolServices>) =>
-      Effect.provideContext(Effect.andThen(guardRun(), effect), services).pipe(logFailure),
+      run(Effect.andThen(guardRun(), effect)),
   });
 });
 

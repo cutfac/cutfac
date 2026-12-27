@@ -1,10 +1,9 @@
 import { Option } from "effect";
-import { ArrowRightIcon, CheckIcon, CopyIcon, RotateCwIcon } from "lucide-react";
+import { ArrowRightIcon, CheckIcon, RotateCwIcon } from "lucide-react";
 import { type ReactNode, useEffect, useEffectEvent, useRef, useState } from "react";
 
 import { AgentLogo } from "@/components/agent-logo";
 import { ErrorAlert } from "@/components/page";
-import { SelectionArea } from "@/components/selection-area";
 import { Button } from "@/components/ui/button";
 import {
   Item,
@@ -21,9 +20,10 @@ import { cn } from "@/lib/utils";
 import type { AgentName } from "../../api.ts";
 import type { AgentSetup, CutfacOnboarding } from "../../desktop.ts";
 import { useMessages } from "../../i18n/index.ts";
-import { copyText } from "../../lib/clipboard.ts";
 import { errorText } from "../../lib/notify.ts";
 import { pickAgent, pickedAgent, workingAgent } from "../../lib/onboarding.ts";
+import { ConnectionChoices, useAgentConnections } from "./connection-choices.tsx";
+import { FixFailed } from "./fix-failed.tsx";
 import { StepActions, StepHeader } from "./frame.tsx";
 
 /** A fix in flight shows the last line it printed; one that failed, the command to run instead. */
@@ -66,6 +66,7 @@ export function AgentStep({
 }) {
   const tr = useMessages();
   const t = tr.onboarding.agent;
+  const c = tr.onboarding.connections;
   const [setups, setSetups] = useState<ReadonlyArray<AgentSetup>>();
   const [error, setError] = useState<string>();
   const [runs, setRuns] = useState<Runs>({});
@@ -78,11 +79,44 @@ export function AgentStep({
   const working = workingAgent(readyAgents, picked);
   const unavailable = Option.contains(picked, "antigravity") && Option.isNone(working);
   const choosing = readyAgents.length > 1 || unavailable;
+  const connections = useAgentConnections(Option.getOrUndefined(working));
+  const hasChoices = connections.hasBridge && connections.rows.length > 0;
+  const needsConnectionSave = hasChoices && (!connections.saved || connections.savedWithErrors);
+  const fixing = Object.values(runs).some((run) => run.status === "running");
+
+  const disabled = needsConnectionSave
+    ? connections.saving || connections.loading || !connections.ready
+    : fixing ||
+      connections.saving ||
+      (connections.hasBridge && (connections.loading || !connections.ready));
+
+  const connectionProblem =
+    connections.hasBridge &&
+    (connections.loadError !== undefined ||
+      connections.saveError !== undefined ||
+      connections.savedWithErrors);
 
   function proceed() {
     if (Option.contains(working, "antigravity")) pickAgent("antigravity");
     onDone(Option.getOrUndefined(working));
   }
+
+  const later = () => onDone(restoreDraft && unavailable ? "antigravity" : undefined);
+
+  const primaryLabel = connections.saving
+    ? c.saving
+    : hasChoices && (connections.saveError !== undefined || connections.savedWithErrors)
+      ? c.retry
+      : hasChoices && !connections.saved
+        ? c.save
+        : t.next;
+
+  const next = () => {
+    if (disabled) return;
+
+    if (needsConnectionSave) void connections.save();
+    else proceed();
+  };
 
   const pick = (agent: AgentName) => {
     pickAgent(agent);
@@ -92,7 +126,7 @@ export function AgentStep({
   const checks = useRef(0);
 
   /** Finds the agents again. A check that ends after a later one began is dropped. */
-  const check = () => {
+  const checkAgents = () => {
     const seq = ++checks.current;
 
     const initial = restoreDraft && setups === undefined ? onboarding.draft() : undefined;
@@ -112,16 +146,22 @@ export function AgentStep({
     );
   };
 
+  const refresh = () => {
+    connections.refresh();
+
+    return checkAgents();
+  };
+
   // Back from a terminal or the browser, the user may have signed in or installed one.
-  const recheck = useEffectEvent(check);
+  const recheck = useEffectEvent(refresh);
 
   useEffect(() => {
     const onFocus = () => recheck();
 
     recheck();
-    addEventListener("focus", onFocus);
+    window.addEventListener("focus", onFocus);
 
-    return () => removeEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
   }, []);
 
   useEffect(
@@ -145,13 +185,13 @@ export function AgentStep({
       (result) => {
         if (!result.ok) {
           failed(result.command);
-          void check();
+          void refresh();
 
           return;
         }
 
         // Shown running until the check finds it fixed, so its old state doesn't flash between.
-        void check().then(() =>
+        void refresh().then(() =>
           setRuns((current) => {
             const { [setup.agent]: _finished, ...rest } = current;
 
@@ -161,7 +201,7 @@ export function AgentStep({
       },
       () => {
         failed(setup.fix ?? "");
-        void check();
+        void refresh();
       },
     );
   };
@@ -175,7 +215,7 @@ export function AgentStep({
         <div className="flex flex-col gap-3">
           <ErrorAlert title={t.checkFailed} message={error} />
           <div>
-            <Button variant="outline" onClick={check}>
+            <Button variant="outline" onClick={checkAgents}>
               <RotateCwIcon data-icon="inline-start" />
               {t.tryAgain}
             </Button>
@@ -206,7 +246,7 @@ export function AgentStep({
               run={runs[setup.agent]}
               primary={setup.agent === primary}
               onFix={() => fix(setup)}
-              onCheck={check}
+              onCheck={checkAgents}
               choice={
                 choosing && setup.state === "ready"
                   ? {
@@ -219,6 +259,7 @@ export function AgentStep({
           ))}
         </ItemGroup>
       )}
+      <ConnectionChoices connections={connections} />
       {setups === undefined ? null : unavailable ? (
         <p className="text-xs/relaxed text-muted-foreground">{t.unavailable}</p>
       ) : choosing ? (
@@ -230,21 +271,24 @@ export function AgentStep({
         <p className="text-xs/relaxed text-muted-foreground">{t.antigravity}</p>
       ) : null}
       <StepActions onBack={onBack}>
-        {Option.isSome(working) ? (
-          <Button size="lg" onClick={proceed}>
-            {t.next}
-            <ArrowRightIcon data-icon="inline-end" />
+        {Option.isSome(working) || hasChoices ? (
+          <Button size="lg" disabled={disabled} onClick={next}>
+            {connections.saving ? <Spinner data-icon="inline-start" /> : null}
+            {primaryLabel}
+            {connections.saving ? null : <ArrowRightIcon data-icon="inline-end" />}
           </Button>
-        ) : (
+        ) : null}
+        {Option.isNone(working) || connectionProblem ? (
           <Button
             size="lg"
             variant="ghost"
-            onClick={() => onDone(restoreDraft && unavailable ? "antigravity" : undefined)}
+            disabled={connections.saving}
+            onClick={() => (Option.isSome(working) ? proceed() : later())}
           >
-            {t.later}
+            {Option.isSome(working) ? c.continueWithout : t.later}
             <ArrowRightIcon data-icon="inline-end" />
           </Button>
-        )}
+        ) : null}
       </StepActions>
     </>
   );
@@ -412,37 +456,5 @@ function AgentShell({
       </ItemMedia>
       {children}
     </Item>
-  );
-}
-
-/** A fix that didn't finish: the command to run in a terminal, to copy, then check again. */
-function FixFailed({ command, onCheck }: { command: string; onCheck: () => void }) {
-  const t = useMessages();
-
-  const copyCommand = () => copyText(command, t.onboarding.agent.copied);
-
-  return (
-    <div className="flex basis-full flex-col gap-2 pt-1">
-      <p className="text-xs text-muted-foreground">{t.onboarding.agent.failed}</p>
-      {command === "" ? null : (
-        <SelectionArea
-          render={<code className="rounded-2xl bg-muted px-2.5 py-2 font-mono text-xs break-all" />}
-        >
-          {command}
-        </SelectionArea>
-      )}
-      <div className="flex gap-2">
-        {command === "" ? null : (
-          <Button variant="outline" size="sm" onClick={copyCommand}>
-            <CopyIcon data-icon="inline-start" />
-            {t.common.copy}
-          </Button>
-        )}
-        <Button variant="ghost" size="sm" onClick={onCheck}>
-          <RotateCwIcon data-icon="inline-start" />
-          {t.onboarding.agent.checkAgain}
-        </Button>
-      </div>
-    </div>
   );
 }

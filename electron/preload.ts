@@ -3,6 +3,8 @@ import { contextBridge, ipcRenderer, type IpcRendererEvent } from "electron";
 import type { AgentName } from "../src/core/schema.ts";
 import type {
   AppCommand,
+  ControlShow,
+  ControlPresence,
   CutfacDesktop,
   CutfacDevTools,
   CutfacUpdates,
@@ -15,6 +17,15 @@ import type {
 } from "../web/src/desktop.ts";
 import {
   ACCESS_GRANTED_CHANNEL,
+  CONNECTIONS_CHANNEL,
+  SET_CONNECTION_CHANNEL,
+  CHOOSE_CONNECTIONS_CHANNEL,
+  DISMISS_NOTICE_CHANNEL,
+  CONTROL_STATE_CHANNEL,
+  CONTROL_SHOW_CHANNEL,
+  CONTROL_DELIVERED_CHANNEL,
+  CONTROL_PRESENCE_CHANNEL,
+  REQUEST_PRESENCE_CHANNEL,
   AGENTS_CHANNEL,
   APP_COMMAND_CHANNEL,
   APP_ICON_CHANNEL,
@@ -206,6 +217,37 @@ const dictation = {
 } satisfies Dictation;
 
 const bridge = {
+  headless: {
+    connections: () => ipcRenderer.invoke(CONNECTIONS_CHANNEL),
+    setConnection: (agent, enabled) =>
+      ipcRenderer.invoke(SET_CONNECTION_CHANNEL, { agent, enabled }),
+    chooseConnections: (choices) => ipcRenderer.invoke(CHOOSE_CONNECTIONS_CHANNEL, choices),
+    dismissNotice: () => ipcRenderer.invoke(DISMISS_NOTICE_CHANNEL),
+    reportState: (state) => ipcRenderer.send(CONTROL_STATE_CHANNEL, state),
+    onShow: (listener) => {
+      const forward = (_event: IpcRendererEvent, show: ControlShow, token: string) => {
+        listener(show);
+        ipcRenderer.send(CONTROL_DELIVERED_CHANNEL, token);
+      };
+
+      ipcRenderer.on(CONTROL_SHOW_CHANNEL, forward);
+
+      return () => {
+        ipcRenderer.removeListener(CONTROL_SHOW_CHANNEL, forward);
+      };
+    },
+    onPresence: (listener) => {
+      const forward = (_event: IpcRendererEvent, records: readonly ControlPresence[]) =>
+        listener(records);
+
+      ipcRenderer.on(CONTROL_PRESENCE_CHANNEL, forward);
+      ipcRenderer.send(REQUEST_PRESENCE_CHANNEL);
+
+      return () => {
+        ipcRenderer.removeListener(CONTROL_PRESENCE_CHANNEL, forward);
+      };
+    },
+  },
   ...(process.platform === "darwin" && { dictation }),
   openWorkspace: (): Promise<boolean> => ipcRenderer.invoke(OPEN_WORKSPACE_CHANNEL),
   workspaces: () => ipcRenderer.invoke(WORKSPACES_CHANNEL),

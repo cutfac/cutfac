@@ -7,6 +7,11 @@ export const shellEn = {
     couldNotCopy: (message: string) => `Could not copy: ${message}`,
   },
   app: {
+    externalAgent: "Agent",
+    working: (name: string) => `${name} is working`,
+    connected: (name: string) => `${name} connected`,
+    clients: (total: number, working: number) =>
+      working ? `${total} connected · ${working} working` : `${total} agents connected`,
     unreachable: "Cannot reach the Cutfac server",
     quitting: "Cutfac is quitting",
     quittingDetail: "Stopping the local server and agent work. This can take a moment.",

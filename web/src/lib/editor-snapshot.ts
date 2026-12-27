@@ -202,6 +202,7 @@ const decode = Schema.decodeUnknownOption(
       workspace: Schema.String,
       items: Schema.Array(Schema.Unknown),
       tabs: Schema.optional(Schema.Array(Schema.String)),
+      recent: Schema.optional(Schema.Array(Schema.String)),
       routes: Schema.optional(Schema.Array(Schema.Tuple([Schema.String, Schema.String]))),
     }),
   ),
@@ -237,6 +238,12 @@ export function readTabs(workspace: string, json: string | null): ReadonlyArray<
   const saved = readEnvelope(workspace, json);
 
   return Option.isNone(saved) ? [] : (saved.value.tabs ?? []);
+}
+
+export function readRecentTabs(workspace: string, json: string | null): readonly string[] {
+  const saved = readEnvelope(workspace, json);
+
+  return Option.isSome(saved) ? (saved.value.recent ?? []) : [];
 }
 
 export function readTabRoutes(
@@ -318,6 +325,7 @@ export function writeSessions(
   snapshots: EditorSnapshot[],
   tabs: ReadonlyArray<string> = [],
   routes: ReadonlyArray<readonly [string, string]> = [],
+  recent: readonly string[] = [],
 ) {
   const open = new Set(tabs);
   const items = snapshots.map(stored);
@@ -338,6 +346,7 @@ export function writeSessions(
     workspace,
     items: kept,
     tabs,
+    ...(recent.length > 0 && { recent }),
     ...(savedRoutes.length > 0 && { routes: savedRoutes }),
   };
 

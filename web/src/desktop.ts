@@ -1,9 +1,17 @@
+import type { ConnectionChoice, ConnectionReport } from "../../src/core/agentConnections.ts";
+import type {
+  ControlPresence,
+  ControlShow,
+  ControlState,
+} from "../../src/desktopControlProtocol.ts";
 import type { AgentName, Delivery } from "./api.ts";
 import type { Locale } from "./i18n/locale.ts";
 import type { BriefDraft } from "./lib/brief.ts";
 import type { UpdateNotice, UpdateStatus } from "./lib/updates.ts";
 
 export type { UpdateNotice, UpdateStatus };
+
+export type { ConnectionChoice, ConnectionReport, ControlPresence, ControlShow, ControlState };
 
 export type EditCommand = "undo" | "redo";
 
@@ -260,6 +268,15 @@ export interface Dictation {
 
 /** What the Electron preload script exposes; absent when the board runs in a plain browser. */
 export interface CutfacDesktop {
+  headless?: {
+    connections(): Promise<ConnectionReport>;
+    setConnection(agent: AgentName, enabled: boolean): Promise<ConnectionReport>;
+    chooseConnections(choices: readonly ConnectionChoice[]): Promise<ConnectionReport>;
+    dismissNotice(): Promise<void>;
+    reportState(state: ControlState): void;
+    onShow(listener: (show: ControlShow) => void): () => void;
+    onPresence(listener: (records: readonly ControlPresence[]) => void): () => void;
+  };
   dictation?: Dictation;
   /** Ask for a workspace folder and restart the local server on it. Resolves false if cancelled. */
   openWorkspace: () => Promise<boolean>;

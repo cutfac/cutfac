@@ -9,6 +9,11 @@ export const shellKo: ShellMessages = {
     couldNotCopy: (message) => `복사하지 못했어요: ${message}`,
   },
   app: {
+    externalAgent: "에이전트",
+    working: (name) => `${name} · 작업하고 있어요`,
+    connected: (name) => `${name} · 연결됐어요`,
+    clients: (total, working) =>
+      working ? `${total}개 중 ${working}개가 작업 중이에요` : `에이전트 ${total}개가 연결됐어요`,
     unreachable: "컷팩 서버에 연결할 수 없어요",
     quitting: "컷팩을 종료하고 있어요",
     quittingDetail: "로컬 서버와 에이전트 작업을 멈추고 있어요. 잠시 걸릴 수 있어요.",

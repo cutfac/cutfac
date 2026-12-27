@@ -1,6 +1,7 @@
 import { CheckIcon, FolderOpenIcon } from "lucide-react";
 import { useEffect, useState } from "react";
 
+import { AiAgentsSection } from "@/components/agent-connections-settings";
 import { AgentPermissions } from "@/components/agent-permissions";
 import { ErrorReportsCard } from "@/components/error-reports";
 import { MacAccessCard } from "@/components/mac-access";
@@ -52,37 +53,52 @@ export function Setup() {
     permissionsApi.list,
   );
 
+  const headless = desktop?.headless !== undefined;
+
   return (
     <Page width="narrow" title={t.setup.title} description={t.setup.description}>
       <TrustCard />
-      <Section title={t.setup.connectTitle} description={t.setup.connectBody}>
-        {LiveState.$is("Failed")(agentsLoad) ? (
-          <div className="py-3">
-            <ErrorAlert title={t.setup.agentsError} message={agentsLoad.error} />
-          </div>
-        ) : agents === undefined ? (
-          <div className="flex flex-col gap-2 py-3" aria-busy="true">
-            <Skeleton className="h-16 w-full" />
-            <Skeleton className="h-16 w-full" />
-          </div>
-        ) : (
-          <ItemGroup>
-            {agents.map((a) => (
-              <AgentRow
-                key={a.agent}
-                status={a}
-                permissions={permissions?.find((p) => p.agent === a.agent)}
-                onChange={reload}
-              />
-            ))}
-            {LiveState.$is("Failed")(permissionsLoad) ? (
-              <div className="pb-3">
-                <ErrorAlert title={t.permissions.error} message={permissionsLoad.error} />
-              </div>
-            ) : null}
-          </ItemGroup>
-        )}
-      </Section>
+      {headless ? (
+        <AiAgentsSection
+          agents={agents}
+          permissions={permissions}
+          defaultAgent={ws?.config.agent.default}
+          agentsError={LiveState.$is("Failed")(agentsLoad) ? agentsLoad.error : undefined}
+          permissionsError={
+            LiveState.$is("Failed")(permissionsLoad) ? permissionsLoad.error : undefined
+          }
+          onReload={reload}
+        />
+      ) : (
+        <Section title={t.setup.connectTitle} description={t.setup.connectBody}>
+          {LiveState.$is("Failed")(agentsLoad) ? (
+            <div className="py-3">
+              <ErrorAlert title={t.setup.agentsError} message={agentsLoad.error} />
+            </div>
+          ) : agents === undefined ? (
+            <div className="flex flex-col gap-2 py-3" aria-busy="true">
+              <Skeleton className="h-16 w-full" />
+              <Skeleton className="h-16 w-full" />
+            </div>
+          ) : (
+            <ItemGroup>
+              {agents.map((a) => (
+                <AgentRow
+                  key={a.agent}
+                  status={a}
+                  permissions={permissions?.find((p) => p.agent === a.agent)}
+                  onChange={reload}
+                />
+              ))}
+              {LiveState.$is("Failed")(permissionsLoad) ? (
+                <div className="pb-3">
+                  <ErrorAlert title={t.permissions.error} message={permissionsLoad.error} />
+                </div>
+              ) : null}
+            </ItemGroup>
+          )}
+        </Section>
+      )}
 
       <FollowUpSettings />
       {desktop?.dictation && <DictationSettings dictation={desktop.dictation} />}

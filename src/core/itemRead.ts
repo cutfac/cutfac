@@ -1,11 +1,13 @@
-import { Effect, Schema } from "effect";
+import { Effect, FileSystem, Path, Schema } from "effect";
 
 import { InvalidRequest, itemNotFoundMessage, NotFound, type WorkspaceError } from "./errors.ts";
 import { MAX_FILE_NAME_BYTES, byteLength } from "./fileName.ts";
 import { textRevision } from "./itemRevision.ts";
 import { type MediaFile, toMediaFiles } from "./media.ts";
-import { ItemDoc, StoredItemStatus } from "./schema.ts";
+import { ItemDoc, StoredItemStatus, WorkspaceConfig } from "./schema.ts";
 import { Workspace, type WorkspaceService, decodeYaml } from "./workspace.ts";
+import { regularWorkspaceFile } from "./workspaceFiles.ts";
+import { CONFIG_FILE, fileFailure } from "./workspaceRoot.ts";
 
 export const ITEM_FILE = "item.yaml";
 
@@ -65,6 +67,29 @@ export const checkItemId = (id: string) =>
   isItemId(id)
     ? Effect.void
     : Effect.fail(new InvalidRequest({ message: `Not an item id: ${id}` }));
+
+export const verifyWorkspaceItem = Effect.fn("items.verifyWorkspaceItem")(function* (
+  root: string,
+  id: string,
+) {
+  yield* checkItemId(id);
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+
+  const configFile = yield* Effect.firstSuccessOf([
+    regularWorkspaceFile(root, CONFIG_FILE),
+    regularWorkspaceFile(root, "factory.yaml"),
+  ]);
+
+  const configName = path.basename(configFile);
+
+  const text = yield* fs
+    .readFileString(configFile)
+    .pipe(Effect.mapError(fileFailure("read", configName)));
+
+  const config = yield* decodeYaml(configName, text, WorkspaceConfig);
+  yield* regularWorkspaceFile(root, `${config.paths.items}/${id}/${ITEM_FILE}`);
+});
 
 /** Walk the items root; an item is any folder with item.yaml, and other folders group items. */
 export const listItemIds = Effect.fn("items.listItemIds")(function* () {

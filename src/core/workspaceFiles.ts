@@ -12,22 +12,41 @@ import {
 } from "effect";
 
 import { WorkspaceError } from "./errors.ts";
+import { byteLength, MAX_FILE_NAME_BYTES } from "./fileName.ts";
 import type { WorkspaceService } from "./workspace.ts";
 import { fileFailure } from "./workspaceRoot.ts";
 
 export const canMemoize = (stamp: string | undefined) => stamp?.startsWith("v1-") === true;
 
-export const workspaceFiles = Effect.fnUntraced(function* ({
-  root,
-  abs,
-  rel,
-}: Pick<WorkspaceService, "root" | "abs" | "rel">) {
+export const resolveWorkspacePath = Effect.fn("Workspace.resolveWorkspacePath")(function* (
+  root: string,
+  rel: string,
+) {
+  const path = yield* Path.Path;
+
+  if (path.isAbsolute(rel))
+    return yield* new WorkspaceError({ message: `Expected a workspace-relative path, got ${rel}` });
+
+  const full = path.resolve(root, rel);
+
+  if (full !== root && !full.startsWith(root + path.sep))
+    return yield* new WorkspaceError({ message: `Path escapes the workspace: ${rel}` });
+
+  if (rel.split(/[\\/]/).some((name) => byteLength(name) > MAX_FILE_NAME_BYTES))
+    return yield* new WorkspaceError({
+      message: `A name in ${rel} is longer than the ${MAX_FILE_NAME_BYTES} bytes a file name can have`,
+    });
+
+  return full;
+});
+
+const workspaceGuard = Effect.fnUntraced(function* (root: string) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const base = yield* fs.realPath(root).pipe(Effect.mapError(fileFailure("resolve", root)));
 
   const check = Effect.fnUntraced(function* (full: string, type: "File" | "Directory") {
-    const file = rel(full);
+    const file = path.relative(root, full).split(path.sep).join("/");
     const resolved = yield* fs.realPath(full).pipe(Effect.mapError(fileFailure("resolve", file)));
     const stat = yield* fs.stat(resolved).pipe(Effect.mapError(fileFailure("read", file)));
 
@@ -39,6 +58,27 @@ export const workspaceFiles = Effect.fnUntraced(function* ({
 
     return full;
   });
+
+  return { base, check };
+});
+
+export const regularWorkspaceFile = Effect.fn("Workspace.regularWorkspaceFile")(function* (
+  root: string,
+  rel: string,
+) {
+  const { check } = yield* workspaceGuard(root);
+
+  return yield* check(yield* resolveWorkspacePath(root, rel), "File");
+});
+
+export const workspaceFiles = Effect.fnUntraced(function* ({
+  root,
+  abs,
+  rel,
+}: Pick<WorkspaceService, "root" | "abs" | "rel">) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const { base, check } = yield* workspaceGuard(root);
 
   const regularFile = Effect.fn("Workspace.regularFile")(function* (file: string) {
     return yield* check(yield* abs(file), "File");

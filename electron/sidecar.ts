@@ -25,7 +25,7 @@ import { STOP_GRACE, whichIn } from "../src/core/process.ts";
 import type { AgentName } from "../src/core/schema.ts";
 import { isWorkspaceRoot } from "../src/core/workspaceRoot.ts";
 import { GPU_READY, GPU_STDIN } from "../src/gpuProtocol.ts";
-import { DEV_ENV } from "./devEnv.ts";
+import { DEV_ENV, isolatedEnv } from "./devEnv.ts";
 import { cleanEnv, joinPath, readAccount, readShellEnv, serverEnv } from "./env.ts";
 import { bindPort, freePort, HOST } from "./ports.ts";
 
@@ -68,6 +68,14 @@ export class Install extends Context.Service<Install, InstallInfo>()("cutfac/des
  */
 const readServerEnv = Effect.gen(function* () {
   const install = yield* Install;
+  const home = install.launchEnv[DEV_ENV.home];
+
+  if (!install.packaged && home !== undefined) {
+    return {
+      ...isolatedEnv(home, install.launchEnv["PATH"] ?? ""),
+      CUTFAC_LOG_DIR: install.logsPath,
+    };
+  }
 
   // The desktop app ships for macOS only; elsewhere there's no login shell to ask.
   if (process.platform === "win32") return install.launchEnv;
@@ -410,7 +418,10 @@ export const startSidecar = Effect.fn("sidecar.start")(function* (options: Sidec
   return yield* serve(options, scope).pipe(Effect.onError(() => Scope.close(scope, Exit.void)));
 });
 
-export const runCli = Effect.fn("sidecar.runCli")(function* (args: ReadonlyArray<string>) {
+export const runCli = Effect.fn("sidecar.runCli")(function* (
+  args: ReadonlyArray<string>,
+  options?: { readonly quiet: boolean },
+) {
   const install = yield* Install;
   const launch = yield* resolveLaunch;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
@@ -435,7 +446,7 @@ export const runCli = Effect.fn("sidecar.runCli")(function* (args: ReadonlyArray
             Stream.decodeText(),
             Stream.runForEach((chunk) => Ref.update(stdout, (text) => text + chunk)),
           ),
-          forward(handle.stderr, Console.error),
+          options?.quiet ? Stream.runDrain(handle.stderr) : forward(handle.stderr, Console.error),
         ],
         { concurrency: 2, discard: true },
       ).pipe(Effect.ignore, Effect.forkDetach);
