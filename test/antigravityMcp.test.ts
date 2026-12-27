@@ -9,6 +9,7 @@ import {
   connectAntigravity,
   resolveAntigravityServerName,
 } from "../src/core/antigravity.ts";
+import { requireAntigravityBoard } from "../src/core/antigravityMcp.ts";
 import { refuse } from "../src/core/approval.ts";
 import { EditMaterial } from "../src/core/editMaterial.ts";
 import { addFeedback, createItem, findFeedback, getItem } from "../src/core/items.ts";
@@ -251,6 +252,49 @@ const probes = `case "$*" in
   --version) echo 'agy version 1.6.0'; exit 0 ;;
   "login --status") exit 0 ;;
 esac`;
+
+it.live(
+  "the board admits only correctly marked global standalone launches, never a local impersonator",
+  () =>
+    Effect.gen(function* () {
+      const { ws, home, provide } = yield* sandbox;
+      const board = requireAntigravityBoard().pipe(provide);
+
+      const prod = {
+        command: "/bin/cutfac",
+        args: ["mcp", "--agent", "antigravity"],
+        env: { CUTFAC_MANAGED: "cutfac" },
+      };
+
+      const dev = {
+        command: "/bin/bun",
+        args: ["/repo/src/cli.ts", ...prod.args],
+        env: { CUTFAC_MANAGED: "cutfac-dev" },
+      };
+
+      yield* home.writeText(global, config({ cutfac: prod, "cutfac-dev": dev }));
+      yield* board;
+      expect(yield* antigravityConnected().pipe(provide)).toBe(false);
+      yield* ws.writeText(local, config({ [name]: safe(ws.root) }));
+      expect(yield* antigravityConnected().pipe(provide)).toBe(true);
+
+      for (const conflict of [
+        { ...prod, env: dev.env },
+        { ...prod, env: { ...prod.env, CUTFAC_ACP_BOARD: "0" } },
+        { ...prod, args: [...prod.args, "--run", "other"] },
+        { ...prod, args: ["mcp", "--agent", "claude"] },
+        { ...prod, command: "cutfac" },
+        { ...prod, serverUrl: "https://example.invalid" },
+      ]) {
+        yield* home.writeText(global, config({ cutfac: conflict }));
+        yield* Effect.flip(board);
+      }
+
+      yield* home.writeText(global, config({}));
+      yield* ws.writeText(local, config({ cutfac: prod }));
+      yield* Effect.flip(board);
+    }),
+);
 
 it.live("a foreign global Cutfac server blocks a board edit before the agent starts", () =>
   Effect.gen(function* () {

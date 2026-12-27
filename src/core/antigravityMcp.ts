@@ -3,6 +3,8 @@ import { Effect, Option, Path, Predicate, Schema } from "effect";
 import type { AgentConnection, McpLaunch } from "./agents.ts";
 import { envVar } from "./env.ts";
 import { Conflict } from "./errors.ts";
+import { managedLaunch } from "./globalEntry.ts";
+import { insertJson, readJson } from "./globalJson.ts";
 import { which } from "./process.ts";
 import {
   LEGACY_SERVER_NAME,
@@ -35,70 +37,9 @@ const Server = Schema.Struct({
 
 type Server = typeof Server.Type;
 
-const decode = Schema.decodeUnknownOption(
-  Schema.fromJsonString(
-    Schema.Struct({ mcpServers: Schema.optionalKey(Schema.Record(Schema.String, Server)) }),
-  ),
+const validConfig = Schema.is(
+  Schema.Struct({ mcpServers: Schema.optionalKey(Schema.Record(Schema.String, Server)) }),
 );
-
-const decodeKey = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.String));
-
-// Bun.JSONC also accepts trailing garbage. Blank comments and trailing commas outside
-// strings so a strict decoder checks the whole document and offsets still match the file.
-function jsonText(text: string) {
-  return text
-    .replace(/"(?:\\.|[^"\\])*"|\/\/[^\r\n]*|\/\*[\s\S]*?\*\//g, (token) =>
-      token.startsWith("/") ? " ".repeat(token.length) : token,
-    )
-    .replace(/"(?:\\.|[^"\\])*"|[{[]\s*,|,(?=\s*[}\]])/g, (token) => (token === "," ? " " : token));
-}
-
-// Schema decoders only see the last value of duplicate keys. Check keys before trusting
-// the config and locate the insertion point without re-encoding anyone else's settings.
-function insertionPoint(text: string) {
-  const scopes: Set<string>[] = [];
-  const rootKeys = new Set<string>();
-  const serverKeys = new Set<string>();
-  let root = -1;
-  let servers = -1;
-  let previous = "";
-  let isMap = false;
-
-  for (const { 0: token, index } of text.matchAll(/"(?:\\.|[^"\\])*"|[{}:,]/g)) {
-    if (token === "{") {
-      if (scopes.length === 0) {
-        root = index + 1;
-        scopes.push(rootKeys);
-      } else if (isMap) {
-        servers = index + 1;
-        scopes.push(serverKeys);
-      } else scopes.push(new Set());
-    } else if (token === "}") {
-      scopes.pop();
-    } else if (token === ":") {
-      const scope = scopes.at(-1);
-      const key = decodeKey(previous);
-
-      if (
-        scope === undefined ||
-        Option.isNone(key) ||
-        scope.has(key.value) ||
-        key.value === "__proto__"
-      )
-        return Option.none();
-      scope.add(key.value);
-      isMap = scope === rootKeys && key.value === "mcpServers";
-      continue;
-    }
-
-    previous = token;
-    isMap = false;
-  }
-
-  if (root < 0) return Option.none();
-
-  return Option.some({ root, servers, empty: (servers < 0 ? rootKeys : serverKeys).size === 0 });
-}
 
 const invalid = (file: string) =>
   new Conflict({
@@ -146,20 +87,15 @@ const readConfig = Effect.fnUntraced(function* (file: typeof LOCAL | typeof GLOB
   );
 
   const text = Option.getOrElse(source, () => "{}");
-  const json = jsonText(text);
-  const config = decode(json);
+  const json = readJson(text, true);
 
-  if (Option.isNone(config)) return yield* invalid(file);
-  const point = insertionPoint(json);
+  if (Option.isNone(json)) return yield* invalid(file);
+  const config = json.value.document;
 
-  if (Option.isNone(point)) return yield* invalid(file);
-  const servers = config.value.mcpServers ?? {};
+  if (!validConfig(config)) return yield* invalid(file);
+  const servers = config.mcpServers ?? {};
 
-  if (point.value.servers >= 0 !== (config.value.mcpServers !== undefined)) {
-    return yield* invalid(file);
-  }
-
-  return { file, source, text, point: point.value, servers };
+  return { file, source, text, json: json.value, servers };
 });
 
 type Config = Effect.Success<ReturnType<typeof readConfig>>;
@@ -245,9 +181,16 @@ const checked = Effect.gen(function* () {
     for (const [name, server] of Object.entries(servers)) {
       if (server.disabled === true) continue;
 
+      if (
+        file === GLOBAL &&
+        (name === "cutfac" || name === "cutfac-dev") &&
+        Option.isSome(managedLaunch("antigravity", name, server))
+      )
+        continue;
+
       if (name === SERVER_NAME || (known(name, server) && !safe(server, state.ws.root))) {
         return yield* new Conflict({
-          message: `Disable or remove conflicting Cutfac MCP servers in ${file}, then reconnect Antigravity in this workspace. Reserve “cutfac” for the board; persistent servers need one --workspace for this folder, --no-feedback and no --run.`,
+          message: `Disable or remove conflicting Cutfac MCP servers in ${file}, then reconnect Antigravity in this workspace. Only a managed global entry may use “cutfac”; workspace servers need one --workspace for this folder, --no-feedback and no --run.`,
         });
       }
     }
@@ -268,15 +211,14 @@ export const antigravityConnected = Effect.fn("antigravity.connected")(function*
 });
 
 function insert(local: Config, name: string, server: McpLaunch) {
-  const { point, text } = local;
-  const addMap = point.servers < 0;
-  const offset = addMap ? point.root : point.servers;
-  const entry = { [name]: { command: server.command, args: server.args } };
-  const member = JSON.stringify(addMap ? { mcpServers: entry } : entry, null, 2).slice(1, -2);
-  const after = text.slice(offset);
-  const comma = point.empty ? "\n" : ",";
+  const { json } = local;
+  const map = json.root.members.get("mcpServers");
+  const parent = map === undefined ? undefined : json.objects.get(map.start);
+  const entry = { command: server.command, args: server.args };
 
-  return `${text.slice(0, offset)}${member}${comma}${after}`;
+  return parent !== undefined
+    ? insertJson(json, parent, name, entry)
+    : insertJson(json, json.root, "mcpServers", { [name]: entry });
 }
 
 const register = Effect.fnUntraced(function* (launch: McpLaunch) {
@@ -289,7 +231,13 @@ const register = Effect.fnUntraced(function* (launch: McpLaunch) {
   if (owned(state) !== undefined) return;
   const text = insert(local, serverName(state), server);
 
-  if (Option.isNone(decode(jsonText(text))) || new TextEncoder().encode(text).length > LIMIT) {
+  const parsed = readJson(text, true);
+
+  if (
+    Option.isNone(parsed) ||
+    !validConfig(parsed.value.document) ||
+    new TextEncoder().encode(text).length > LIMIT
+  ) {
     return yield* invalid(LOCAL);
   }
 

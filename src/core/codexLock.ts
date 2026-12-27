@@ -152,11 +152,18 @@ const take = Effect.fnUntraced(function* (lock: string, token: string) {
  * to finish, then fails with `CodexConfigBusy`, having run nothing.
  */
 export const withCodexLock = <A, E, R>(file: string, effect: Effect.Effect<A, E, R>) =>
+  Effect.flatMap(codexLockPath(file), (lock) => withLockPath(lock, file, effect));
+
+export const withLockPath = <A, E, R>(
+  lock: string,
+  label: string,
+  effect: Effect.Effect<A, E, R>,
+) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
-    const [lock, wait] = [yield* codexLockPath(file), yield* CodexLockWait];
+    const wait = yield* CodexLockWait;
     const token = `${process.pid}-${yield* Random.nextInt}-${yield* Clock.currentTimeMillis}`;
-    const busy = new CodexConfigBusy({ message: `Another Cutfac is changing ${file}; try again` });
+    const busy = new CodexConfigBusy({ message: `Another Cutfac is changing ${label}; try again` });
 
     const retry = Schedule.spaced("50 millis").pipe(
       Schedule.while(({ elapsed }) => elapsed < wait),
