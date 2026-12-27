@@ -1,9 +1,8 @@
 # Headless agents
 
 This contract lets a person's own agent in any folder use Cutfac MCP tools directly. The desktop
-board reflects file changes live through the existing watcher and refresh path. Phases 1 and 2 add
-no delegation tool or in-app agent run, and this work adds no agent permission rules, dependencies,
-or release commitment.
+board reflects file changes live through the existing watcher and refresh path. Editing stays
+direct: no delegation tool, in-app agent run, or changes to agent permissions.
 
 ## Phases
 
@@ -12,7 +11,8 @@ or release commitment.
   focuses an item and seeks; empty `show` foregrounds the app.
 - **Phase 2 — Editing tools:** app selection/playhead reads, variant pick/merge/restore, planning
   tools, undo/redo, and local-path media import.
-- **Phase 3 — Collaboration:** richer presence, approvals, and an optional delegation tool.
+- **Phase 3 — Access control & Richer presence:** global external access, client approvals and
+  live activity for direct MCP editing.
 
 ## User-scope connections
 
@@ -68,6 +68,28 @@ undetected targets are skipped. `--off` records off for each target and removes 
 entry. Human output is per agent with actual outcome and restart steps; `--json` emits one
 document with one result per agent carrying its actual status. Exit status is nonzero when a
 requested change fails, conflicts, or names an unknown agent.
+
+## External access control
+
+Settings → AI agents controls the desktop socket separately from each agent's registration.
+`externalAccessEnabled` lives in `<AppData>/external-access.json` per ownership and defaults to
+`true` for backward compatibility. Off closes the listener, disconnects active clients, cancels
+pending prompts and clears presence. On starts listening again. Connecting an agent from
+Onboarding or Settings also turns access back on.
+
+The desktop normalizes known agent IDs (`claude`, `codex`, `opencode`, `antigravity`) and common
+aliases from the v1 identity fields below. Agents connected through Onboarding, Settings or
+`cutfac connect` are pre-approved without a prompt. For an unapproved client, concurrent requests
+share one board prompt per client identifier. The window or Dock calls for attention if the board
+is unfocused. **Allow** saves approval for that identifier. **Don't allow** or a 45-second timeout
+denies the request with an actionable `approval_required` error. Settings → AI agents lists approved
+external clients; **Revoke** immediately disconnects that client's active sockets.
+
+**Security boundary:** `agent`, `client` and `clientInfo` are self-reported over a local Unix
+socket, not authenticated process identities. The global switch controls whether the socket exists;
+the `0700` directory and `0600` per-user socket enforce OS-level access. Approval gives people
+visibility and consent for unfamiliar local tools. It neither grants agent permissions nor
+bypasses workspace root guards. The switch controls desktop access, not independent file access.
 
 ## Workspace binding, MCP tools, and live files
 
@@ -181,9 +203,9 @@ The desktop main process hosts `<userData>/control/mcp.sock` for its ownership. 
 directory is mode `0700` and the socket mode `0600`. The same-user boundary rests on filesystem
 ownership, mode, and path checks: the host checks the exact path, refuses symlinks, wrong
 ownership, or wrong modes, and does not unlink a live socket. Any process running as the same OS
-user can use it. There is no process authentication, no peer-credential call, no TCP or HTTP form,
-and no arbitrary command, shell, filesystem, URL, or navigation operation. `root` is compared with
-the active workspace root; `id` is validated in that workspace.
+user can connect while enabled. There is no process authentication, no peer-credential call, no
+TCP or HTTP form, and no arbitrary command, shell, filesystem, URL, or navigation operation. `root`
+is compared with the active workspace root; `id` is validated in that workspace.
 
 Frames are UTF-8 JSON, one object per `\n`-terminated line, bounded at exactly 64 KiB per line,
 decoded by strict closed v1 Schema. Unknown versions, operations, and fields are rejected;
@@ -193,19 +215,21 @@ state. Accepted requests are:
 
 ```json
 {"v":1,"op":"state"}
-{"v":1,"op":"show","root":"/abs/workspace","id":"item-id","time":12.5}
-{"v":1,"op":"presence","root":"/abs/workspace","agent":"Agent label","clientInfo":{"name":"client-name","version":"1.0.0"},"working":true}
+{"v":1,"op":"show","root":"/abs/workspace","id":"item-id","time":12.5,"agent":"codex","client":{"name":"codex"}}
+{"v":1,"op":"presence","root":"/abs/workspace","agent":"codex","clientInfo":{"name":"codex","version":"1.0.0"},"working":true,"activity":"Importing media","itemId":"item-id"}
+{"v":1,"op":"presence","root":"/abs/workspace","agent":"codex","clientInfo":{"name":"codex","version":"1.0.0"},"working":false}
 ```
 
-For `show`, `id` and `time` are optional and omitted when absent; `time` requires `id`. `presence`
-fields are all required. Responses are:
+`state` and `show` accept optional `agent: string` and `client: { name: string, version?: string }`
+metadata in v1. `presence` uses `agent` and `clientInfo` for the same approval check. For `show`,
+`id` and `time` are optional and omitted when absent; `time` requires `id`. Responses are:
 
 ```json
 {"v":1,"ok":true,"state":{"workspace":{"root":"/abs/workspace","name":"Workspace name"},"tabs":["item-2","item-1"],"focusedItem":"item-2"}}
 {"v":1,"ok":false,"message":"explanation"}
 ```
 
-- `state` is side-effect free and returns the active workspace snapshot; `tabs` holds deduplicated
+- Once approved, `state` returns the active workspace snapshot; `tabs` holds deduplicated
   item IDs in most-recently-used order, `focusedItem` an item ID or `null`. No active workspace
   returns `ok:false`.
 - Phase 2 extends `ControlState` additively within v1. Older snapshots may omit `playhead` and
@@ -220,19 +244,28 @@ fields are all required. Responses are:
   `time` (seconds) it also seeks. Empty `show` foregrounds the app. It is acknowledged after
   delivery to the board, not after media decode. A wrong root, invalid ID, or time without `id`
   is refused with no UI change.
-- `presence` is acknowledged with the current state and holds that connection open. Later
-  `presence` frames on the same connection update it, including `working`; closing the connection
-  removes it, and a workspace switch clears old-root presence. A non-active root is refused.
-  `agent`, `clientInfo`, and `working` are display data only, never authorization, consent, or
-  audit identity.
 - The board reports tabs, focus, playhead and selection and receives validated `show` and presence events
   only through trusted preload. The renderer has no socket or raw IPC; main validates sender
   frames and payloads.
 
+### Richer presence
+
+`presence` requires the active `root`, `agent`, `clientInfo` and `working`. The desktop acknowledges
+it with the current state and keeps the connection open for updates. With `working: true`, v1 also
+accepts optional `activity?: string` (printable, nonblank, at most 120 characters) and
+`itemId?: string` (a validated relative item ID). With `working: false`, both fields must be
+omitted. The Schema stays closed (`onExcessProperty: "error"`).
+
+External MCP calls send `working: true` with a short activity label derived from the tool and an
+`itemId` when targeting an item. `Effect.ensuring` sends `working: false` without either field on
+success or failure. The board shows the active agent's name and current activity. Disconnecting,
+switching workspaces, revoking approval or turning external access off clears presence.
+
 ## Module responsibilities
 
 - **`src/core`:** agent adapters, normalized entries, ownership, format-preserving edit planning,
-  off/onboarding/notice state, locking, results, and transport-free protocol schemas. It uses
+  off/onboarding/notice state, client ID normalization, external access settings and approvals,
+  locking, results, and transport-free protocol schemas. It uses
   injected home, app-data, filesystem, clock, and launch details and has no Electron, MCP, HTTP,
   socket, or UI code. Connection management touches only fixed user-scope config paths and app
   data under those injected roots. Local import reads a caller-specified source but always writes
@@ -242,13 +275,14 @@ fields are all required. Responses are:
 - **Electron main, Bun sidecar, preload:** app lifecycle, userData, passive detection,
   onboarding/notice, IPC, and trusted preload. Electron calls the same core engine through a
   dedicated Bun sidecar; CLI and Electron share one app-data resolver. Main hosts the socket, app
-  state, root matching, and event routing.
-- **`web/` board:** onboarding, notice, Settings toggles, copy prompt, tab/focus reporting, `show`
-  delivery, and presence display through preload. Workspace content refreshes only through
-  existing server events.
+  state, root matching, approval prompt lifecycle, client disconnection and event routing.
+- **`web/` board:** onboarding, notice, Settings toggles and revocation, approval and copy prompts,
+  tab/focus reporting, `show` delivery, and live activity through preload. Workspace content
+  refreshes only through existing server events.
 - **`src/mcp` stdio server:** resolves and pins the workspace, serves file tools through
   `Workspace`, calls the desktop client, enforces per-call rechecks, and wraps `get_app_state`
-  and `show`. It writes no configs or off state.
+  and `show`. It sends client metadata and brackets tool calls with presence updates. It writes
+  no configs or off state.
 - **`src/server` and skill:** keep watcher, SSE, consent, and run ownership unchanged and expose no
   socket route. Skill and tool text put `get_skill` and `workspace_overview` first.
 
@@ -274,8 +308,7 @@ write real configs, app data, or workspaces, and reach no external network.
   `Workspace` all hold.
 - **Protocol:** owner/mode/path checks (`0700` directory, `0600` socket, no peer-credential call
   or TCP), exact frames, 64 KiB and framing limits, strict Schema, MRU `state`, `show` refusal
-  rules, `presence` lifetime and display-only status, preload-only board bridge, `--run` scope,
-  consent rules, and unchanged dependencies all hold.
+  rules, preload-only board bridge, `--run` scope, consent rules, and unchanged dependencies all hold.
 - **Editing:** v1 accepts old state and focused playhead/selection, rejecting unfocused values,
   invalid ranges, duplicate IDs and excess fields. Stdio lists all ten editing tools. Picks,
   partial merges and restores honor request ownership and preview checks; planning drafts,
@@ -283,9 +316,13 @@ write real configs, app data, or workspaces, and reach no external network.
   and ended runs block conflicting writes. History steps restore and reapply edits, refusing
   empty steps and live runs. Imports copy real media and references without overwriting or
   escaping the destination and reject symlinks, special files and unsafe names.
-- **Phase 3:** covers presence cleanup,
-  approvals that cannot bypass agent permissions, and explicit user-consented delegation that
-  cannot borrow `--run`.
+- **Access:** default-on and saved settings are isolated per ownership. Off closes the socket and
+  cancels prompts; On and connecting from the board restore listening. Connected agents and their
+  aliases skip prompts. Concurrent requests from one unknown client share a prompt. Denial and timeout report
+  `approval_required`, approval persists and revocation disconnects the affected client.
+- **Presence:** v1 accepts older frames and rejects invalid activity, unsafe item IDs, extra fields
+  and idle activity or item IDs. Tool success and failure clear activity. Disconnect, workspace
+  switch, revoke and global Off clear board presence.
 
 ## Open decisions
 
@@ -294,8 +331,5 @@ write real configs, app data, or workspaces, and reach no external network.
   part of connect, refresh, or onboarding.
 - Multi-window `show` routing and how tabs and focus from several windows aggregate.
 - Out-of-range `show` times (refuse or clamp) and whether seeking pauses playback.
-- Protocol versioning for Phase 3 richer presence (v2 or an
-  additive-compatible extension), and how a client resolves identical user-scope and project-scope
-  names in one session.
-- Exact timeouts and limits besides the fixed 64 KiB line bound and documented field limits;
-  Phase 3 approval and delegation consent details.
+- How a client resolves identical user-scope and project-scope names in one session.
+- Connection and idle limits beyond the documented frame, field and approval bounds.
