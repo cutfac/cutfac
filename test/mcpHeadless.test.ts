@@ -16,6 +16,8 @@ import {
 } from "effect";
 
 import { listenControl } from "../electron/controlSocket.ts";
+import { saveFilm } from "../src/core/compositionStore.ts";
+import { requestEdit } from "../src/core/edits.ts";
 import { createItem } from "../src/core/items.ts";
 import { Workspace } from "../src/core/workspace.ts";
 import {
@@ -23,10 +25,12 @@ import {
   type ControlPresence,
   type ControlShow,
   ControlState,
+  ControlWorkspace,
 } from "../src/desktopControlProtocol.ts";
 import { toolActivity } from "../src/mcp/session.ts";
 import { testEffect } from "./effect.ts";
 import { type McpFailed, mcpServer } from "./mcpClient.ts";
+import { smallFilm } from "./mcpGuardSupport.ts";
 import { fakeAgents, tempWorkspace } from "./support.ts";
 
 const it = testEffect(Layer.merge(tempWorkspace("bound"), fakeAgents));
@@ -51,26 +55,52 @@ const listenDesktop = Effect.fnUntraced(function* (
   const active = yield* Ref.make(Option.some(root));
   const shown = yield* Ref.make<readonly ControlShow[]>([]);
   const presence = yield* Queue.unbounded<readonly ControlPresence[]>();
+  const clearPresence = yield* Ref.make(Effect.void);
+
+  const workspaces = [
+    { root, name: "bound" },
+    { root: other, name: "other" },
+  ];
+
+  const state = Ref.get(active).pipe(
+    Effect.flatMap(Effect.fromOption),
+    Effect.mapError(() => new ControlError({ message: notReady })),
+    Effect.map((dir) => ({
+      workspace: { root: dir, name: dir === root ? "bound" : "other" },
+      tabs: ["demo"],
+      focusedItem: "demo",
+      playhead: 2.5,
+      selection: { range: { from: 2, until: 4 }, cuts: ["door"], items: ["note"] } as const,
+    })),
+  );
 
   const listen = listenControl(data, {
-    state: Ref.get(active).pipe(
-      Effect.flatMap(Effect.fromOption),
-      Effect.mapError(() => new ControlError({ message: notReady })),
-      Effect.map((dir) => ({
-        workspace: { root: dir, name: dir === root ? "bound" : "other" },
-        tabs: ["demo"],
-        focusedItem: "demo",
-        playhead: 2.5,
-        selection: { range: { from: 2, until: 4 }, cuts: ["door"], items: ["note"] } as const,
+    state,
+    listWorkspaces: Effect.map(Ref.get(active), (current) =>
+      workspaces.map((workspace) => ({
+        ...workspace,
+        active: Option.contains(current, workspace.root),
       })),
     ),
+    switchWorkspace: Effect.fnUntraced(function* (dir: string) {
+      const valid = yield* fs.stat(join(dir, "cutfac.yaml")).pipe(
+        Effect.map((stat) => stat.type === "File"),
+        Effect.orElseSucceed(() => false),
+      );
+
+      if (!valid) return yield* new ControlError({ message: "Missing cutfac.yaml" });
+      yield* Ref.set(active, Option.some(dir));
+      yield* Effect.flatten(Ref.get(clearPresence));
+
+      return yield* state;
+    }),
     show: (input) =>
       Effect.andThen(
         deliver,
         Ref.update(shown, (all) => [...all, input]),
       ),
     presence: (records) => Effect.asVoid(Queue.offer(presence, records)),
-  });
+  }).pipe(Effect.tap((listener) => Ref.set(clearPresence, listener.clearPresence)));
 
   const scope = yield* Scope.fork(yield* Effect.scope);
   yield* listen.pipe(Scope.provide(scope));
@@ -79,6 +109,7 @@ const listenDesktop = Effect.fnUntraced(function* (
     root,
     cwd,
     other,
+    state,
     switchTo: (dir: string) => Ref.set(active, Option.some(dir)),
     switching: Ref.set(active, Option.none()),
     shown,
@@ -90,6 +121,155 @@ const listenDesktop = Effect.fnUntraced(function* (
 });
 
 const desktop = listenDesktop();
+
+it.live(
+  "list_workspaces reports Desktop's active root even when it differs from the session",
+  () =>
+    Effect.gen(function* () {
+      const app = yield* desktop;
+      const server = yield* mcpServer(app.cwd, app.options);
+
+      const list = server.call(
+        "list_workspaces",
+        {},
+        Schema.Struct({ workspaces: Schema.Array(ControlWorkspace) }),
+      );
+
+      expect((yield* list).workspaces).toEqual([
+        { root: app.root, name: "bound", active: true },
+        { root: app.other, name: "other", active: false },
+      ]);
+      yield* app.switchTo(app.other);
+      expect((yield* list).workspaces).toEqual([
+        { root: app.root, name: "bound", active: false },
+        { root: app.other, name: "other", active: true },
+      ]);
+    }),
+  20_000,
+);
+
+it.live(
+  "switch_workspace rejects relative paths and forwards Desktop's refusal of a non-workspace",
+  () =>
+    Effect.gen(function* () {
+      const app = yield* desktop;
+      const server = yield* mcpServer(app.cwd, app.options);
+
+      const refused = (root: string) =>
+        Effect.flip(server.call("switch_workspace", { root }, ControlState));
+
+      expect((yield* refused("relative")).message).toMatch(/absolute path/i);
+      expect((yield* refused(app.cwd)).message).toContain("cutfac.yaml");
+      expect((yield* server.call("get_app_state", {}, ControlState)).workspace.root).toBe(app.root);
+    }),
+  20_000,
+);
+
+it.live(
+  "switch_workspace recovers a mismatched desktop session and moves presence, files and show",
+  () =>
+    Effect.gen(function* () {
+      const app = yield* desktop;
+      const fs = yield* FileSystem.FileSystem;
+      const server = yield* mcpServer(app.cwd, app.options);
+      const state = server.call("get_app_state", {}, ControlState);
+      yield* app.switchTo(app.other);
+      expect((yield* Effect.flip(state)).message).toContain(app.other);
+      yield* app.switchTo(app.root);
+
+      const switched = yield* server.call("switch_workspace", { root: app.other }, ControlState);
+      expect(switched.workspace.root).toBe(app.other);
+      expect((yield* app.state).workspace.root).toBe(app.other);
+      yield* Queue.take(app.presence).pipe(
+        Effect.repeat({
+          until: (records) =>
+            records.some((record) => record.root === app.other && !record.working),
+        }),
+        Effect.timeout("5 seconds"),
+      );
+
+      expect(yield* server.call("workspace_overview", {}, Schema.Json)).toMatchObject({
+        root: app.other,
+        config: { name: "other" },
+        brief: join(app.other, "brief.md"),
+      });
+
+      const { id, absDir } = yield* server.call(
+        "create_item",
+        { title: "New workspace" },
+        Schema.Struct({ id: Schema.String, absDir: Schema.String }),
+      );
+
+      expect(absDir).toBe(join(app.other, "items", id));
+      expect(yield* fs.exists(join(app.other, "items", id, "item.yaml"))).toBe(true);
+      expect(yield* fs.exists(join(app.root, "items", id, "item.yaml"))).toBe(false);
+      expect(yield* server.call("list_items", {}, Schema.Json)).toMatchObject({ items: [{ id }] });
+      expect((yield* state).workspace.root).toBe(app.other);
+      yield* server.call("show", { id }, ControlState);
+      expect(yield* Ref.get(app.shown)).toEqual([{ root: app.other, id }]);
+    }),
+  20_000,
+);
+
+it.live(
+  "switch_workspace forgets the previous workspace's compose revision for the same item id",
+  () =>
+    Effect.gen(function* () {
+      const app = yield* desktop;
+      const server = yield* mcpServer(app.cwd, app.options);
+      const { id } = yield* createItem({ title: "Shared" });
+      const film = smallFilm("Take");
+      yield* server.call("compose", { id, film }, Schema.Json);
+      const other = yield* Layer.build(Workspace.layer(app.other));
+
+      const { feedback } = yield* Effect.gen(function* () {
+        const item = yield* createItem({ id, title: "Shared" });
+        yield* saveFilm(item, film, undefined);
+
+        return yield* requestEdit(id, { body: "Compare", variants: 2 });
+      }).pipe(Effect.provideContext(other));
+
+      yield* server.call("switch_workspace", { root: app.other }, ControlState);
+
+      const error = yield* Effect.flip(
+        server.call(
+          "save_variant",
+          { item: id, feedbackId: feedback.id, label: "take" },
+          Schema.Json,
+        ),
+      );
+
+      expect(error.message).toMatch(/call compose with the item id first/i);
+    }),
+  20_000,
+);
+
+for (const pin of ["--workspace", "cwd"]) {
+  it.live(
+    `switch_workspace refuses a ${pin} pin without switching Desktop or moving file writes`,
+    () =>
+      Effect.gen(function* () {
+        const app = yield* desktop;
+        const fs = yield* FileSystem.FileSystem;
+        const pinned = pin === "cwd" ? yield* fs.realPath(app.root) : app.root;
+
+        const server = yield* pin === "--workspace"
+          ? mcpServer(app.cwd, { ...app.options, args: ["--workspace", app.root] })
+          : mcpServer(app.root, app.options);
+
+        const error = yield* Effect.flip(
+          server.call("switch_workspace", { root: app.other }, ControlState),
+        );
+
+        expect(error.message).toContain(`pinned to ${pinned}`);
+        expect((yield* app.state).workspace.root).toBe(app.root);
+        yield* server.call("update_brief", { body: "Pinned" }, Schema.Json);
+        expect(yield* fs.readFileString(join(app.root, "brief.md"))).toContain("Pinned");
+        expect(yield* fs.exists(join(app.other, "brief.md"))).toBe(false);
+      }),
+    20_000,
+  );
+}
 
 test("activity exposes only safe item targets, not format IDs or arbitrary tool arguments", () => {
   expect(toolActivity("save_variant", { item: "demo/clip", label: "draft" })).toEqual({

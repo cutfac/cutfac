@@ -25,7 +25,7 @@ import { VariantsToolkit, variantsHandlers } from "./variants.ts";
 export const MCP_VERSION = version;
 
 const INSTRUCTIONS =
-  "Call get_skill and workspace_overview first and act on notices. When available, get_app_state gives desktop focus, playhead (seconds) and selection (time range, cuts, canvas items). Use show to point at an item. For setup use the connection prompt in Settings > AI agents, restart the agent and verify Cutfac is listed. " +
+  "Call get_skill and workspace_overview first and act on notices. When available, get_app_state gives desktop focus, playhead (seconds) and selection (time range, cuts, canvas items, pointers). Use show to point at an item. Use list_workspaces to find the active root and switch_workspace to change it in a desktop-derived session. For setup use the connection prompt in Settings > AI agents, restart the agent and verify Cutfac is listed. " +
   "Use import_local_media for existing local regular files (media or references), add_video_reference for linked videos. Downloads, questions and analysis alone leave the cut untouched. " +
   "Read planning and storyboard books with get_planning. Use its owner and revision in ifMatch for update_planning and create_film_row. " +
   "Planning requests can start without a brief or topic. Return ideas, an outline, concepts, selected changes or alternatives in resolve_feedback.planning and leave media alone. For production from a plan, pass feedbackId alongside film to compose and preserve shot IDs as scene IDs where possible. " +

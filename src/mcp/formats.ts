@@ -87,7 +87,6 @@ export const FormatsToolkit = Toolkit.make(ListFormats, GetFormat, SaveFormat, C
 
 export const formatsHandlers = FormatsToolkit.toLayer(
   Effect.gen(function* () {
-    const ws = yield* Workspace;
     const run = yield* toolRunner;
 
     return FormatsToolkit.of({
@@ -102,6 +101,7 @@ export const formatsHandlers = FormatsToolkit.toLayer(
       get_format: ({ id }) =>
         run(
           Effect.gen(function* () {
+            const ws = yield* Workspace;
             const format = yield* getFormat(id);
 
             return { ...format, absDir: yield* ws.abs(format.dir) };
@@ -111,6 +111,7 @@ export const formatsHandlers = FormatsToolkit.toLayer(
       save_format: (input) =>
         run.write(
           Effect.gen(function* () {
+            const ws = yield* Workspace;
             const format = yield* saveFormat(input);
 
             return { id: format.id, absDir: yield* ws.abs(format.dir) };
@@ -120,6 +121,7 @@ export const formatsHandlers = FormatsToolkit.toLayer(
       check_format: ({ id }) =>
         run(
           Effect.gen(function* () {
+            const ws = yield* Workspace;
             const check = yield* checkFormat(id);
 
             const skills = yield* Effect.forEach(Object.entries(check.skills), ([name, file]) =>

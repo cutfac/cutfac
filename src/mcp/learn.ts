@@ -31,13 +31,13 @@ export const LearnToolkit = Toolkit.make(Learn);
 
 export const learnHandlers = LearnToolkit.toLayer(
   Effect.gen(function* () {
-    const ws = yield* Workspace;
     const run = yield* toolRunner;
 
     return LearnToolkit.of({
       learn: ({ source }) =>
         run.write(
           Effect.gen(function* () {
+            const ws = yield* Workspace;
             const { learned, warnings } = yield* learn(learnInputOf(source));
 
             return {

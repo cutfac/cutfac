@@ -25,13 +25,13 @@ export const BriefToolkit = Toolkit.make(UpdateBrief);
 
 export const briefHandlers = BriefToolkit.toLayer(
   Effect.gen(function* () {
-    const ws = yield* Workspace;
     const run = yield* toolRunner;
 
     return BriefToolkit.of({
       update_brief: (patch) =>
         run.write(
           Effect.gen(function* () {
+            const ws = yield* Workspace;
             const brief = yield* updateBrief(patch);
 
             return { path: yield* ws.abs(BRIEF_FILE), ...brief };

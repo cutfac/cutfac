@@ -11,6 +11,8 @@ import {
   type ControlPresence,
   type ControlRequest,
   type ControlShow,
+  type ControlState,
+  type ControlWorkspace,
   readResponse,
   writeRequest,
 } from "./desktopControlProtocol.ts";
@@ -47,29 +49,39 @@ const connect = Effect.fn("control.connect")(function* () {
   return result.value;
 });
 
-const approvalDeadline = Effect.timeoutOrElse({
-  duration: "50 seconds",
-  orElse: () => Effect.fail(problem("Cutfac Desktop did not respond in time.")),
-});
+const invalidResponse = () => problem("Invalid Cutfac control response.");
+
+const exchangeRaw = Effect.fn("control.exchangeRaw")(
+  function* (socket: Channel, request: ControlRequest) {
+    const line = yield* writeRequest(request).pipe(
+      Effect.mapError(() => problem("Invalid Cutfac control request.")),
+    );
+
+    yield* socket.send(line);
+
+    const reply = yield* readResponse(yield* socket.next).pipe(Effect.mapError(invalidResponse));
+
+    if (!reply.ok) return yield* problem(reply.message);
+
+    return reply;
+  },
+  (effect, _socket, request) =>
+    Effect.timeoutOrElse(effect, {
+      duration: request.op === "switch_workspace" ? "70 seconds" : "50 seconds",
+      orElse: () => Effect.fail(problem("Cutfac Desktop did not respond in time.")),
+    }),
+);
 
 const exchange = Effect.fn("control.exchange")(function* (
   socket: Channel,
   request: ControlRequest,
-) {
-  const line = yield* writeRequest(request).pipe(
-    Effect.mapError(() => problem("Invalid Cutfac control request.")),
-  );
+): Effect.fn.Return<ControlState, ControlError> {
+  const reply = yield* exchangeRaw(socket, request);
 
-  yield* socket.send(line);
-
-  const reply = yield* readResponse(yield* socket.next).pipe(
-    Effect.mapError(() => problem("Invalid Cutfac control response.")),
-  );
-
-  if (!reply.ok) return yield* problem(reply.message);
+  if (!("state" in reply) || reply.state === undefined) return yield* invalidResponse();
 
   return reply.state;
-}, approvalDeadline);
+});
 
 const once = Effect.fn("control.once")(function* (request: ControlRequest) {
   return yield* exchange(yield* connect(), request);
@@ -105,6 +117,10 @@ const manual = () =>
       : "Start Cutfac Dev with bun run desktop:dev and retry.",
     unavailable: true,
   });
+
+const manualIfAbsent = Effect.mapError((error: ControlError) =>
+  error === absent ? manual() : error,
+);
 
 export const DesktopLaunch = Context.Reference<typeof launchPackagedDesktop>(
   "cutfac/DesktopLaunch",
@@ -149,7 +165,7 @@ export const readControl = Effect.fn("readControl")(function* (
                 Schedule.while(({ elapsed }) => elapsed < 9_000),
               ),
             }),
-            Effect.mapError((error) => (error === absent ? manual() : error)),
+            manualIfAbsent,
           );
         }),
     ),
@@ -157,37 +173,76 @@ export const readControl = Effect.fn("readControl")(function* (
 });
 
 export const showControl = (input: ControlShow, meta?: ControlClientMeta) =>
-  once({ ...input, v: 1, op: "show", ...clientFields(meta) }).pipe(
-    Effect.mapError((error) => (error === absent ? manual() : error)),
+  once({ ...input, v: 1, op: "show", ...clientFields(meta) }).pipe(manualIfAbsent);
+
+export const listWorkspacesControl = Effect.fn("listWorkspacesControl")(function* (
+  meta?: ControlClientMeta,
+): Effect.fn.Return<readonly ControlWorkspace[], ControlError> {
+  const reply = yield* connect().pipe(
+    Effect.flatMap((socket) =>
+      exchangeRaw(socket, { v: 1, op: "list_workspaces", ...clientFields(meta) }),
+    ),
+    Effect.scoped,
+    manualIfAbsent,
   );
 
+  if (!("workspaces" in reply)) return yield* invalidResponse();
+
+  return reply.workspaces;
+});
+
+export const switchWorkspaceControl = Effect.fn("switchWorkspaceControl")(function* (
+  root: string,
+  meta?: ControlClientMeta,
+): Effect.fn.Return<ControlState, ControlError> {
+  return yield* once({ v: 1, op: "switch_workspace", root, ...clientFields(meta) });
+}, manualIfAbsent);
+
 export const makePresence = Effect.gen(function* () {
-  const updates = yield* Queue.sliding<ControlPresence>(1);
+  const updates = yield* Queue.sliding<void>(1);
   const latest = yield* Ref.make<Option.Option<ControlPresence>>(Option.none());
+  const attempted = yield* Ref.make<Option.Option<ControlPresence>>(Option.none());
+
+  const snapshot = Effect.andThen(Queue.poll(updates), Ref.get(latest));
+
+  const changed = Effect.gen(function* () {
+    const before = yield* Ref.get(attempted);
+    const after = yield* Ref.get(latest);
+
+    return Option.isSome(after) && Option.getOrUndefined(before) !== after.value;
+  });
 
   const session = Effect.gen(function* () {
-    const socket = yield* connect();
+    const initial = yield* snapshot;
+
+    if (Option.isNone(initial)) return;
+    yield* Ref.set(attempted, initial);
+    const connection = yield* connect();
+    const disconnected = Effect.andThen(connection.closed, Effect.fail(absent));
+
+    // Bun can close a socket without completing its pending write callback.
+    const socket = {
+      ...connection,
+      send: (line: string) => connection.send(line).pipe(Effect.raceFirst(disconnected)),
+    };
 
     while (true) {
-      const current = yield* Ref.get(latest);
+      const current = yield* snapshot;
 
-      if (Option.isNone(current)) return;
+      if (Option.isNone(current) || current.value.root !== initial.value.root) return;
+      yield* Ref.set(attempted, current);
       yield* exchange(socket, { ...current.value, v: 1, op: "presence" });
 
-      const update = yield* Queue.take(updates).pipe(
-        Effect.timeoutOrElse({
-          duration: "20 seconds",
-          orElse: () => Effect.succeed(current.value),
-        }),
-        Effect.raceFirst(Effect.andThen(socket.closed, Effect.fail(absent))),
+      if (yield* changed) continue;
+      yield* Queue.take(updates).pipe(
+        Effect.timeoutOption("20 seconds"),
+        Effect.raceFirst(disconnected),
       );
-
-      yield* Ref.set(latest, Option.some(update));
     }
   }).pipe(Effect.scoped);
 
   yield* Effect.gen(function* () {
-    yield* Ref.set(latest, Option.some(yield* Queue.take(updates)));
+    if (Option.isNone(yield* Ref.get(latest))) yield* Queue.take(updates);
 
     while (true) {
       const result = yield* Effect.result(session);
@@ -198,11 +253,14 @@ export const makePresence = Effect.gen(function* () {
       )
         return yield* Queue.shutdown(updates);
 
-      const next = yield* Queue.take(updates).pipe(Effect.timeoutOption("2 seconds"));
-
-      if (Option.isSome(next)) yield* Ref.set(latest, next);
+      if (yield* changed) continue;
+      yield* Queue.take(updates).pipe(Effect.timeoutOption("2 seconds"));
     }
   }).pipe(Effect.forkScoped);
 
-  return (input: ControlPresence) => Queue.offer(updates, input).pipe(Effect.asVoid);
+  return (input: ControlPresence) =>
+    Ref.set(latest, Option.some(input)).pipe(
+      Effect.andThen(Queue.offer(updates, undefined)),
+      Effect.asVoid,
+    );
 });

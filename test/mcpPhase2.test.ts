@@ -23,7 +23,7 @@ const refused = Effect.fnUntraced(function* (
 });
 
 it.live(
-  "stdio advertises the Phase 2 editing tools",
+  "external stdio advertises the Phase 2 editing and workspace tools",
   () =>
     Effect.gen(function* () {
       const ws = yield* Workspace;
@@ -47,6 +47,8 @@ it.live(
           "undo_item",
           "redo_item",
           "import_local_media",
+          "list_workspaces",
+          "switch_workspace",
         ]),
       );
     }),

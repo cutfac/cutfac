@@ -100,7 +100,6 @@ export const ReviewToolkit = Toolkit.make(VerifyItem, ReviewMedia);
 
 export const reviewHandlers = ReviewToolkit.toLayer(
   Effect.gen(function* () {
-    const ws = yield* Workspace;
     const run = yield* toolRunner;
 
     return ReviewToolkit.of({
@@ -115,6 +114,8 @@ export const reviewHandlers = ReviewToolkit.toLayer(
       review_media: ({ id, file, times, transitions, safeZones }) =>
         run.write(
           Effect.gen(function* () {
+            const ws = yield* Workspace;
+
             const { dir, ...review } = yield* reviewMedia(id, file, {
               times,
               transitions,

@@ -127,12 +127,9 @@ export const EditsToolkit = Toolkit.make(ListOpenFeedback, ResolveFeedback, Save
 
 export const editsHandlers = EditsToolkit.toLayer(
   Effect.gen(function* () {
-    const ws = yield* Workspace;
     const mcpRun = yield* McpRun;
     const memory = yield* ComposeMemory;
     const run = yield* toolRunner;
-
-    const itemAbs = (id: string) => ws.abs(`${ws.config.paths.items}/${id}`);
 
     const guard = (item: string, feedbackId: string) =>
       guardWrite(item, feedbackId).pipe(Effect.provideService(McpRun, mcpRun));
@@ -141,12 +138,13 @@ export const editsHandlers = EditsToolkit.toLayer(
       list_open_feedback: () =>
         run(
           Effect.gen(function* () {
+            const ws = yield* Workspace;
             const open = yield* openFeedback();
             const details = yield* pointerDetailsForCall;
 
             const feedback = yield* Effect.forEach(open, (entry) =>
               Effect.gen(function* () {
-                const absDir = yield* itemAbs(entry.item);
+                const absDir = yield* ws.abs(`${ws.config.paths.items}/${entry.item}`);
 
                 const result = {
                   ...entry,

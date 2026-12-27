@@ -1,17 +1,28 @@
 import { Effect, Schema } from "effect";
 import { Toolkit } from "effect/ai";
 
-import { InvalidRequest } from "../core/errors.ts";
+import { Conflict, InvalidRequest } from "../core/errors.ts";
 import { getItem } from "../core/items.ts";
 import { Workspace } from "../core/workspace.ts";
-import { readControl, showControl } from "../desktopControl.ts";
-import { type ControlError, ControlState } from "../desktopControlProtocol.ts";
+import {
+  listWorkspacesControl,
+  readControl,
+  showControl,
+  switchWorkspaceControl,
+} from "../desktopControl.ts";
+import {
+  type ControlError,
+  ControlState,
+  ControlSwitchWorkspace,
+  ControlWorkspace,
+} from "../desktopControlProtocol.ts";
+import { ComposeMemory } from "./composeMemory.ts";
 import { McpSession } from "./session.ts";
-import { Id, tool, toolRunner } from "./tool.ts";
+import { describe, Id, tool, toolRunner } from "./tool.ts";
 
 const GetAppState = tool("get_app_state", {
   description:
-    "Read the matching Cutfac desktop workspace, open item tabs and focused item, including its playhead (seconds or null) and selection (time range, cuts or canvas items, or null).",
+    "Read the matching Cutfac desktop workspace, open item tabs and focused item, including its playhead (seconds or null) and selection (time range, cuts, canvas items or null). Read selection.pointers for frame regions and times the user pointed at, including staged item pointers.",
   success: ControlState,
   readonly: true,
 });
@@ -26,14 +37,32 @@ const Show = tool("show", {
   success: ControlState,
 });
 
-export const AppToolkit = Toolkit.make(GetAppState, Show);
+const ListWorkspaces = tool("list_workspaces", {
+  description:
+    "List known Cutfac workspaces and show which one is currently active in Cutfac Desktop.",
+  success: Schema.Struct({ workspaces: Schema.Array(ControlWorkspace) }),
+  readonly: true,
+});
+
+const SwitchWorkspace = tool("switch_workspace", {
+  description:
+    "Switch Cutfac Desktop to an existing workspace root and rebind a desktop-derived session to that workspace. Pinned sessions (--workspace or workspace cwd) refuse rebinding.",
+  parameters: Schema.Struct({
+    root: Schema.String.annotate(describe("absolute path to an existing Cutfac workspace folder")),
+  }),
+  success: ControlState,
+});
+
+export const AppToolkit = Toolkit.make(GetAppState, Show, ListWorkspaces, SwitchWorkspace);
 
 const unavailable = (error: ControlError) => new InvalidRequest({ message: error.message });
 
+const decodeSwitch = Schema.decodeEffect(ControlSwitchWorkspace, { onExcessProperty: "error" });
+
 export const appHandlers = AppToolkit.toLayer(
   Effect.gen(function* () {
-    const { root } = yield* Workspace;
     const session = yield* McpSession;
+    const composeMemory = yield* ComposeMemory;
     const run = yield* toolRunner;
 
     const state = Effect.flatMap(session.clientMeta, (meta) => readControl(false, meta)).pipe(
@@ -46,6 +75,7 @@ export const appHandlers = AppToolkit.toLayer(
       show: (input) =>
         run.app(
           Effect.gen(function* () {
+            const { root } = yield* Workspace;
             yield* state;
 
             if (input.time !== undefined && input.id === undefined) {
@@ -61,6 +91,47 @@ export const appHandlers = AppToolkit.toLayer(
             );
 
             return yield* session.observe(shown);
+          }),
+        ),
+      list_workspaces: () =>
+        run.app(
+          Effect.gen(function* () {
+            const workspaces = yield* listWorkspacesControl(yield* session.clientMeta).pipe(
+              Effect.mapError(unavailable),
+            );
+
+            return { workspaces };
+          }),
+        ),
+      switch_workspace: (input) =>
+        run.app(
+          Effect.gen(function* () {
+            const { root: currentRoot } = yield* Workspace;
+
+            if (!session.canRebind) {
+              return yield* new Conflict({
+                message: `This session is pinned to ${currentRoot} and cannot switch workspaces. Start a new session without --workspace and outside a workspace folder to switch workspaces.`,
+              });
+            }
+
+            const valid = yield* decodeSwitch({ root: input.root }).pipe(
+              Effect.mapError(
+                () =>
+                  new InvalidRequest({
+                    message: "Pass an absolute path to an existing Cutfac workspace folder.",
+                  }),
+              ),
+            );
+
+            const switched = yield* switchWorkspaceControl(
+              valid.root,
+              yield* session.clientMeta,
+            ).pipe(Effect.mapError(unavailable));
+
+            yield* session.rebind(switched.workspace.root);
+            yield* composeMemory.clear;
+
+            return yield* session.observe(switched);
           }),
         ),
     });

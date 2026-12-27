@@ -73,13 +73,14 @@ export const OverviewToolkit = Toolkit.make(WorkspaceOverview);
 
 export const overviewHandlers = OverviewToolkit.toLayer(
   Effect.gen(function* () {
-    const ws = yield* Workspace;
     const run = yield* toolRunner;
 
     return OverviewToolkit.of({
       workspace_overview: () =>
         run(
           Effect.gen(function* () {
+            const ws = yield* Workspace;
+
             const [items, { formats, unreadable }, feedback, copies, learned, plan, brief] =
               yield* Effect.all(
                 [

@@ -1,6 +1,7 @@
 import { Schema } from "effect";
 
 import { byteLength, MAX_FILE_NAME_BYTES } from "./core/fileName.ts";
+import { FrameBox, insideFrame } from "./core/schemaFields.ts";
 
 export const BACKGROUND_LAUNCH_FLAG = "--background-launch";
 
@@ -46,13 +47,33 @@ export const ControlTimeRange = Schema.Struct({
   until: nonNegative,
 }).check(Schema.makeFilter((value) => value.until >= value.from));
 
+export const ControlPointerRegion = FrameBox.check(insideFrame);
+
+export type ControlPointerRegion = typeof ControlPointerRegion.Type;
+
+export const ControlPointer = Schema.Struct({
+  time: nonNegative,
+  end: Schema.optionalKey(nonNegative),
+  region: Schema.optionalKey(ControlPointerRegion),
+  media: Schema.optionalKey(item),
+}).check(Schema.makeFilter((value) => value.end === undefined || value.end >= value.time));
+
+export type ControlPointer = typeof ControlPointer.Type;
+
+const pointers = Schema.NonEmptyArray(ControlPointer).check(Schema.isMaxLength(16));
+
 export const ControlSelection = Schema.Struct({
   range: Schema.optionalKey(ControlTimeRange),
   cuts: Schema.optionalKey(selectionIds),
   items: Schema.optionalKey(selectionIds),
+  pointers: Schema.optionalKey(pointers),
 }).check(
   Schema.makeFilter(
-    (value) => value.range !== undefined || value.cuts !== undefined || value.items !== undefined,
+    (value) =>
+      value.range !== undefined ||
+      value.cuts !== undefined ||
+      value.items !== undefined ||
+      value.pointers !== undefined,
   ),
 );
 
@@ -76,6 +97,18 @@ const validFocusState = Schema.makeFilter(
 export const ControlState = state.check(validFocusState);
 
 export type ControlState = typeof ControlState.Type;
+
+export const ControlWorkspace = Schema.Struct({
+  root,
+  name: Schema.String,
+  active: Schema.Boolean,
+});
+
+export type ControlWorkspace = typeof ControlWorkspace.Type;
+
+export const ControlSwitchWorkspace = Schema.Struct({ root });
+
+export type ControlSwitchWorkspace = typeof ControlSwitchWorkspace.Type;
 
 const show = Schema.Struct({
   root,
@@ -128,6 +161,13 @@ const v = Schema.Literal(1);
 
 const Request = Schema.Union([
   Schema.Struct({ v, op: Schema.Literal("state"), ...ControlClientMeta.fields }),
+  Schema.Struct({ v, op: Schema.Literal("list_workspaces"), ...ControlClientMeta.fields }),
+  Schema.Struct({
+    v,
+    op: Schema.Literal("switch_workspace"),
+    ...ControlSwitchWorkspace.fields,
+    ...ControlClientMeta.fields,
+  }),
   Schema.Struct({
     v,
     op: Schema.Literal("show"),
@@ -143,8 +183,16 @@ export type ControlRequest = typeof Request.Type;
 
 const Response = Schema.Union([
   Schema.Struct({ v, ok: Schema.Literal(true), state: ControlState }),
+  Schema.Struct({
+    v,
+    ok: Schema.Literal(true),
+    workspaces: Schema.Array(ControlWorkspace),
+    state: Schema.optionalKey(ControlState),
+  }),
   Schema.Struct({ v, ok: Schema.Literal(false), message: Schema.NonEmptyString }),
 ]);
+
+export type ControlResponse = typeof Response.Type;
 
 const strict = { onExcessProperty: "error" } as const;
 

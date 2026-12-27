@@ -55,12 +55,20 @@ export const ExternalAccessSnapshot = Schema.Struct({
 
 export type ExternalAccessSnapshot = typeof ExternalAccessSnapshot.Type;
 
+export const ControlOperation = Schema.Literals([
+  "state",
+  "show",
+  "presence",
+  "list_workspaces",
+  "switch_workspace",
+]);
+
 export const ApprovalPrompt = Schema.Struct({
   id: Schema.String.check(Schema.isUUID(4)),
   clientKey: clientKeySchema,
   label: clientLabelSchema,
   version: Schema.optionalKey(clientLabelSchema),
-  operation: Schema.Literals(["state", "show", "presence"]),
+  operation: ControlOperation,
 });
 
 export type ApprovalPrompt = typeof ApprovalPrompt.Type;

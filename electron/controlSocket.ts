@@ -11,6 +11,7 @@ import {
   type ControlRequest,
   type ControlShow,
   type ControlState,
+  type ControlWorkspace,
   readRequest,
   writeResponse,
 } from "../src/desktopControlProtocol.ts";
@@ -29,6 +30,8 @@ export interface Host {
   readonly state: Effect.Effect<ControlState, ControlError>;
   readonly show: (input: ControlShow) => Effect.Effect<void, ControlError>;
   readonly presence: (records: readonly ControlPresence[]) => Effect.Effect<void>;
+  readonly listWorkspaces?: Effect.Effect<readonly ControlWorkspace[], ControlError>;
+  readonly switchWorkspace?: (root: string) => Effect.Effect<ControlState, ControlError>;
   readonly authorize?: (
     request: ControlRequest,
     client: NormalizedClient,
@@ -67,6 +70,7 @@ const handler = (host: Host, clients: ReadonlySet<Socket>) => {
   const active = new Map<Socket, ControlPresence>();
   const socketClients = new Map<Socket, string>();
   const lock = Semaphore.makeUnsafe(1);
+  const switchLock = Semaphore.makeUnsafe(1);
   const publish = () => host.presence([...active.values()]);
 
   const disconnect = (matches: (socket: Socket) => boolean) =>
@@ -93,9 +97,18 @@ const handler = (host: Host, clients: ReadonlySet<Socket>) => {
     if (active.has(socket) && request.op !== "presence")
       return yield* problem("Expected a presence update.");
 
+    if (request.op === "switch_workspace") return { switchTo: request.root };
+
+    if (request.op === "list_workspaces") {
+      if (host.listWorkspaces === undefined)
+        return yield* problem("Workspace listing is not available.");
+
+      return { workspaces: yield* host.listWorkspaces };
+    }
+
     const state = yield* host.state;
 
-    if (request.op === "state") return state;
+    if (request.op === "state") return { state };
 
     if (request.root !== state.workspace.root)
       return yield* problem(
@@ -111,7 +124,21 @@ const handler = (host: Host, clients: ReadonlySet<Socket>) => {
       yield* publish();
     }
 
-    return state;
+    return { state };
+  });
+
+  const switchWorkspace = Effect.fn("control.switchWorkspace")(function* (root: string) {
+    if (host.switchWorkspace === undefined)
+      return yield* problem("Workspace switching is not available.");
+
+    const state = yield* switchLock.withPermit(host.switchWorkspace(root)).pipe(
+      Effect.timeoutOrElse({
+        duration: "20 seconds",
+        orElse: () => Effect.fail(problem("Timed out waiting for Cutfac to switch workspaces.")),
+      }),
+    );
+
+    return { state };
   });
 
   const handle = Effect.fn("control.handle")(function* (socket: Socket) {
@@ -138,8 +165,10 @@ const handler = (host: Host, clients: ReadonlySet<Socket>) => {
 
       if (host.authorize) yield* host.authorize(request, client);
 
-      const state = yield* lock.withPermit(dispatch(socket, request)).pipe(deadline);
-      yield* reply(connection, { v: 1, ok: true, state }).pipe(deadline);
+      const result = yield* lock.withPermit(dispatch(socket, request)).pipe(deadline);
+      // Switching clears presence, which takes the dispatch lock again.
+      const response = "switchTo" in result ? yield* switchWorkspace(result.switchTo) : result;
+      yield* reply(connection, { v: 1, ok: true, ...response }).pipe(deadline);
 
       return request.op === "presence";
     });

@@ -230,7 +230,6 @@ const withoutCanvas = (planning: Planning) => ({
 
 export const itemsHandlers = ItemsToolkit.toLayer(
   Effect.gen(function* () {
-    const ws = yield* Workspace;
     const run = yield* toolRunner;
 
     return ItemsToolkit.of({
@@ -272,6 +271,7 @@ export const itemsHandlers = ItemsToolkit.toLayer(
       get_item: ({ id }) =>
         run(
           Effect.gen(function* () {
+            const ws = yield* Workspace;
             const item = yield* getItem(id);
 
             const docs = yield* Effect.forEach(item.docs, (name) =>
@@ -321,6 +321,7 @@ export const itemsHandlers = ItemsToolkit.toLayer(
       create_item: (input) =>
         run.write(
           Effect.gen(function* () {
+            const ws = yield* Workspace;
             const item = yield* createCountedItem(input);
 
             return {

@@ -2,7 +2,11 @@ import { Context, type Deferred, Effect, Layer, Option, Ref } from "effect";
 import type { BrowserWindow, WebFrameMain } from "electron";
 
 import type { Delivery } from "../src/core/schema.ts";
-import type { ControlState, ControlPresence } from "../src/desktopControlProtocol.ts";
+import type {
+  ControlState,
+  ControlPresence,
+  ControlWorkspace,
+} from "../src/desktopControlProtocol.ts";
 import type { Locale } from "../web/src/i18n/locale.ts";
 
 interface BoardSnapshot {
@@ -28,6 +32,8 @@ export class AppState extends Context.Service<
     readonly showDelivery: Ref.Ref<Option.Option<ShowDelivery>>;
     readonly presence: Ref.Ref<readonly ControlPresence[]>;
     readonly clearPresence: Ref.Ref<Effect.Effect<void>>;
+    readonly listWorkspaces: Ref.Ref<Effect.Effect<readonly ControlWorkspace[]>>;
+    readonly switchWorkspace: Ref.Ref<(root: string) => Effect.Effect<boolean>>;
     readonly locale: Ref.Ref<Locale>;
     readonly followUp: Ref.Ref<Delivery>;
     /** The dev build's data folder while its Dev Panel tries the free version, where the server counts videos. */
@@ -44,6 +50,10 @@ export class AppState extends Context.Service<
     showDelivery: Ref.make(Option.none<ShowDelivery>()),
     presence: Ref.make<readonly ControlPresence[]>([]),
     clearPresence: Ref.make<Effect.Effect<void>>(Effect.void),
+    listWorkspaces: Ref.make<Effect.Effect<readonly ControlWorkspace[]>>(Effect.succeed([])),
+    switchWorkspace: Ref.make<(root: string) => Effect.Effect<boolean>>(() =>
+      Effect.succeed(false),
+    ),
     locale: Ref.make<Locale>("en"),
     followUp: Ref.make<Delivery>("steer"),
     freeVersionData: Ref.make(Option.none<string>()),

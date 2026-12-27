@@ -3,13 +3,20 @@ import { expect, test } from "bun:test";
 import { Context } from "effect";
 import { Tool } from "effect/ai";
 
-import { MCP_READ_TOOLS, MCP_WRITE_TOOLS, type McpLaunch } from "../src/core/agents.ts";
+import {
+  MCP_APP_READ_TOOLS,
+  MCP_APP_WRITE_TOOLS,
+  MCP_READ_TOOLS,
+  MCP_WRITE_TOOLS,
+  type McpLaunch,
+} from "../src/core/agents.ts";
 import {
   claudeImportFlags,
   codexImportConfig,
   codexImportPermissions,
 } from "../src/core/importRun.ts";
 import type { CodexListed } from "../src/core/mcpServers.ts";
+import { AppToolkit } from "../src/mcp/app.ts";
 import { CutfacToolkit } from "../src/mcp/server.ts";
 
 const SERVER: McpLaunch = { command: "cutfac", args: ["mcp", "--workspace", "/w"] };
@@ -32,6 +39,19 @@ test("every MCP tool is either a read tool or a write tool, matching its readonl
     expect({ name: tool.name, readonly }).toEqual({ name: tool.name, readonly: reads });
     expect(reads).not.toBe(WRITE_TOOLS.has(tool.name));
   }
+});
+
+test("desktop tool permissions partition the app toolkit by readonly annotation", () => {
+  const tools = Object.values(AppToolkit.tools);
+
+  const names = (readonly: boolean) =>
+    tools
+      .filter((tool) => Context.get(tool.annotations, Tool.Readonly) === readonly)
+      .map((tool) => tool.name)
+      .toSorted();
+
+  expect(names(true)).toEqual(MCP_APP_READ_TOOLS.toSorted());
+  expect(names(false)).toEqual(MCP_APP_WRITE_TOOLS.toSorted());
 });
 
 const LINK = "https://packs.example.com/reels";

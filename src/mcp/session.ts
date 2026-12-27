@@ -8,14 +8,15 @@ import {
   Result,
   Schema,
   Scope,
+  Semaphore,
   Stdio,
   Stream,
   SynchronizedRef,
   type Types,
 } from "effect";
 
-import { Conflict, InvalidRequest } from "../core/errors.ts";
-import { Workspace } from "../core/workspace.ts";
+import { Conflict, InvalidRequest, type WorkspaceError } from "../core/errors.ts";
+import { Workspace, type WorkspaceService } from "../core/workspace.ts";
 import * as Desktop from "../desktopControl.ts";
 import {
   type ControlClientMeta,
@@ -63,6 +64,8 @@ const activities = new Map<string, { label: string; target?: "id" | "item" }>([
   ["workspace_overview", { label: "Reading workspace" }],
   ["get_skill", { label: "Loading guide" }],
   ["get_app_state", { label: "Checking app state" }],
+  ["list_workspaces", { label: "Listing workspaces" }],
+  ["switch_workspace", { label: "Switching workspace" }],
   ["show", { label: "Showing in Cutfac", target: "id" }],
   ["send_feedback_to_cutfac", { label: "Sending feedback" }],
 ]);
@@ -107,12 +110,23 @@ export const McpSession = Context.Reference<{
     info: ToolActivity,
     effect: Effect.Effect<A, E, R>,
   ) => Effect.Effect<A, E, R>;
+  readonly workspace: Effect.Effect<Option.Option<WorkspaceService>>;
+  readonly canRebind: boolean;
+  readonly rebind: (
+    nextRoot: string,
+  ) => Effect.Effect<WorkspaceService, Conflict | InvalidRequest | WorkspaceError>;
 }>("cutfac/mcp/Session", {
   defaultValue: () => ({
     check: Effect.void,
     observe: Effect.succeed,
     clientMeta: Effect.undefined,
     track: (_info, effect) => effect,
+    workspace: Effect.succeedNone,
+    canRebind: false,
+    rebind: (nextRoot) =>
+      Effect.fail(
+        new Conflict({ message: `This session cannot switch workspaces to ${nextRoot}.` }),
+      ),
   }),
 });
 
@@ -147,9 +161,9 @@ const activityFields = ({ activity, itemId }: ToolActivity = {}) => {
 export const sessionLayer = (agent: Option.Option<string>, desktop: boolean, dir: string) =>
   Layer.effectContext(
     Effect.gen(function* () {
-      const { root } = yield* Workspace;
+      const initialWorkspace = yield* Workspace;
 
-      if (desktop && root !== dir) {
+      if (desktop && initialWorkspace.root !== dir) {
         return yield* new InvalidRequest({
           message: `Cutfac workspace ${dir} changed. Reconnect to try again.`,
         });
@@ -158,6 +172,12 @@ export const sessionLayer = (agent: Option.Option<string>, desktop: boolean, dir
       const services =
         yield* Effect.context<Effect.Services<ReturnType<typeof Desktop.readControl>>>();
 
+      const workspaceServices =
+        yield* Effect.context<Layer.Services<ReturnType<typeof Workspace.layer>>>();
+
+      const workspaceRef = yield* Ref.make(initialWorkspace);
+      const currentRoot = Effect.map(Ref.get(workspaceRef), (ws) => ws.root);
+      const rebindLock = Semaphore.makeUnsafe(1);
       const mismatch = yield* Ref.make(Option.none<string>());
 
       const activity = yield* SynchronizedRef.make<SessionActivity>({
@@ -182,6 +202,8 @@ export const sessionLayer = (agent: Option.Option<string>, desktop: boolean, dir
       );
 
       const observe = Effect.fn("McpSession.observe")(function* (state: ControlState) {
+        const root = yield* currentRoot;
+
         if (desktop) {
           const active = state.workspace.root;
           yield* Ref.set(mismatch, active === root ? Option.none() : Option.some(active));
@@ -199,6 +221,7 @@ export const sessionLayer = (agent: Option.Option<string>, desktop: boolean, dir
 
             if (Result.isSuccess(read)) return yield* Effect.asVoid(observe(read.success));
 
+            const root = yield* currentRoot;
             const observed = yield* Ref.get(mismatch);
 
             if (Option.isSome(observed)) return yield* mismatchError(root, observed.value);
@@ -225,7 +248,7 @@ export const sessionLayer = (agent: Option.Option<string>, desktop: boolean, dir
             const top = next.active.at(-1);
 
             yield* publish({
-              root,
+              root: yield* currentRoot,
               agent: Option.getOrElse(agent, () => clientInfo.name),
               clientInfo,
               working: top !== undefined,
@@ -235,6 +258,33 @@ export const sessionLayer = (agent: Option.Option<string>, desktop: boolean, dir
             return next;
           }),
         );
+
+      const rebind = Effect.fn("McpSession.rebind")(function* (nextRoot: string) {
+        if (!desktop) {
+          return yield* new Conflict({
+            message: `This session is pinned to ${yield* currentRoot} (started via --workspace or inside a workspace folder) and cannot switch workspaces. Start a new session outside a workspace folder without --workspace to switch workspaces.`,
+          });
+        }
+
+        const built = yield* Effect.provideContext(
+          Layer.build(Workspace.layer(nextRoot)).pipe(Effect.scoped),
+          workspaceServices,
+        );
+
+        const opened = Context.get(built, Workspace);
+
+        if (opened.root !== nextRoot) {
+          return yield* new InvalidRequest({
+            message: `Cutfac workspace ${nextRoot} changed. Reconnect to try again.`,
+          });
+        }
+
+        yield* Ref.set(workspaceRef, opened);
+        yield* Ref.set(mismatch, Option.none());
+        yield* change((last) => last);
+
+        return opened;
+      }, rebindLock.withPermit);
 
       const track = <A, E, R>(info: ToolActivity, effect: Effect.Effect<A, E, R>) =>
         Effect.acquireUseRelease(
@@ -275,8 +325,14 @@ export const sessionLayer = (agent: Option.Option<string>, desktop: boolean, dir
         ),
       );
 
-      return Context.make(McpSession, { check, observe, clientMeta, track }).pipe(
-        Context.add(Stdio.Stdio, Stdio.make({ ...stdio, stdin })),
-      );
+      return Context.make(McpSession, {
+        check,
+        observe,
+        clientMeta,
+        track,
+        workspace: Effect.asSome(Ref.get(workspaceRef)),
+        canRebind: desktop,
+        rebind,
+      }).pipe(Context.add(Stdio.Stdio, Stdio.make({ ...stdio, stdin })));
     }),
   );

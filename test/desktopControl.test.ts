@@ -11,13 +11,17 @@ import { AppData } from "../src/core/appData.ts";
 import {
   DesktopLaunch,
   launchPackagedDesktop,
+  listWorkspacesControl,
   makePresence,
   readControl,
   showControl,
+  switchWorkspaceControl,
 } from "../src/desktopControl.ts";
 import {
   ControlError,
+  type ControlPointer,
   type ControlPresence,
+  type ControlRequest,
   type ControlShow,
   readRequest,
   readResponse,
@@ -32,21 +36,30 @@ const root = "/studio";
 
 const state = { workspace: { root, name: "작업실" }, tabs: ["demo/clip"], focusedItem: null };
 
+const region = { x: 0.5, y: 0, w: 0.5, h: 1 };
+
+const pointer = { time: 1, end: 2, region, media: "media/clip.mov" };
+
 const focused = {
   ...state,
   focusedItem: "demo/clip",
   playhead: 1.25,
-  selection: { range: { from: 1, until: 3 }, cuts: ["opening", "door"], items: ["note"] },
+  selection: {
+    range: { from: 1, until: 3 },
+    cuts: ["opening", "door"],
+    items: ["note"],
+    pointers: [{ time: 0 }, pointer],
+  },
 } as const;
 
-const working = {
-  v: 1,
-  op: "presence",
+const idle = {
   root,
   agent: "codex",
   clientInfo: { name: "Codex", version: "1" },
-  working: true,
-} as const;
+  working: false,
+};
+
+const working = { ...idle, v: 1, op: "presence", working: true } as const;
 
 it.effect(
   "v1 carries optional caller identity and working activity alongside legacy requests",
@@ -84,6 +97,10 @@ it.effect("v1 rejects idle details, malformed or unsafe activity, and excess cli
       { v: 1, op: "state", agent: "bad\0agent" },
       { v: 1, op: "state", client: { name: "Editor", version: "x".repeat(129) } },
       { v: 1, op: "state", client: working.clientInfo, extra: true },
+      { v: 1, op: "list_workspaces", root },
+      { v: 1, op: "switch_workspace", root, extra: true },
+      { v: 1, op: "switch_workspace", root: "/studio/../other" },
+      { v: 1, op: "switch_workspace", root: "relative" },
     ] as const) {
       yield* Effect.flip(readRequest(JSON.stringify(request)));
       yield* Effect.flip(writeRequest(request));
@@ -97,10 +114,35 @@ it.effect("v1 accepts legacy snapshots, explicit absence, point selections and t
       state,
       { ...state, playhead: null, selection: null },
       { ...focused, playhead: 0, selection: { range: { from: 0, until: 0 } } },
+      { ...focused, selection: { pointers: [pointer] } },
       focused,
-    ]) {
+    ] as const) {
       const response = { v: 1, ok: true, state: snapshot } as const;
       expect(yield* readResponse(JSON.stringify(response))).toEqual(response);
+    }
+  }),
+);
+
+const pointerResponse = (pointers: readonly ControlPointer[]) =>
+  readResponse(JSON.stringify({ v: 1, ok: true, state: { ...focused, selection: { pointers } } }));
+
+it.effect("v1 limits selection pointers to 1–16 closed, in-frame, workspace-relative targets", () =>
+  Effect.gen(function* () {
+    yield* pointerResponse(Array.from({ length: 16 }, () => pointer));
+
+    for (const invalid of [
+      [],
+      Array.from({ length: 17 }, () => pointer),
+      [{ ...pointer, time: -1 }],
+      [{ ...pointer, end: 0.5 }],
+      [{ ...pointer, region: { ...region, x: -0.1 } }],
+      [{ ...pointer, region: { ...region, w: 0.5002 } }],
+      [{ ...pointer, region: { ...region, h: 0 } }],
+      [{ ...pointer, media: "media/../outside" }],
+      [{ ...pointer, extra: true }],
+      [{ ...pointer, region: { ...region, extra: true } }],
+    ]) {
+      yield* Effect.flip(pointerResponse(invalid));
     }
   }),
 );
@@ -142,9 +184,10 @@ const fixture = Effect.gen(function* () {
   const socket = `${folder}/mcp.sock`;
   const shown: ControlShow[] = [];
   const changes = yield* Queue.unbounded<readonly ControlPresence[]>();
+  const active = yield* Ref.make(state);
 
   const listen = listenControl(dir, {
-    state: Effect.succeed(state),
+    state: Ref.get(active),
     show: (input) =>
       Effect.sync(() => {
         shown.push(input);
@@ -160,6 +203,7 @@ const fixture = Effect.gen(function* () {
     listen,
     shown,
     changes,
+    active,
     local: Effect.provideService(AppData, Option.some(dir)),
   };
 });
@@ -197,6 +241,61 @@ it.live("an unnamed workspace publishes the focused playhead and selection over 
     });
 
     expect(yield* readControl(false).pipe(local)).toEqual(unnamed);
+  }),
+);
+
+it.live(
+  "workspace requests carry caller identity without needing a ready board or launching one",
+  () =>
+    Effect.gen(function* () {
+      const { dir, local } = yield* fixture;
+      const meta = { agent: "codex", client: working.clientInfo };
+      const list = listWorkspacesControl(meta).pipe(local);
+      const open = switchWorkspaceControl(root, meta).pipe(local);
+      const noLaunch = Effect.provideService(DesktopLaunch, Effect.die("unexpected cold launch"));
+      expect((yield* Effect.flip(list.pipe(noLaunch))).unavailable).toBe(true);
+      expect((yield* Effect.flip(open.pipe(noLaunch))).unavailable).toBe(true);
+      const workspace = { ...state.workspace, active: false };
+      const requests: ControlRequest[] = [];
+
+      yield* listenControl(dir, {
+        state: Effect.fail(new ControlError({ message: "No board" })),
+        show: () => Effect.void,
+        presence: () => Effect.void,
+        authorize: (request) =>
+          Effect.sync(() => {
+            requests.push(request);
+          }),
+        listWorkspaces: Effect.succeed([workspace]),
+        switchWorkspace: (target) =>
+          target === root
+            ? Effect.succeed(state)
+            : Effect.fail(new ControlError({ message: "Refused" })),
+      });
+
+      expect(yield* list).toEqual([workspace]);
+      expect(yield* open).toEqual(state);
+      expect(requests).toEqual([
+        { v: 1, op: "list_workspaces", ...meta },
+        { v: 1, op: "switch_workspace", root, ...meta },
+      ]);
+      expect((yield* Effect.flip(switchWorkspaceControl("/other").pipe(local))).message).toBe(
+        "Refused",
+      );
+    }),
+);
+
+it.effect("v1 rejects workspace records with extras, relative roots or no active flag", () =>
+  Effect.gen(function* () {
+    const workspace = { ...state.workspace, active: false };
+
+    for (const entry of [
+      { ...workspace, extra: true },
+      { ...workspace, root: "../work" },
+      state.workspace,
+    ]) {
+      yield* Effect.flip(readResponse(JSON.stringify({ v: 1, ok: true, workspaces: [entry] })));
+    }
   }),
 );
 
@@ -264,16 +363,13 @@ it.live(
     Effect.gen(function* () {
       const { socket, listen, shown, local, changes } = yield* fixture;
       yield* listen;
+      expect((yield* Effect.flip(listWorkspacesControl().pipe(local))).message).toBe(
+        "Workspace listing is not available.",
+      );
+      expect((yield* Effect.flip(switchWorkspaceControl(root).pipe(local))).message).toBe(
+        "Workspace switching is not available.",
+      );
       const show = { v: 1, op: "show", root };
-
-      const presence = {
-        v: 1,
-        op: "presence",
-        agent: "A",
-        working: true,
-        clientInfo: { name: "B", version: "1" },
-        root,
-      };
 
       for (const line of [
         "{",
@@ -285,9 +381,9 @@ it.live(
           { ...show, id: "a/../b" },
           { ...show, time: 0 },
           { ...show, id: "demo", time: -1 },
-          { ...presence, root: "/other" },
-          { ...presence, clientInfo: { ...presence.clientInfo, extra: true } },
-          { ...presence, agent: "x".repeat(129) },
+          { ...working, root: "/other" },
+          { ...working, clientInfo: { ...working.clientInfo, extra: true } },
+          { ...working, agent: "x".repeat(129) },
         ].map((value) => JSON.stringify(value)),
       ]) {
         expect(JSON.parse(yield* raw(socket, line))).toMatchObject({ v: 1, ok: false });
@@ -353,6 +449,23 @@ it.live("close preserves a replacement and the next startup recovers a dead sock
   }),
 );
 
+it.effect("presence follows a workspace switch without backoff while the old socket closes", () =>
+  Effect.gen(function* () {
+    const { active, listen, changes, local } = yield* fixture;
+    const { clearPresence } = yield* listen;
+    const publish = yield* makePresence.pipe(local);
+    const next = Queue.take(changes);
+    yield* publish(idle);
+    expect(yield* next).toEqual([idle]);
+
+    const moved = { ...idle, root: "/other" };
+    yield* Ref.set(active, { ...state, workspace: { ...state.workspace, root: moved.root } });
+    yield* Effect.all([clearPresence, publish(moved)], { concurrency: "unbounded" });
+    expect(yield* next).toEqual([]);
+    expect(yield* next).toEqual([moved]);
+  }),
+);
+
 it.live(
   "presence updates replace one connection and scope close removes only that connection",
   () =>
@@ -360,13 +473,6 @@ it.live(
       const { listen, changes, local } = yield* fixture;
       yield* listen;
       const next = Queue.take(changes).pipe(Effect.timeout("2 seconds"));
-
-      const idle = {
-        root,
-        agent: "Agent",
-        clientInfo: { name: "Client", version: "1" },
-        working: false,
-      };
 
       const busy = { ...idle, working: true };
       yield* Effect.scoped(

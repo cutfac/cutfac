@@ -2,6 +2,7 @@ import { Effect, Option, Ref, Schema } from "effect";
 import type { IpcMainEvent, IpcMainInvokeEvent } from "electron";
 
 import type { CreateFailure, LibraryWorkspaces } from "../web/src/desktop.ts";
+import { workspacesForControl } from "./controlHost.ts";
 import { pickWorkspace } from "./dialogs.ts";
 import {
   NEW_WORKSPACE_CHANNEL,
@@ -55,6 +56,23 @@ export function handleWorkspaces(host: WorkspacesHost) {
   });
 
   const inLibrary = Effect.flatMap(loadLibrary, listWorkspaces);
+
+  const listForControl = Effect.gen(function* () {
+    const found = yield* Effect.tryPromise(() => runInMain(inLibrary)).pipe(
+      Effect.orElseSucceed(() => []),
+    );
+
+    return workspacesForControl(
+      found.map(({ path, name }) => ({ root: path, name })),
+      yield* Ref.get(current),
+    );
+  });
+
+  const switchForControl = (root: string) =>
+    Effect.tryPromise(() => runInMain(switchTo(root))).pipe(Effect.orElseSucceed(() => false));
+
+  Effect.runSync(Ref.set(appState.listWorkspaces, listForControl));
+  Effect.runSync(Ref.set(appState.switchWorkspace, switchForControl));
 
   answer(OPEN_WORKSPACE_CHANNEL, host.isFromApp, ANY_INPUT, () => choose);
   answer(WORKSPACES_CHANNEL, host.isFromApp, ANY_INPUT, () =>

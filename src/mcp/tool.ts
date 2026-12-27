@@ -1,7 +1,9 @@
 import {
+  Context,
   type Crypto,
   Effect,
   type FileSystem,
+  Option,
   type Path,
   Predicate,
   Schema,
@@ -21,7 +23,7 @@ import {
   WorkspaceError,
 } from "../core/errors.ts";
 import { answeredWithError } from "../core/logFile.ts";
-import type { Workspace } from "../core/workspace.ts";
+import { Workspace } from "../core/workspace.ts";
 import { FreeLimitReached } from "../plan.ts";
 import { type McpRun, guardRun } from "./runGuard.ts";
 import { McpSession } from "./session.ts";
@@ -113,14 +115,22 @@ type ToolServices =
   | ChildProcessSpawner.ChildProcessSpawner
   | McpRun;
 
-/** Runs a core operation as a tool's result, with the services captured when the server starts. */
+/** Resolve the session workspace for each call, falling back to the board's startup workspace. */
 export const toolRunner = Effect.gen(function* () {
   const services = yield* Effect.context<ToolServices>();
   const session = yield* McpSession;
 
-  const call = <A, E extends { readonly message: string }>(
+  const call = Effect.fnUntraced(function* <A, E extends { readonly message: string }>(
     effect: Effect.Effect<A, E, ToolServices>,
-  ) => Effect.provideContext(effect, services).pipe(logFailure);
+  ) {
+    const current = yield* session.workspace;
+
+    const context = Option.isSome(current)
+      ? Context.add(services, Workspace, current.value)
+      : services;
+
+    return yield* Effect.provideContext(effect, context).pipe(logFailure);
+  });
 
   const run = <A, E extends { readonly message: string }>(
     effect: Effect.Effect<A, E, ToolServices>,
