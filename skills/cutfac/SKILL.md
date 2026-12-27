@@ -11,7 +11,13 @@ for structured fields; write media directly into folders.
 
 ## Start of every task
 
-1. `workspace_overview` first; act on its `notices`.
+1. Call `get_skill` and `workspace_overview` first; act on `notices`. Work directly with Cutfac
+   tools. When available, call `get_app_state` for the focused item, `playhead` (seconds) and
+   `selection` (range in seconds, cut IDs or canvas item IDs). Missing or null means no reported
+   value, not time zero. Use `show({ id, time })`
+   to point at an existing item (optional time in seconds), or `show({})` to bring the app forward.
+   If the workspace changed, ask the user to switch back or reconnect. For setup, use the connection
+   prompt in Settings → AI agents, restart the agent and verify Cutfac is listed.
 2. Read `brief.md` and `about.md` when present. A `> Not read yet` section was only scraped: read
    its source and rewrite it before relying on it (see Learn). Never invent features or UI; show
    only screens and footage the user gave.
@@ -35,6 +41,10 @@ for structured fields; write media directly into folders.
   `create_item` with its `id` brings it in as is. Always make new videos with `create_item`, never
   by writing `item.yaml`: Cutfac counts one it didn't make when you start on it. The board's new
   video box titles from the request; retitle once you know the video.
+- **History:** For a requested step back or forward, use `undo_item` or `redo_item` with `id`
+  and `ifMatch: { owner, history, film }` from `get_item` (`owner` is `doc.created` or `""`,
+  tokens come from `revisions`). Wait for board runs on the item to finish. On any conflict,
+  reread and reconcile before retrying; never drop checks. If your run ended, stop.
 
 ## Learn
 
@@ -149,6 +159,8 @@ When no template exists, or the user asks for one that fits them, make one for t
 
 A user can start with no topic, link, script or direct request. In an empty workspace suggest self-contained subjects immediately; use learned material and attachments; separate evidence from creative assumptions.
 
+For direct changes to an existing book, call `get_planning({ id })`. Pass `ifMatch: { owner, planning: revision }` from its top-level fields on each write. `update_planning` takes one `change`: draft or checkpoint with the base version ID and `expected` draft token (null if absent), fork a version into a new `row`, or edit the canvas. To turn a live film into a storyboard, use `create_film_row` with the production request ID, `get_item.revisions.film` as `revision`, and one shot per scene in order with an absolute frame. Use the returned book and revision next.
+
 Check `list_open_feedback` or `get_item` and use its saved snapshot even over a newer draft. Leave files alone while planning except requested color artwork. `resolve_feedback` takes a short resolution and one `planning` result.
 
 - `ideas`: vary the openings and payoffs. For each idea, give `why` (your read of why viewers would stay), `basis` (what it takes from the material, citing each source; omit if it uses none) and a practical `approach` (an original treatment you can make from scratch). Return one top-level `recommendation` for the set: a 1-based `number` and a `reason` tied to the brief or material.
@@ -176,6 +188,8 @@ The board's video and selection give each message context. Only change the cut w
 
 `get_item` lists what's available, not what to use. Use only files and links the user attached or named in this request or an earlier request it builds on.
 
+To add an existing local regular file, use `import_local_media({ id, source, target, ifMatch: { owner } })` with an absolute source path, not a symlink. Choose `media` for an item video or image, `references` for source material. Use the returned `path`; names may change.
+
 Other workspace videos attached to a request are live, read-only references, not snapshots. Find them by message ID in `pointerDetails`. Read only what this request needs, using the given paths or `compose` and `get_item` with the reference ID alone. Never edit, render or export a referenced video, or carry it into later requests. Report a missing or replaced source instead of substituting another video. Videos kept on an item (`kept` in `get_item`) come with every run on it; the user manages that list on the board, so read them and never edit them or the list.
 
 For an attached `part`, start with its saved `excerpt` (scenes as composition JSON, assets relative to the source folder) and `frame` when present. They show what the user saw when sending. `part.shot` names storyboard cuts of the other video; read their intent, lines and style frames with `get_item` on that video. A part with no timecode or box is the whole saved version the user picked. `part.now` gives the current position in seconds, `gone` or `unknown`. If the source is missing or replaced, use only the saved files.
@@ -190,7 +204,9 @@ An edit request points at a range (`timecode` to `end`), a box (`region`), or bo
 
 Board drops or pastes stay in the item's `references/` folder (folders keep structure). Open the request's `attachments`. Never change or delete reference files. A template's logo or font goes in the format folder, its path added to `references` via `save_format` with the rest of `format.yaml` unchanged.
 
-A request with `variants.wanted` asks for that many distinct versions to compare side by side, each starting from the same original. For a live film `compose` the latest revision then `save_variant` (`revision` optional: Cutfac uses your last `compose`'s revision and fails only if someone else edited in between — then compose again); for a file renderer `render` the same media filename with a different `label` per take. Check each and `save_variant` it with a short label; reusing a label replaces it. To keep part of a take, recompose that range from the original. Resolve once after the last take; the original stays until the user picks one. Offer versions when the request leaves a real choice of look or pacing.
+A request with `variants.wanted` asks for that many distinct versions to compare side by side, each starting from the same original. For a live film `compose` the latest revision then `save_variant`; for a file renderer `render` the same media filename with a different `label` per take. Check each and `save_variant` it with a short label; reusing a label replaces it. Resolve once after the last take; the original stays until the user picks one. Offer versions when the request leaves a real choice of look or pacing.
+
+When the user decides, pass `item`, `feedbackId` and `ifMatch: { owner, item, film }` on writes. Use `pick_variant` with `variantId` from `variants.saved` for a whole take, or `restore_edit` to roll back the request. For part of a take, call `preview_variant_merge` with the take ID and global frame range `[from, until)`. Preview again with `choices` (item ID → `mine` or `theirs`) and optional `split`. Only when `ready`, repeat those inputs with the preview's top-level `revision` in `merge_variant`. Preview again on conflict; reread `compose` after any decision.
 
 ## Rights
 

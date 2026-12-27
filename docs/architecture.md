@@ -17,19 +17,27 @@
 5. **Domain-agnostic core.** What was learned, formats, and renderers are workspace data; a niche or product
    belongs to a workspace, never to the core.
 
-**Connecting agents.** Claude Code and OpenCode use the workspace's `.mcp.json` and `opencode.json`.
-New standalone Antigravity connections go in the workspace's `.agents/mcp_config.json`, not global
-config. Board runs inject Cutfac's server into Antigravity's ACP session with `--run` ownership
-and `--no-feedback`, refusing unsafe Cutfac registrations; `agy` also loads its own servers,
-plugins, skills, hooks and permission rules, so Cutfac doesn't isolate it or promise a sandbox.
-Codex keeps MCP servers in one config, in `CODEX_HOME` or `~/.codex`, which Cutfac changes only with
-`codex mcp add` and `remove`. An entry is Cutfac's when it is named `cutfac-` or `content-factory-`
-plus a suffix and starts `mcp --workspace <absolute root>`. Each workspace gets one, `cutfac-<slug>`
-or, when that is taken, it plus six hex digits of its path's hash; none in a temporary folder.
-Cutfac processes take turns through a lock in the temp folder, not shared across `TMPDIR`s. A run
-started with Cutfac's launch uses the name connecting would choose, or a `-run` name; one without it
-uses the entry registered for this workspace, even under an old name. Runs switch off a server that
-a trusted project's `.codex/config.toml` redefines for another workspace.
+**Connecting agents.** Two connection scopes are separate. Per-workspace connections are made by
+`cutfac init` and used by workspace sessions and board runs; user-scope connections for agents
+working in any folder are installed by `cutfac connect` and described in
+[agents-headless.md](agents-headless.md). The registrations below belong to the per-workspace
+scope and are not edited by `cutfac connect`.
+
+Claude Code and OpenCode use the workspace's `.mcp.json` and `opencode.json`. For this
+per-workspace scope, new standalone Antigravity connections go in the workspace's
+`.agents/mcp_config.json`, not global config. Board runs inject Cutfac's server into Antigravity's
+ACP session with `--run` ownership and `--no-feedback`, refusing unsafe Cutfac registrations; `agy`
+also loads its own servers, plugins, skills, hooks and permission rules, so Cutfac doesn't isolate
+it or promise a sandbox. Codex keeps per-workspace servers in one config in `CODEX_HOME` or
+`~/.codex`; that per-workspace adapter uses only `codex mcp add`/`remove`, while user-scope
+`cutfac connect` updates its owned entry directly. An entry is Cutfac's when it is named
+`cutfac-` or `content-factory-` plus a suffix and starts `mcp --workspace <absolute root>`. Each
+workspace gets one, `cutfac-<slug>` or, when that is taken, it plus six hex digits of its path's
+hash; none in a temporary folder. Cutfac processes take turns through a lock in the temp folder,
+not shared across `TMPDIR`s. A run started with Cutfac's launch uses the name connecting would
+choose, or a `-run` name; one without it uses the entry registered for this workspace, even under
+an old name. Runs switch off a server that a trusted project's `.codex/config.toml` redefines for
+another workspace.
 
 `cutfac codex-cleanup` lists Cutfac's entries with what it would do and why, and changes nothing;
 `--apply` removes the dead ones through `codex mcp remove`, holding the same lock and checking each

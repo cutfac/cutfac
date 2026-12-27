@@ -1,0 +1,301 @@
+# Headless agents
+
+This contract lets a person's own agent in any folder use Cutfac MCP tools directly. The desktop
+board reflects file changes live through the existing watcher and refresh path. Phases 1 and 2 add
+no delegation tool or in-app agent run, and this work adds no agent permission rules, dependencies,
+or release commitment.
+
+## Phases
+
+- **Phase 1 — Connection:** user-scope registration, refresh/off, onboarding, notice, Settings,
+  CLI, workspace binding and rechecks, protocol v1, `get_app_state`, and `show`. `show` opens or
+  focuses an item and seeks; empty `show` foregrounds the app.
+- **Phase 2 — Editing tools:** app selection/playhead reads, variant pick/merge/restore, planning
+  tools, undo/redo, and local-path media import.
+- **Phase 3 — Collaboration:** richer presence, approvals, and an optional delegation tool.
+
+## User-scope connections
+
+Each supported agent gets one user-scope entry written by its adapter in that agent's native format:
+
+- Name is `cutfac` for packaged builds and `cutfac-dev` for source builds; `CUTFAC_MANAGED`
+  matches that value. The two ownerships use separate app data, sockets, and entries and never edit
+  each other.
+- Command is an absolute executable; source builds insert absolute source arguments first.
+  Arguments are optional source arguments then `mcp --agent <name>`. There is no workspace value,
+  `--workspace`, or `--run`, so one registered agent works in any folder.
+
+An entry is owned only when its key and `CUTFAC_MANAGED` match the ownership, its command is
+absolute, and its arguments are the optional source arguments followed by `mcp --agent <name>`
+with no workspace, run, or launch override. A stale entry with an otherwise valid owned shape
+(such as an old executable path) may be corrected; a malformed or differently shaped entry is not
+owned.
+
+The config engine edits only known adapters' user-scope entries. It preserves unrelated entries,
+comments, key order, newline style, and file mode, and replaces files atomically; if a
+format-preserving edit is impossible it fails without writing. A malformed config, unowned key,
+or malformed marked entry is a collision: make no change, add no alternate key, and report the
+file and fix. Removal applies only to an entry verified as owned at removal time. Never write
+permission files, allow rules, approval or sandbox settings, or trust markers. Project- and
+local-scope registrations stay untouched; board-launched runs keep their own `--run` ownership
+and consent rules.
+
+Explicit-off choices, onboarding results, and notice dismissal live in per-ownership app data
+shared by CLI and app, with connection mutations serialized across processes. Explicit off always
+overrides refresh. Turning off records off first, then removes a verified owned entry; failed
+removal still leaves off recorded. Turning on registers first and clears off only after verified
+success. Automatic refresh covers detected agents and skips undetected agents, explicit-off
+agents, and collisions.
+
+Onboarding before the first workspace prechecks detected agents and lets the person choose; one
+confirmation connects selected detected agents, records off for detected agents left unselected,
+and shows per-agent results. Skipping or deferring makes no explicit choice and creates no
+indefinite gate. Existing workspaces refresh each launch; later launches also refresh detected
+agents unless explicitly off. Connection detection is passive and never executes an agent process.
+The first launch of this feature for an existing workspace shows one dismissible notice, with
+dismissal remembered. Settings > AI agents shows status and live toggles that apply immediately
+and report failures inline; a running agent still needs its own restart. Onboarding and Settings
+both offer a copy prompt with the exact connect command, restart, verification that Cutfac is
+listed, and calls to `get_skill` and `workspace_overview` first and then `get_app_state`.
+
+## CLI
+
+`cutfac connect [--agent <name>|all] [--off] [--json]` keeps this published interface and needs no
+workspace, running app, or project config edits; a source checkout runs it as `cutfac-dev`. No
+`--agent` targets detected agents; `--agent <name>` targets one known adapter; `--agent all`
+targets every supported adapter. Without `--off`, detected targets are connected or refreshed and
+undetected targets are skipped. `--off` records off for each target and removes a verified owned
+entry. Human output is per agent with actual outcome and restart steps; `--json` emits one
+document with one result per agent carrying its actual status. Exit status is nonzero when a
+requested change fails, conflicts, or names an unknown agent.
+
+## Workspace binding, MCP tools, and live files
+
+At stdio startup, resolve and pin the workspace once: valid explicit `--workspace`, else cwd or
+nearest ancestor workspace, else the desktop's active workspace from the control socket. An
+invalid explicit value fails without fallback. If the socket is unavailable, a packaged macOS
+server runs `open -g -b com.cutfac.app` and retries for a bounded time without foregrounding it;
+source builds never launch the app and instead print the actionable start command
+(`bun run desktop:dev` here). A reachable app with no workspace, or no workspace after retry,
+fails without creating anything. Non-macOS packaged builds are manual. The pinned root never
+changes for the session.
+
+File tools use the existing `Workspace` guard on the pinned root, need no app, HTTP, or socket,
+and keep existing consent checks. A file change made through MCP is picked up by the desktop's
+existing watcher and SSE refresh when that workspace is open; there is no file-change socket
+message or HTTP write.
+
+- **Desktop-derived sessions** (bound from app state) recheck the desktop on every tool call. If
+  the app is unavailable, file tools stay available on the pinned root and app-only tools report
+  unavailable. On any observed mismatch, block all further workspace calls, including file reads
+  and writes, while the active root differs, with bound-vs-active guidance to switch back or
+  reconnect in a new session. Never silently retarget; calls may resume once the active root
+  matches again.
+- **Explicit `--workspace` and cwd sessions** stay pinned regardless of desktop state. File tools
+  are unaffected by switches or unavailability. App-only tools, including `show`, require a
+  reachable desktop whose active root matches the pin.
+- **`get_app_state`** takes no arguments and returns the matching state directly:
+  `{ workspace: { root, name }, tabs: string[], focusedItem: string | null, playhead?: number | null, selection?: ControlSelection | null }`.
+  The playhead and selection describe only the focused item (see protocol below). On failure it
+  errors, naming bound and active workspaces on mismatch and telling the caller to switch back or
+  reconnect.
+- **`show({ id?, time? })`** is a Phase 1 tool. With `id` it opens or focuses that item; `time` is
+  finite, non-negative seconds and requires `id`. Empty `show` foregrounds the app. It uses the
+  pinned root, acts only when the desktop active root matches, changes no files, and succeeds
+  when delivery to the app is acknowledged, not when video decoding or playback is guaranteed.
+- Tool instructions, skill, and copy prompt call `get_skill` and `workspace_overview` first.
+
+## Phase 2 editing tools
+
+These file tools work without the desktop. Each write accepts optional `ifMatch`. If supplied,
+`owner` is required (`get_item.doc.created` or `""` if absent); add the relevant tokens below
+from `get_item.revisions` or `get_planning`. Only the named parts are checked. On a busy lock or
+conflict, reread and reconcile rather than dropping checks or overwriting another edit. Every write
+checks a board-issued `--run` token if present. If that run has ended, stop rather than retrying.
+Read-only tools do not require a live run.
+
+### Variant decisions
+
+Use `item` (item ID), `feedbackId` and, except for restore, `variantId` from `variants.saved`.
+The three writes take the film lock, check `ifMatch` for `item` and `film`, and recheck run
+ownership there. An open waiting request or a live board-owned run on that request blocks other
+writers. Each write returns `{ id, feedbackId, revisions: { item, film, history } }` plus:
+
+- `pick_variant`: keeps the whole take. Send `file` and its `revision` if present to check the
+  seen take (`revision` requires `file`). Returns `variantId` and optional `picked`.
+- `restore_edit`: rolls back to the pre-request video, keeping saved versions available.
+  Returns `decision: "restored"`.
+- `merge_variant`: applies a ready preview. Repeat its inputs plus the preview's top-level
+  `revision`. It recomputes the preview and refuses stale revisions or unknown choices.
+  Returns `variantId`, `taken` and optional `revision`.
+
+First call read-only `preview_variant_merge` for a partial pick. Optional `range: { from, until }`
+uses global integer frames `[from, until)` inside the film, not desktop seconds. Without it the
+preview uses the request selection or the whole film if unscoped. Set `split` to cut eligible
+edges and `choices` to a map of preview item IDs to `"mine"` (current) or `"theirs"` (take).
+Preview again with those choices. The result is either `{ status: "unavailable", reason, message }`
+or `{ status: "ready", revision, base, baseFrom, range, rangeFrom, items, taken, outside, changes, cuts, film }`.
+An unknown request or take is a tool error.
+
+### Planning and storyboards
+
+All three tools return `{ id, owner, planning, revision }`. The book includes `versions`, `drafts`,
+optional `current` and the canvas. Pass `ifMatch: { owner, planning: revision }` using the
+**top-level** token, not the book's numeric revision. Writes recheck the run before commit.
+
+- `get_planning({ id })` reads the book, deriving it from feedback if no planning file exists.
+- `update_planning({ id, change, ifMatch? })` applies one change under the planning lock.
+  For `kind: "draft" | "checkpoint" | "discard"`, pass `base` (version ID) and `expected` (that
+  draft's token or `null` if absent); `draft` also needs `value`. For `select`, pass `base` and
+  the current version ID or `null` as `expected`. For `fork`, pass `base`, `value` and optionally
+  `row: { id, x, y }` to place a storyboard copy. `canvas` takes `ops`; `canvas-undo` takes
+  `feedback` (request ID).
+- `create_film_row({ id, production, revision, row, title, why, shots, moves?, ifMatch? })`
+  uses a `produce` feedback ID and `get_item.revisions.film` as `revision`. Pass a new
+  `row: { id, x, y }`, optional moves of the same shape, and one shot per scene in film order
+  (1–256): `{ scene, frame, sketch, visual, line, purpose, drawing?, figures?, artworkFrom? }`.
+  Each `frame` is an absolute integer frame in that scene. After staging stills it rechecks
+  the film and supplied `film` and `planning` tokens under film and planning locks.
+
+### History and local files
+
+- `undo_item` and `redo_item` take `{ id, entry?, ifMatch? }`. They step back or forward one
+  history entry under film and history locks, checking `history` and `film` tokens. Optional
+  `entry` pins the expected entry ID. An empty direction, wrong entry or any live board-owned
+  run on the item (even the caller's) blocks the step. Returns
+  `{ id, cursor, entries, canUndo, canRedo, revisions: { item, history, film } }`, with `entries`
+  a count.
+- `import_local_media({ id, source, target?, name?, ifMatch? })` copies a readable local regular
+  file from an absolute path (up to 8 GiB). No symlink source, directory or special file.
+  `target: "media"` (default) accepts a single video/image filename by extension; `"references"`
+  accepts a relative path including subfolders. `name` defaults to the source basename. No
+  absolute destinations, NUL, backslashes, empty, hidden, `.` or `..` components. Names are
+  normalized and collisions renamed, not overwritten. Imports check owner only and publish through
+  the guarded workspace under the item or references lock. Returns
+  `{ id, target, path, revisions: { item } }`; use the returned item-relative media filename
+  or top-level `references/` entry, not the proposed name.
+
+## Desktop control protocol v1
+
+The desktop main process hosts `<userData>/control/mcp.sock` for its ownership. The `control`
+directory is mode `0700` and the socket mode `0600`. The same-user boundary rests on filesystem
+ownership, mode, and path checks: the host checks the exact path, refuses symlinks, wrong
+ownership, or wrong modes, and does not unlink a live socket. Any process running as the same OS
+user can use it. There is no process authentication, no peer-credential call, no TCP or HTTP form,
+and no arbitrary command, shell, filesystem, URL, or navigation operation. `root` is compared with
+the active workspace root; `id` is validated in that workspace.
+
+Frames are UTF-8 JSON, one object per `\n`-terminated line, bounded at exactly 64 KiB per line,
+decoded by strict closed v1 Schema. Unknown versions, operations, and fields are rejected;
+buffers, connections, and idle time are bounded. An oversized or unterminated line closes the
+connection. A bounded malformed frame receives `ok:false` when a reply is safe, without changing
+state. Accepted requests are:
+
+```json
+{"v":1,"op":"state"}
+{"v":1,"op":"show","root":"/abs/workspace","id":"item-id","time":12.5}
+{"v":1,"op":"presence","root":"/abs/workspace","agent":"Agent label","clientInfo":{"name":"client-name","version":"1.0.0"},"working":true}
+```
+
+For `show`, `id` and `time` are optional and omitted when absent; `time` requires `id`. `presence`
+fields are all required. Responses are:
+
+```json
+{"v":1,"ok":true,"state":{"workspace":{"root":"/abs/workspace","name":"Workspace name"},"tabs":["item-2","item-1"],"focusedItem":"item-2"}}
+{"v":1,"ok":false,"message":"explanation"}
+```
+
+- `state` is side-effect free and returns the active workspace snapshot; `tabs` holds deduplicated
+  item IDs in most-recently-used order, `focusedItem` an item ID or `null`. No active workspace
+  returns `ok:false`.
+- Phase 2 extends `ControlState` additively within v1. Older snapshots may omit `playhead` and
+  `selection`; each may also be `null`. Non-null values require non-null `focusedItem`.
+  `playhead` is finite, non-negative seconds. `ControlSelection` is
+  `{ range?: { from, until }, cuts?: string[], items?: string[] }` with at least one field.
+  Range endpoints are finite seconds with `0 <= from <= until`. Each supplied list contains
+  1–256 unique printable, nonblank IDs of at most 256 characters (cuts or canvas items).
+  Requests and responses remain closed, including nested selection fields
+  (`onExcessProperty: "error"`); older strict readers need updating to accept new fields.
+- `show` accepts only the active workspace root. With `id` it opens or focuses the item; with
+  `time` (seconds) it also seeks. Empty `show` foregrounds the app. It is acknowledged after
+  delivery to the board, not after media decode. A wrong root, invalid ID, or time without `id`
+  is refused with no UI change.
+- `presence` is acknowledged with the current state and holds that connection open. Later
+  `presence` frames on the same connection update it, including `working`; closing the connection
+  removes it, and a workspace switch clears old-root presence. A non-active root is refused.
+  `agent`, `clientInfo`, and `working` are display data only, never authorization, consent, or
+  audit identity.
+- The board reports tabs, focus, playhead and selection and receives validated `show` and presence events
+  only through trusted preload. The renderer has no socket or raw IPC; main validates sender
+  frames and payloads.
+
+## Module responsibilities
+
+- **`src/core`:** agent adapters, normalized entries, ownership, format-preserving edit planning,
+  off/onboarding/notice state, locking, results, and transport-free protocol schemas. It uses
+  injected home, app-data, filesystem, clock, and launch details and has no Electron, MCP, HTTP,
+  socket, or UI code. Connection management touches only fixed user-scope config paths and app
+  data under those injected roots. Local import reads a caller-specified source but always writes
+  through `Workspace`.
+- **CLI:** parses `connect` flags, calls the core engine, prints human or JSON results, and sets
+  exit status; it contains no config-format or ownership logic.
+- **Electron main, Bun sidecar, preload:** app lifecycle, userData, passive detection,
+  onboarding/notice, IPC, and trusted preload. Electron calls the same core engine through a
+  dedicated Bun sidecar; CLI and Electron share one app-data resolver. Main hosts the socket, app
+  state, root matching, and event routing.
+- **`web/` board:** onboarding, notice, Settings toggles, copy prompt, tab/focus reporting, `show`
+  delivery, and presence display through preload. Workspace content refreshes only through
+  existing server events.
+- **`src/mcp` stdio server:** resolves and pins the workspace, serves file tools through
+  `Workspace`, calls the desktop client, enforces per-call rechecks, and wraps `get_app_state`
+  and `show`. It writes no configs or off state.
+- **`src/server` and skill:** keep watcher, SSE, consent, and run ownership unchanged and expose no
+  socket route. Skill and tool text put `get_skill` and `workspace_overview` first.
+
+## Acceptance
+
+Acceptance tests use isolated temporary homes, app-data roots, userData profiles, and disposable
+workspaces, with injected filesystem, clock, detection, and launcher fakes. They never read or
+write real configs, app data, or workspaces, and reach no external network.
+
+- **Registration:** detected agents gain one owned entry in the required shape, repeated connects
+  are no-ops, packaged and source never cross-edit, collisions leave bytes untouched, and unrelated
+  entries, formatting, and project/local configs stay byte-identical. Off is shared and overrides
+  every refresh; permission files and allow rules stay unchanged; detection starts no agent
+  process. Onboarding confirms a selection in one action, existing and later launches refresh
+  unless off, the notice appears once and stays dismissed, Settings toggles apply live, the copy
+  prompt contains connect, restart, the listing check, `get_skill`/`workspace_overview` first, and
+  `get_app_state`, and CLI defaults to detected agents, takes a name or `all`, records off, and
+  reports one result per agent with actual status.
+- **Binding and tools:** resolution order and the invalid-explicit failure, bounded launch retry,
+  per-tool rechecks for desktop-derived sessions (blocking file and app calls while roots differ
+  and resuming when they match), pinned explicit and cwd sessions, unavailable-desktop behavior,
+  flat `get_app_state`, `show` focus/seek/foreground/delivery rules, and live file refresh through
+  `Workspace` all hold.
+- **Protocol:** owner/mode/path checks (`0700` directory, `0600` socket, no peer-credential call
+  or TCP), exact frames, 64 KiB and framing limits, strict Schema, MRU `state`, `show` refusal
+  rules, `presence` lifetime and display-only status, preload-only board bridge, `--run` scope,
+  consent rules, and unchanged dependencies all hold.
+- **Editing:** v1 accepts old state and focused playhead/selection, rejecting unfocused values,
+  invalid ranges, duplicate IDs and excess fields. Stdio lists all ten editing tools. Picks,
+  partial merges and restores honor request ownership and preview checks; planning drafts,
+  checkpoints, row forks and film rows persist with revision checks. Busy locks, stale tokens
+  and ended runs block conflicting writes. History steps restore and reapply edits, refusing
+  empty steps and live runs. Imports copy real media and references without overwriting or
+  escaping the destination and reject symlinks, special files and unsafe names.
+- **Phase 3:** covers presence cleanup,
+  approvals that cannot bypass agent permissions, and explicit user-consented delegation that
+  cannot borrow `--run`.
+
+## Open decisions
+
+- **Agent permission allow rules:** none are added. Whether Cutfac should later offer an optional
+  preset is undecided; any preset would be a separate explicit user action with preview and never
+  part of connect, refresh, or onboarding.
+- Multi-window `show` routing and how tabs and focus from several windows aggregate.
+- Out-of-range `show` times (refuse or clamp) and whether seeking pauses playback.
+- Protocol versioning for Phase 3 richer presence (v2 or an
+  additive-compatible extension), and how a client resolves identical user-scope and project-scope
+  names in one session.
+- Exact timeouts and limits besides the fixed 64 KiB line bound and documented field limits;
+  Phase 3 approval and delegation consent details.

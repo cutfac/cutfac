@@ -9,7 +9,7 @@ Choose **Skip to the editor** under Get started or **Skip setup** beside the lan
 any later setup step. Cutfac opens **New video** in the workspace it has already prepared or
 creates one in the default library. It remembers the editor on relaunch. This shortcut leaves
 unfinished answers and sharing choices behind, skips the sample offer and leaves external agent
-connections alone. It creates no video until the first request.
+connections alone on that launch. It creates no video until the first request.
 
 You can add footage, write a request and copy the prompt right away. To generate a video inside
 Cutfac you need Claude Code, Codex, OpenCode or Antigravity ready to run. When none is installed,
@@ -33,7 +33,7 @@ under the two ways to start. The following steps keep the language menu in the t
 | Step            | Shows                                                           | Continue with                 |
 | --------------- | --------------------------------------------------------------- | ----------------------------- |
 | 1. Welcome      | A short introduction to Cutfac                                  | Get started                   |
-| 2. Agent        | Claude Code, Codex, OpenCode and Antigravity with setup actions | Next or Set up later          |
+| 2. Agent        | Detected agents, setup actions and connection choices           | Next or Set up later          |
 | 3. What to make | Purpose, website, folder, platforms and additional details      | Next or Skip on each question |
 | 4. Permissions  | Screen Recording and Accessibility, with Turn on for each       | Next or Skip for now          |
 | 5. Ready        | The workspace location and separate optional sharing choices    | Start making                  |
@@ -104,14 +104,22 @@ doesn't use it for template imports or the onboarding reading. When Antigravity 
 Cutfac doesn't silently switch providers: onboarding sources stay unread, and template imports
 or reading need a supported provider the user picks explicitly.
 
-Connecting needs the workspace: Claude Code reads the workspace's `.mcp.json`, and Codex gets a
-server entry per workspace. OpenCode uses `opencode mcp add` in the workspace for terminal
-sessions. New standalone Antigravity connections go in the workspace's `.agents/mcp_config.json`,
-not global config. Board runs pass Cutfac's server to Antigravity directly per run with
-`--no-feedback` and run ownership, and check for unsafe Cutfac registrations; Antigravity also
-loads its own servers, plugins, skills, hooks and permission rules, so Cutfac doesn't isolate it
-or promise a sandbox. Step 2 only checks, and step 5 connects every agent that is ready, as the
-Connect button does today.
+Connecting during onboarding uses a user-scope registration that needs no workspace and works in
+any folder. It is separate from per-workspace connections made by `cutfac init` and used by
+workspace sessions and board runs; see [agents-headless.md](agents-headless.md) for the
+connection contract, copy prompt, and CLI. At the agent step, onboarding prechecks which agents
+are detected and lets the person choose. One confirmation connects selected agents and records
+detected agents left unselected as explicitly off, showing per-agent results; the agent step and
+Settings > AI agents offer the copy prompt. Skipping or deferring makes no explicit choice; later
+launches refresh detected agents unless they are explicitly off.
+
+The per-workspace setup remains for `cutfac init` and board runs: Claude Code reads the workspace's
+`.mcp.json`, and Codex gets a server entry per workspace. OpenCode uses `opencode mcp add` in the
+workspace for terminal sessions. For this per-workspace scope, new standalone Antigravity
+connections go in the workspace's `.agents/mcp_config.json`, not global config. Board runs pass
+Cutfac's server to Antigravity directly per run with `--no-feedback` and run ownership, and check
+for unsafe Cutfac registrations; Antigravity also loads its own servers, plugins, skills, hooks and
+permission rules, so Cutfac doesn't isolate it or promise a sandbox.
 
 ### Permissions
 

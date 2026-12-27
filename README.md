@@ -123,6 +123,23 @@ choose Antigravity in the editor and pick a Gemini model and effort level availa
 account. The board runs `agy acp` with the current workspace's Cutfac MCP server. To import
 templates, switch to another agent.
 
+## Work from your own agent
+
+Open a workspace in Cutfac Desktop. In **Settings → AI agents**, copy the connection prompt
+into your agent, or run `cutfac connect` (`bun src/cli.ts connect` from this checkout).
+Use `--agent <name>` to connect just one agent or add `--off` to disconnect it. Restart the
+agent and check its MCP list for `cutfac` (`cutfac-dev` from source).
+
+Try: “Call `get_skill` and `workspace_overview` first, then `get_app_state` to see which
+video I’m looking at. Work directly with Cutfac’s tools and use `show` to bring me to the edit.”
+`show({ id, time: 12.5 })` seeks in seconds; `show({})` brings the app forward.
+
+Each MCP session uses one workspace. An explicit `--workspace` wins, then the nearest workspace
+around the agent’s working directory, then the desktop’s active workspace. If you switch away
+from a desktop-selected workspace, switch back or reconnect before continuing. File tools
+still work in the original workspace when the app is closed. For desktop tools, open that
+workspace in the app (`bun run desktop:dev` from source).
+
 ## Editing a video
 
 Open a video in its own tab. To plan it first, sketch on the canvas, select a few cuts and choose
