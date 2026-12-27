@@ -1,7 +1,7 @@
 import { Option } from "effect";
 
 import { fadeAt, sceneUsesGpuFeatures } from "../../../src/core/composition.ts";
-import type { PaintResult, StripSize, StripSlot } from "./composite-strip.ts";
+import type { PaintSlot } from "./composite-strip.ts";
 import type { LiveFilm } from "./composition-clip.ts";
 import { BitmapCache, loadBitmap, type PaintRequest } from "./composition-images.ts";
 import { cover, drawLayer, plan, type PreparedShot } from "./composition-paint.ts";
@@ -22,6 +22,14 @@ const RELEASE_IDLE_MS = 100;
 const RENDER_TIMEOUT_MS = 4000;
 
 const SEEK_TOLERANCE = 1e-3;
+
+const LANES = 4;
+
+interface Lane {
+  element: HTMLVideoElement;
+  readonly src: string;
+  busy: boolean;
+}
 
 function once(target: HTMLVideoElement, event: string, signal: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -69,38 +77,75 @@ function release(element: HTMLVideoElement) {
 /** Draws one timeline slot from a composition, keeping the planned scenes and layer bitmaps. */
 export function createStripPainter() {
   let previous: { doc: LiveFilm; width: number; shots: PreparedShot[] } | undefined;
-  let current: AbortController | undefined;
   const cache = new BitmapCache<ImageBitmap>(BITMAP_BYTES);
-  let video: HTMLVideoElement | undefined;
-  let videoSrc = "";
+  const lanes = new Set<Lane>();
+  const renders = new Set<AbortController>();
+  const inFlightBitmaps = new Map<string, Promise<ImageBitmap | undefined>>();
+  const borrowed = new Map<AbortSignal, Map<string, PaintRequest>>();
+  let decoding = new AbortController();
+  let canvas: HTMLCanvasElement | undefined;
   let releaseTimer: ReturnType<typeof setTimeout> | undefined;
   let releaseGpu: (() => Promise<void>) | undefined;
 
-  function detachVideo() {
-    videoSrc = "";
-    clearTimeout(releaseTimer);
-    releaseTimer = undefined;
+  function detach(lane: Lane) {
+    if (lanes.delete(lane)) release(lane.element);
+  }
 
-    if (video) release(video);
-    video = undefined;
+  function borrow(src: string) {
+    clearTimeout(releaseTimer);
+    const idle = [...lanes].filter((lane) => !lane.busy);
+    let lane = idle.find((candidate) => candidate.src === src);
+
+    if (!lane) {
+      if (lanes.size >= LANES) {
+        if (!idle[0]) throw new Error("No free strip decoder");
+        detach(idle[0]);
+      }
+
+      const element = document.createElement("video");
+      element.muted = true;
+      element.preload = "metadata";
+      element.playsInline = true;
+      element.crossOrigin = src.startsWith("/") ? null : "anonymous";
+      lane = { element, src, busy: false };
+      lanes.add(lane);
+    }
+
+    lane.busy = true;
+
+    return lane;
   }
 
   function releaseWhenIdle() {
     clearTimeout(releaseTimer);
     releaseTimer = setTimeout(() => {
       releaseTimer = undefined;
-      detachVideo();
+
+      for (const lane of lanes) if (!lane.busy) detach(lane);
     }, RELEASE_IDLE_MS);
   }
 
-  async function bitmap(
-    asset: PaintRequest,
-    signal: AbortSignal,
-  ): Promise<ImageBitmap | undefined> {
+  function bitmap(asset: PaintRequest) {
     const cached = cache.get(asset.key);
 
     if (cached) return cached;
+    const loading = inFlightBitmaps.get(asset.key);
 
+    if (loading) return loading;
+
+    const pending = decode(asset, decoding.signal).finally(() => {
+      if (inFlightBitmaps.get(asset.key) === pending) inFlightBitmaps.delete(asset.key);
+    });
+
+    inFlightBitmaps.set(asset.key, pending);
+
+    return pending;
+  }
+
+  async function decode(
+    asset: PaintRequest,
+    signal: AbortSignal,
+  ): Promise<ImageBitmap | undefined> {
     signal.throwIfAborted();
 
     try {
@@ -122,37 +167,24 @@ export function createStripPainter() {
   }
 
   async function videoAt(
-    src: string,
+    lane: Lane,
     time: number,
     signal: AbortSignal,
   ): Promise<HTMLVideoElement | undefined> {
-    clearTimeout(releaseTimer);
-    releaseTimer = undefined;
     signal.throwIfAborted();
 
     try {
-      if (!video || videoSrc !== src) {
-        detachVideo();
-        const element = document.createElement("video");
-        video = element;
-        videoSrc = src;
-        element.muted = true;
-        element.preload = "metadata";
-        element.playsInline = true;
+      const { element, src } = lane;
 
-        if (!src.startsWith("/")) element.crossOrigin = "anonymous";
-
+      if (!element.src) {
         element.src = src;
         await once(element, "loadedmetadata", signal);
-      } else if (video.readyState < HAVE_METADATA) {
-        if (video.error) throw new Error(`Cannot read ${src}`);
-
-        await once(video, "loadedmetadata", signal);
+      } else if (element.readyState < HAVE_METADATA) {
+        if (element.error) throw new Error(`Cannot read ${src}`);
+        await once(element, "loadedmetadata", signal);
       }
 
-      const element = video;
-
-      if (!element || element.error) throw new Error(`Cannot read ${src}`);
+      if (element.error) throw new Error(`Cannot read ${src}`);
 
       signal.throwIfAborted();
       const duration = Number.isFinite(element.duration) ? element.duration : 0;
@@ -175,7 +207,7 @@ export function createStripPainter() {
 
       return element;
     } catch (error) {
-      if (current?.signal === signal && videoSrc === src) detachVideo();
+      detach(lane);
 
       if (signal.aborted) throw error;
 
@@ -186,18 +218,28 @@ export function createStripPainter() {
   async function layerBitmaps(shot: PreparedShot, frame: number, signal: AbortSignal) {
     const active = shot.layers.filter(({ span }) => span.from <= frame && frame < span.until);
     const wanted = new Map<string, PaintRequest>();
-    let total = 0;
 
     for (const { asset } of active) {
       if (!asset || wanted.has(asset.key)) continue;
 
       wanted.set(asset.key, asset);
-      total += asset.width * asset.height * 4;
     }
 
-    if (wanted.size > 0) cache.reserve(wanted, new Set(wanted.keys()), total);
+    borrowed.set(signal, wanted);
+    const protectedAssets = new Map<string, PaintRequest>();
+    let total = 0;
+
+    for (const group of borrowed.values()) {
+      for (const [key, asset] of group) {
+        if (protectedAssets.has(key)) continue;
+        protectedAssets.set(key, asset);
+        total += asset.width * asset.height * 4;
+      }
+    }
+
+    cache.reserve(protectedAssets, new Set(wanted.keys()), total);
     const assets = [...wanted.values()];
-    const images = await Promise.all(assets.map((asset) => bitmap(asset, signal)));
+    const images = await Promise.all(assets.map(bitmap));
 
     signal.throwIfAborted();
     const bitmaps = new Map<string, ImageBitmap>();
@@ -211,15 +253,18 @@ export function createStripPainter() {
     return { active, bitmaps, complete: images.every((image) => image !== undefined) };
   }
 
-  async function paint(
-    doc: LiveFilm,
-    slot: StripSlot,
-    size: StripSize,
-    signal: AbortSignal,
-  ): Promise<PaintResult> {
-    current?.abort(new Error("Superseded"));
+  const paint: PaintSlot = async (doc, slot, size, signal) => {
     const render = new AbortController();
-    current = render;
+
+    renders.add(render);
+    let lane: Lane | undefined;
+    const stopped = Promise.withResolvers<never>();
+
+    const cancel = () => {
+      if (lane) detach(lane);
+      stopped.reject(render.signal.reason);
+    };
+
     const abort = () => render.abort(new Error("Aborted"));
 
     if (signal.aborted) abort();
@@ -245,12 +290,17 @@ export function createStripPainter() {
 
       if (!shot) throw new Error(`No shot at ${slot.shot}`);
 
-      const [frame, layers] = await Promise.all([
-        Option.isSome(slot.video)
-          ? videoAt(slot.video.value.src, slot.video.value.time, active)
-          : Promise.resolve(undefined),
+      const video = Option.getOrUndefined(slot.video);
+
+      if (video) lane = borrow(video.src);
+      active.addEventListener("abort", cancel, { once: true });
+
+      const prepared = Promise.all([
+        video && lane ? videoAt(lane, video.time, active) : undefined,
         layerBitmaps(shot, slot.frame, active),
       ]);
+
+      const [frame, layers] = await Promise.race([prepared, stopped.promise]);
 
       active.throwIfAborted();
 
@@ -266,7 +316,7 @@ export function createStripPainter() {
           active.throwIfAborted();
           releaseGpu = releaseStripGpu;
 
-          const picture = await paintGpuSlot(
+          const job = paintGpuSlot(
             doc,
             {
               width: filmWidth,
@@ -284,6 +334,8 @@ export function createStripPainter() {
             active,
           );
 
+          const picture = await Promise.race([job, stopped.promise]);
+
           active.throwIfAborted();
 
           if (picture) {
@@ -298,7 +350,7 @@ export function createStripPainter() {
         }
       }
 
-      const canvas = document.createElement("canvas");
+      canvas ??= document.createElement("canvas");
       canvas.width = width;
       canvas.height = height;
       const ctx = canvas.getContext("2d", { alpha: false });
@@ -341,19 +393,40 @@ export function createStripPainter() {
       clearTimeout(timer);
       signal.removeEventListener("abort", abort);
 
-      if (current === render) {
-        current = undefined;
+      render.signal.removeEventListener("abort", cancel);
 
-        if (!finished || Option.isNone(slot.video)) detachVideo();
-        else if (videoSrc) releaseWhenIdle();
+      renders.delete(render);
+      borrowed.delete(render.signal);
+
+      if (lane && lanes.has(lane)) {
+        if (!finished) detach(lane);
+        else {
+          lane.busy = false;
+          releaseWhenIdle();
+        }
+      }
+
+      if (!renders.size && inFlightBitmaps.size) {
+        decoding.abort();
+        decoding = new AbortController();
+        inFlightBitmaps.clear();
       }
     }
-  }
+  };
 
   return Object.assign(paint, {
+    concurrency: LANES,
     release() {
-      current?.abort();
-      detachVideo();
+      for (const render of renders) render.abort(new Error("Aborted"));
+      renders.clear();
+      borrowed.clear();
+      clearTimeout(releaseTimer);
+
+      for (const lane of lanes) detach(lane);
+      decoding.abort();
+      decoding = new AbortController();
+      inFlightBitmaps.clear();
+      canvas = undefined;
       previous = undefined;
       cache.dispose();
       const pending = releaseGpu?.();

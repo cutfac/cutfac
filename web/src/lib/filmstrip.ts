@@ -22,22 +22,19 @@ export type Frames = ReadonlyArray<Option.Option<string>>;
 
 const EMPTY: Frames = Array.from({ length: FRAMES }, () => Option.none());
 
-/**
- * Draw the frames in `slots` of `src`, in order, handing each to `onFrame` as soon as it is drawn.
- * Stops between frames once `wanted` turns false.
- */
 export type Grab = (
   src: string,
   slots: ReadonlyArray<number>,
   onFrame: (slot: number, frame: string) => void,
   wanted: () => boolean,
   view?: TimelineWindow,
+  signal?: AbortSignal,
 ) => Promise<Still | void>;
 
 interface Strip {
   frames: Frames;
   readonly watchers: Set<() => void>;
-  grabbing: boolean;
+  grabbing: AbortController | undefined;
   failed: boolean;
 }
 
@@ -76,7 +73,8 @@ export function filmstripStore(grab: Grab) {
 
     if (strip.grabbing || strip.failed || slots.length === 0 || strip.watchers.size === 0) return;
 
-    strip.grabbing = true;
+    const controller = new AbortController();
+    strip.grabbing = controller;
 
     const onFrame = (slot: number, frame: string) => {
       strip.frames = strip.frames.map((old, index) => (index === slot ? Option.some(frame) : old));
@@ -84,9 +82,9 @@ export function filmstripStore(grab: Grab) {
       for (const notify of strip.watchers) notify();
     };
 
-    grab(src, slots, onFrame, () => strip.watchers.size > 0, view).then(
+    grab(src, slots, onFrame, () => strip.watchers.size > 0, view, controller.signal).then(
       (still) => {
-        strip.grabbing = false;
+        strip.grabbing = undefined;
 
         if (!view && still && save && missing(strip.frames).length === 0) {
           save({ ...still, frames: strip.frames.flatMap(Option.toArray) });
@@ -97,8 +95,10 @@ export function filmstripStore(grab: Grab) {
       },
       // A file the browser cannot decode or draw just has no filmstrip; the track still works.
       () => {
-        strip.grabbing = false;
-        strip.failed = true;
+        strip.grabbing = undefined;
+
+        if (controller.signal.aborted) fill(src, strip, save, view);
+        else strip.failed = true;
       },
     );
   }
@@ -113,7 +113,7 @@ export function filmstripStore(grab: Grab) {
       const strip = strips.get(key) ?? {
         frames: EMPTY,
         watchers: new Set(),
-        grabbing: false,
+        grabbing: undefined,
         failed: false,
       };
 
@@ -123,89 +123,163 @@ export function filmstripStore(grab: Grab) {
 
       return () => {
         strip.watchers.delete(onChange);
+        const controller = strip.grabbing;
+
+        if (controller && strip.watchers.size === 0)
+          queueMicrotask(() => {
+            if (strip.watchers.size === 0) controller.abort();
+          });
       };
     },
   };
 }
 
 /** Resolve on the element's next `event`, or reject if the file cannot be read. */
-function once(target: HTMLMediaElement, event: string): Promise<void> {
+function once(target: HTMLMediaElement, event: string, signal: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
-    const done = () => {
+    signal.throwIfAborted();
+
+    const cleanup = () => {
       target.removeEventListener(event, done);
       target.removeEventListener("error", failed);
+      signal.removeEventListener("abort", aborted);
+    };
+
+    const done = () => {
+      cleanup();
       resolve();
     };
 
+    const aborted = () => {
+      cleanup();
+      reject(signal.reason);
+    };
+
     const failed = () => {
-      target.removeEventListener(event, done);
-      target.removeEventListener("error", failed);
+      cleanup();
       reject(new Error(`Cannot read ${target.currentSrc}`));
     };
 
     target.addEventListener(event, done);
     target.addEventListener("error", failed);
+    signal.addEventListener("abort", aborted);
   });
 }
 
-/**
- * Seek an off-screen video to each slot's moment and draw it as a small JPEG data URL. Every seek
- * decodes from the keyframe before it, so a frame of a heavy video takes a tenth of a second or so.
- */
-const capture: Grab = async (src, slots, onFrame, wanted, view) => {
-  const video = document.createElement("video");
-  video.muted = true;
-  video.preload = "metadata";
+const capture: Grab = async (src, slots, onFrame, wanted, view, signal) => {
+  if (!wanted() || signal?.aborted) return;
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  signal?.addEventListener("abort", cancel, { once: true });
+  const active = () => !controller.signal.aborted && wanted();
+  const pending = new Map<number, string>();
+  let scheduled: number | undefined;
+  let first = true;
 
-  if (!src.startsWith("/")) video.crossOrigin = "anonymous";
-  video.src = src;
+  function flush() {
+    scheduled = undefined;
+
+    for (const [slot, frame] of pending) onFrame(slot, frame);
+    pending.clear();
+  }
+
+  function emit(slot: number, frame: string) {
+    if (first || typeof requestAnimationFrame === "undefined") {
+      first = false;
+      onFrame(slot, frame);
+    } else {
+      pending.set(slot, frame);
+      scheduled ??= requestAnimationFrame(flush);
+    }
+  }
+
+  let cursor = 0;
+
+  async function worker(posterSlot: boolean) {
+    const video = document.createElement("video");
+
+    try {
+      video.muted = true;
+      video.preload = "metadata";
+      video.playsInline = true;
+
+      if (!src.startsWith("/")) video.crossOrigin = "anonymous";
+      video.src = src;
+
+      await once(video, "loadedmetadata", controller.signal);
+
+      if (!active()) return;
+
+      const duration = Number.isFinite(video.duration) ? video.duration : 0;
+      const canvas = document.createElement("canvas");
+      const context = canvas.getContext("2d", { alpha: false });
+
+      if (duration <= 0 || video.videoHeight === 0 || context === null) {
+        throw new Error(`No frames to draw in ${src}`);
+      }
+
+      const { videoWidth: width, videoHeight: height } = video;
+      let poster: string | undefined;
+
+      if (posterSlot) {
+        const scale = Math.min(1, POSTER_EDGE / Math.max(width, height));
+        canvas.width = Math.max(1, Math.round(width * scale));
+        canvas.height = Math.max(1, Math.round(height * scale));
+        video.currentTime = 0;
+        await once(video, "seeked", controller.signal);
+
+        if (!active()) return;
+        context.drawImage(video, 0, 0, canvas.width, canvas.height);
+        poster = canvas.toDataURL("image/jpeg", 0.8);
+      }
+
+      const { start, end } = view ?? { start: 0, end: duration };
+
+      canvas.height = FRAME_HEIGHT;
+      canvas.width = Math.max(1, Math.min(224, Math.round((FRAME_HEIGHT * width) / height)));
+
+      while (active()) {
+        const slot = slots[cursor++];
+
+        if (slot === undefined) break;
+
+        video.currentTime = Math.min(
+          start + ((slot + 0.5) / FRAMES) * (end - start),
+          Math.max(0, duration - 0.0001),
+        );
+        await once(video, "seeked", controller.signal);
+
+        if (!active()) return;
+        context.drawImage(video, 0, 0, canvas.width, canvas.height);
+        emit(slot, canvas.toDataURL("image/jpeg", 0.6));
+      }
+
+      if (poster) return { poster, duration, width, height };
+    } finally {
+      video.pause();
+      video.removeAttribute("src");
+      video.load();
+    }
+  }
+
+  const count = Math.min(4, Math.max(1, slots.length));
 
   try {
-    await once(video, "loadedmetadata");
+    const jobs = Array.from({ length: count }, (_, index) => worker(index === 0 && !view));
 
-    const duration = Number.isFinite(video.duration) ? video.duration : 0;
-    const canvas = document.createElement("canvas");
-    const context = canvas.getContext("2d");
+    const [still] = await Promise.all(jobs);
 
-    if (duration <= 0 || video.videoHeight === 0 || context === null) {
-      throw new Error(`No frames to draw in ${src}`);
+    if (active()) return still;
+  } catch (error) {
+    if (active()) {
+      cancel();
+      throw error;
     }
-
-    const { videoWidth: width, videoHeight: height } = video;
-    let poster: string | undefined;
-
-    if (!view && wanted()) {
-      const scale = Math.min(1, POSTER_EDGE / Math.max(width, height));
-      canvas.width = Math.max(1, Math.round(width * scale));
-      canvas.height = Math.max(1, Math.round(height * scale));
-      video.currentTime = 0;
-      await once(video, "seeked");
-      context.drawImage(video, 0, 0, canvas.width, canvas.height);
-      poster = canvas.toDataURL("image/jpeg", 0.8);
-    }
-
-    const { start, end } = view ?? { start: 0, end: duration };
-
-    canvas.height = FRAME_HEIGHT;
-    canvas.width = Math.max(1, Math.min(224, Math.round((FRAME_HEIGHT * width) / height)));
-
-    for (const slot of slots) {
-      if (!wanted()) return;
-
-      video.currentTime = Math.min(
-        start + ((slot + 0.5) / FRAMES) * (end - start),
-        Math.max(0, duration - 0.0001),
-      );
-      await once(video, "seeked");
-      context.drawImage(video, 0, 0, canvas.width, canvas.height);
-      onFrame(slot, canvas.toDataURL("image/jpeg", 0.6));
-    }
-
-    if (poster) return { poster, duration, width, height };
   } finally {
-    // Let the browser drop the decoder now rather than whenever the element is collected.
-    video.removeAttribute("src");
-    video.load();
+    signal?.removeEventListener("abort", cancel);
+
+    if (scheduled !== undefined) globalThis.cancelAnimationFrame?.(scheduled);
+    flush();
   }
 };
 

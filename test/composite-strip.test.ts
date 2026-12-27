@@ -3,9 +3,11 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { Option } from "effect";
 
 import { defineScene, defineVideo, type Visual } from "../src/core/composition.ts";
-import type { StripTarget } from "../web/src/lib/composite-strip.ts";
+import { stripCache } from "../web/src/lib/composite-strip-cache.ts";
+import type { PaintSlot, StripTarget } from "../web/src/lib/composite-strip.ts";
 import type { LiveFilm } from "../web/src/lib/composition-clip.ts";
 import { setPreviewDemand } from "../web/src/lib/preview-priority.ts";
+import { doc as base } from "./previewMediaSupport.ts";
 
 const size = { width: 63, height: 112 };
 
@@ -39,117 +41,164 @@ const sticker: Visual = {
   src: "sticker.png",
 };
 
-const caption: Visual = {
-  kind: "text",
-  id: "title",
-  x: 540,
-  y: 960,
-  size: 48,
-  color: "#ffffff",
-  text: "Hello",
-};
-
 const scene = (id: string, frames: number, layers: Visual[] = []) =>
   defineScene({ id, frames, background: "#101010", layers });
 
 const film = (scenes: ReturnType<typeof defineScene>[]) =>
-  defineVideo({
-    version: 1,
-    output: "out.mp4",
-    width: 1080,
-    height: 1920,
-    fps: { num: 30, den: 1 },
-    scenes,
-  });
+  defineVideo({ ...base.film, width: 1080, height: 1920, scenes });
 
 const live = (
   composition: ReturnType<typeof defineVideo>,
   assets: Record<string, string> = {},
 ): LiveFilm => ({
-  id: "news",
-  dir: "items/news",
-  revision: "one",
-  changes: [],
+  ...base,
   assets,
-  published: false,
   film: composition,
 });
 
 const main = live(
-  film([scene("first", 120, [caption]), scene("second", 120, [sticker]), scene("third", 120)]),
+  film([scene("first", 120), scene("second", 120, [sticker]), scene("third", 120)]),
   { "sticker.png": "one" },
 );
 
-function editSecond(doc: LiveFilm): LiveFilm {
+function storage(quota = Infinity) {
+  const items = new Map<string, string>();
+  const total = () => [...items.values()].reduce((sum, v) => sum + v.length, 0);
+
   return {
-    ...doc,
-    film: {
-      ...doc.film,
-      scenes: doc.film.scenes.map((current, index) =>
-        index !== 1
-          ? current
-          : {
-              ...current,
-              layers: current.layers.map((layer) =>
-                layer.kind === "image" ? { ...layer, x: layer.x + 10 } : layer,
-              ),
-            },
-      ),
+    get length() {
+      return items.size;
     },
+    key: (i: number) => [...items.keys()][i] ?? null,
+    total,
+    getItem: (key: string) => items.get(key) ?? null,
+    setItem(key: string, value: string) {
+      if (total() - (items.get(key)?.length ?? 0) + value.length > quota)
+        throw new DOMException("full", "QuotaExceededError");
+      items.set(key, value);
+    },
+    removeItem: (key: string) => items.delete(key),
   };
 }
 
-test("editing one scene changes only the keys of slots inside that scene", () => {
-  const before = stripSlots(main, undefined, size);
-  const after = stripSlots(editSecond(main), undefined, size);
-
-  expect(before.some((slot) => slot.shot === 1)).toBe(true);
-  before.forEach((slot, index) => {
-    expect(after[index]?.key === slot.key).toBe(slot.shot !== 1);
-  });
+test("invalid strip index sweeps orphaned strips, leaving other storage intact", () => {
+  const disk = storage();
+  disk.setItem("cutfac.cstrip.v1:index", "{");
+  disk.setItem("cutfac.cstrip.v1:item:orphan", "old");
+  disk.setItem("cutfac.cstrip.v0:item:other", "old");
+  disk.setItem("theme", "dark");
+  expect(stripCache(disk).load("missing", "")).toEqual([]);
+  expect(disk.length).toBe(1);
+  expect(disk.getItem("theme")).toBe("dark");
 });
 
-test("replacing an image asset's stamp changes only the slots of the scene that uses it", () => {
-  const before = stripSlots(main, undefined, size);
-  const restamped = { ...main, assets: { ...main.assets, "sticker.png": "two" } };
-  const after = stripSlots(restamped, undefined, size);
+test.each(["{", JSON.stringify({ owner: "", version: 0, entries: [["a", "stale"]] })])(
+  "bad strip item is discarded: %s",
+  (value) => {
+    const disk = storage();
+    disk.setItem("cutfac.cstrip.v1:index", '["a"]');
+    disk.setItem("cutfac.cstrip.v1:item:a", value);
+    expect(stripCache(disk).load("a", "")).toEqual([]);
+    expect(disk.getItem("cutfac.cstrip.v1:item:a")).toBeNull();
+  },
+);
 
-  before.forEach((slot, index) => {
-    expect(after[index]?.key === slot.key).toBe(slot.shot !== 1);
-  });
+test.each([
+  { count: 16, bytes: 10, quota: Infinity },
+  { count: 3, bytes: 400000, quota: Infinity },
+  { count: 2, bytes: 1000, quota: 2500 },
+])("strip LRU evicts the least recently opened item at capacity %o", ({ count, bytes, quota }) => {
+  const disk = storage(quota);
+  const cache = stripCache(disk);
+  const save = (id: number) => cache.save(String(id), "", [["slot", "x".repeat(bytes)]]);
+
+  for (let i = 0; i < count; i++) save(i);
+  cache.load("0", "");
+  save(count);
+  expect(disk.total()).toBeLessThanOrEqual(1500000);
+  expect(cache.load("1", "")).toEqual([]);
+  expect(cache.load("0", "")).toHaveLength(1);
+  expect(cache.load(String(count), "")).toHaveLength(1);
 });
 
-test("replacing a model invalidates only the slots that use its scene", () => {
-  const model: Visual = {
-    kind: "scene3d",
-    id: "display",
-    x: 540,
-    y: 960,
-    width: 400,
-    height: 400,
-    camera: { fov: 45, position: [0, 0, 5], target: [0, 0, 0] },
-    objects: [
-      { kind: "glb", id: "stand", src: "stand.glb" },
-      { kind: "glb", id: "product", src: "product.glb" },
-    ],
+test("oversized strip keeps the newest pictures and tolerates disabled storage", () => {
+  const disk = storage();
+  const cache = stripCache(disk);
+  cache.save("a", "", [
+    ["old", "x".repeat(500000)],
+    ["new", "frame"],
+  ]);
+  expect(cache.load("a", "")).toEqual([["new", "frame"]]);
+  disk.getItem = () => {
+    throw new Error("disabled");
   };
 
-  const doc = {
-    ...main,
-    film: {
-      ...main.film,
-      scenes: [scene("intro", 60), { ...scene("showcase", 60), layers: [model] }],
-    },
-    assets: { "stand.glb": "one", "product.glb": "one" },
+  cache.save("b", "", []);
+  expect(cache.load("a", "")).toEqual([]);
+});
+
+test("reopening reuses exact pictures across edits but never across owners", async () => {
+  const disk = storage();
+
+  async function reopen(doc: LiveFilm) {
+    const shots: number[] = [];
+
+    const store = createCompositeStrip(async (_, slot) => {
+      shots.push(slot.shot);
+
+      return painted("frame");
+    }, disk);
+
+    const current = target(doc, stripSlots(doc, undefined, size));
+    const off = store.watch(current, () => {});
+    await settle();
+    expect(store.frames(current).every(Option.isSome)).toBeTrue();
+    off();
+
+    return shots;
+  }
+
+  const all = await reopen(main);
+  expect(all).toHaveLength(16);
+  expect(await reopen(main)).toEqual([]);
+  const changed = all.filter((shot) => shot === 1);
+  const scenes = [...main.film.scenes];
+  scenes[1] = scene("second", 120, [{ ...sticker, x: 550 }]);
+  const edited = { ...main, film: film(scenes), revision: "two" };
+  expect(await reopen(edited)).toEqual(changed);
+  const replaced = { ...edited, assets: { "sticker.png": "two" } };
+  expect(await reopen(replaced)).toEqual(changed);
+  expect(await reopen({ ...replaced, owner: "new" })).toEqual(all);
+});
+
+test("playhead demand cancels all parallel renders and releases their painter", async () => {
+  const owner = {};
+  const signals: AbortSignal[] = [];
+  let released = false;
+
+  const render: PaintSlot = (_doc, _slot, _size, signal) => {
+    signals.push(signal);
+
+    return new Promise<never>((_, reject) => signal.addEventListener("abort", reject));
   };
 
-  const before = stripSlots(doc, undefined, size);
-  const assets = { ...doc.assets, "product.glb": "two" };
-  const after = stripSlots({ ...doc, assets }, undefined, size);
+  const release = async () => {
+    released = true;
+  };
 
-  before.forEach((slot, index) => {
-    expect(after[index]?.key === slot.key).toBe(slot.shot !== 1);
-  });
+  const store = createCompositeStrip(Object.assign(render, { concurrency: 4, release }));
+  const off = store.watch(target(main, stripSlots(main, undefined, size)), () => {});
+
+  try {
+    await tick();
+    expect(signals).toHaveLength(4);
+    setPreviewDemand(owner, true);
+    expect(signals.every((signal) => signal.aborted)).toBeTrue();
+    expect(released).toBeTrue();
+  } finally {
+    off();
+    setPreviewDemand(owner, false);
+  }
 });
 
 test("shifting a later scene keeps the keys of slots whose scene-local frame did not move", () => {
@@ -189,31 +238,20 @@ test("zoom maps the slots into the window", () => {
 test("zoomed timeline thumbnails use the clip's offset and speed at the cut", () => {
   const slots = stripSlots(
     {
-      id: "clip",
+      ...main,
       dir: "clip",
-      revision: "one",
-      changes: [],
       assets: { A: "1", B: "2" },
-      published: false,
       film: {
-        version: 1,
-        output: "out.mp4",
-        fps: { num: 30, den: 1 },
+        ...main.film,
         width: 160,
         height: 90,
         scenes: [
           {
-            id: "first",
-            frames: 150,
-            background: "#123456",
-            layers: [],
+            ...scene("first", 150),
             video: { src: "A", offset: 15, phase: 0.5 },
           },
           {
-            id: "next",
-            frames: 120,
-            background: "#000000",
-            layers: [],
+            ...scene("next", 120),
             video: { src: "B", offset: 30, speed: 2, phase: 0.5 },
           },
         ],
@@ -234,52 +272,42 @@ test("zoomed timeline thumbnails use the clip's offset and speed at the cut", ()
 });
 
 test("wide compositions keep their aspect when the width is capped", () => {
-  const wide = defineVideo({
-    version: 1,
-    output: "wide.mp4",
-    width: 3840,
-    height: 1080,
-    fps: { num: 30, den: 1 },
-    scenes: [scene("only", 30)],
-  });
+  const wide = { ...main.film, width: 3840, height: 1080 };
 
   expect(stripSize(wide)).toEqual({ width: 224, height: 63 });
 });
 
-test("adding blur to a painted scene keeps a canvas-only fallback out of the exact cache", async () => {
-  const { createStripPainter } = await import("../web/src/lib/strip-paint.ts");
-  const paint = createStripPainter();
-  const background = scene("background", 60);
-  const doc = live(film([background]));
-  const original = Object.getOwnPropertyDescriptor(globalThis, "document");
-  const gpu = Object.getOwnPropertyDescriptor(navigator, "gpu");
-  const context = { setTransform() {}, fillRect() {} };
+test("preview interruption flushes a completed frame waiting for animation", async () => {
+  const owner = {};
+  const { requestAnimationFrame } = globalThis;
+  const pending = Promise.withResolvers<void>();
+  Object.assign(globalThis, {
+    requestAnimationFrame: () => {
+      pending.resolve();
 
-  const canvas = {
-    getContext: (kind: string) => (kind === "2d" ? context : null),
-    toDataURL: () => "fallback",
-  };
+      return 1;
+    },
+  });
+  const current = target(main, stripSlots(main, undefined, size).slice(0, 3));
 
-  Object.assign(globalThis, { document: { createElement: () => canvas } });
+  const store = createCompositeStrip(async (_, slot) =>
+    slot === current.slots[2] ? new Promise<never>(() => {}) : painted("ok"),
+  );
+
+  const seen: number[] = [];
+
+  const off = store.watch(current, () =>
+    seen.push(store.frames(current).filter(Option.isSome).length),
+  );
 
   try {
-    Object.defineProperty(navigator, "gpu", { configurable: true, value: undefined });
-
-    for (const shot of [background, { ...background, blur: { radius: 10 } }]) {
-      const current = { ...doc, film: { ...doc.film, scenes: [shot] } };
-      const slot = stripSlots(current, undefined, size)[0];
-
-      if (!slot) throw new Error("Missing slot");
-      const result = await paint(current, slot, size, new AbortController().signal);
-
-      expect(result.complete).toBe(shot === background);
-    }
+    await pending.promise;
+    setPreviewDemand(owner, true);
+    expect(seen).toEqual([1, 2]);
   } finally {
-    if (gpu) Object.defineProperty(navigator, "gpu", gpu);
-    else Reflect.deleteProperty(navigator, "gpu");
-
-    if (original) Object.defineProperty(globalThis, "document", original);
-    else Reflect.deleteProperty(globalThis, "document");
+    off();
+    setPreviewDemand(owner, false);
+    Object.assign(globalThis, { requestAnimationFrame });
   }
 });
 
@@ -298,39 +326,14 @@ const target = (doc: LiveFilm, slots: StripTarget["slots"]): StripTarget => ({
 
 const painted = (picture: string, complete = true) => ({ picture, complete });
 
-test("a hung paint does not block a new target", async () => {
-  let calls = 0;
-
-  const store = createCompositeStrip(() => {
-    calls++;
-
-    return calls === 1
-      ? new Promise<ReturnType<typeof painted>>(() => undefined)
-      : Promise.resolve(painted("second"));
-  });
-
-  const slots = firstSlot(main);
-  store.watch(target(main, slots), () => undefined);
-  await settle();
-  expect(calls).toBe(1);
-
-  const next = target(main, slots);
-  store.watch(next, () => undefined);
-  await settle();
-
-  expect(calls).toBe(2);
-  expect(store.frames(next)[0]).toEqual(Option.some("second"));
-});
-
-test("a rejected paint is not cached and is retried on the next target", async () => {
+test.each(["hung", "rejected"])("a %s paint is retried on the next target", async (failure) => {
   let attempts = 0;
 
-  const store = createCompositeStrip(() => {
-    attempts++;
+  const store = createCompositeStrip(async () => {
+    if (++attempts > 1) return painted("ready");
 
-    return attempts === 1
-      ? Promise.reject(new Error("offline"))
-      : Promise.resolve(painted("ready"));
+    if (failure === "hung") return new Promise<never>(() => {});
+    throw new Error("offline");
   });
 
   const slots = firstSlot(main);
@@ -350,18 +353,14 @@ test("a rejected paint is not cached and is retried on the next target", async (
 });
 
 test("a partial picture shows for the current target only and retries on the next target", async () => {
+  const disk = storage();
   let attempts = 0;
-  let finishSecond: ((result: ReturnType<typeof painted>) => void) | undefined;
+  const secondPaint = Promise.withResolvers<ReturnType<typeof painted>>();
 
-  const store = createCompositeStrip(() => {
-    attempts++;
-
-    if (attempts === 1) return Promise.resolve(painted("partial", false));
-
-    return new Promise<ReturnType<typeof painted>>((resolve) => {
-      finishSecond = resolve;
-    });
-  });
+  const store = createCompositeStrip(
+    async () => (++attempts === 1 ? painted("partial", false) : secondPaint.promise),
+    disk,
+  );
 
   const slots = firstSlot(main);
   const first = target(main, slots);
@@ -370,6 +369,8 @@ test("a partial picture shows for the current target only and retries on the nex
 
   expect(attempts).toBe(1);
   expect(store.frames(first)[0]).toEqual(Option.some("partial"));
+  const reopened = createCompositeStrip(async () => painted("fresh"), disk);
+  expect(reopened.frames(first)[0]).toEqual(Option.none());
 
   await settle();
   expect(attempts).toBe(1);
@@ -381,7 +382,7 @@ test("a partial picture shows for the current target only and retries on the nex
   expect(attempts).toBe(2);
   expect(store.frames(second)[0]).toEqual(Option.none());
 
-  finishSecond?.(painted("full"));
+  secondPaint.resolve(painted("full"));
   await settle();
 
   expect(store.frames(second)[0]).toEqual(Option.some("full"));
@@ -396,18 +397,11 @@ test("a partial picture shows for the current target only and retries on the nex
 
 test("an aborted render does not cache its picture when it finishes late", async () => {
   let calls = 0;
-  let finishFirst: ((result: ReturnType<typeof painted>) => void) | undefined;
+  const first = Promise.withResolvers<ReturnType<typeof painted>>();
 
-  const store = createCompositeStrip(() => {
-    calls++;
-
-    if (calls === 1)
-      return new Promise<ReturnType<typeof painted>>((resolve) => {
-        finishFirst = resolve;
-      });
-
-    return Promise.resolve(painted("fresh"));
-  });
+  const store = createCompositeStrip(async () =>
+    ++calls === 1 ? first.promise : painted("fresh"),
+  );
 
   const original = firstSlot(main);
   const other = firstSlot({ ...main, dir: "items/other" });
@@ -420,7 +414,7 @@ test("an aborted render does not cache its picture when it finishes late", async
   await settle();
   expect(calls).toBe(2);
 
-  finishFirst?.(painted("stale"));
+  first.resolve(painted("stale"));
   await settle();
   expect(store.frames(second)[0]).toEqual(Option.some("fresh"));
 

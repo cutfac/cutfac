@@ -208,17 +208,17 @@ async function videoStrip(mocks: DisposableStack) {
   return { video, paint, item, clip, still, attached: attached.promise, loads: () => loads };
 }
 
-test("a still slot superseding a pending video releases the attached source", async () => {
+test("a concurrent still completes while the video stays attached until aborted", async () => {
   using mocks = new DisposableStack();
   const { video, paint, item, clip, still } = await videoStrip(mocks);
-  const signal = new AbortController().signal;
-  const pending = paint(item, clip, size, signal);
-  const attached = video.src;
-  const next = paint(item, still, size, signal);
-  await expect(pending).rejects.toThrow();
-  expect((await next).complete).toBe(true);
-  expect(attached).toContain("clip.mp4");
+  const clipController = new AbortController();
+  const pending = paint(item, clip, size, clipController.signal);
+  expect(video.src).toContain("clip.mp4");
+  expect((await paint(item, still, size, new AbortController().signal)).complete).toBe(true);
+  expect(video.src).toContain("clip.mp4");
+  clipController.abort();
   expect(video.src).toBe("");
+  await expect(pending).rejects.toThrow("Aborted");
 });
 
 test("playhead demand detaches a pending strip decoder and unwatch prevents its restart", async () => {

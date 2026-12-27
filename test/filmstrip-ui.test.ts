@@ -2,7 +2,13 @@ import { expect, test } from "bun:test";
 
 import { Option } from "effect";
 
-import { FRAMES, filmstripStore, type Grab } from "../web/src/lib/filmstrip.ts";
+import {
+  FRAMES,
+  filmstrips,
+  filmstripStore,
+  type Grab,
+  type SaveStrip,
+} from "../web/src/lib/filmstrip.ts";
 
 interface Call {
   readonly slots: ReadonlyArray<number>;
@@ -28,6 +34,89 @@ const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 const slotsFrom = (first: number) =>
   Array.from({ length: FRAMES - first }, (_, index) => first + index);
+
+class Video extends EventTarget {
+  src = "";
+  loads = 0;
+  duration = 16;
+  videoWidth = 1280;
+  videoHeight = 720;
+  time = 0;
+  set currentTime(time: number) {
+    this.time = time;
+    queueMicrotask(() => this.dispatchEvent(new Event("seeked")));
+  }
+  pause() {}
+  removeAttribute(name: string) {
+    if (name === "src") this.src = "";
+  }
+  load() {
+    this.loads++;
+  }
+}
+
+function captureElements(stack: DisposableStack) {
+  const videos: Video[] = [];
+  const before = Object.getOwnPropertyDescriptor(globalThis, "document");
+  stack.defer(() => {
+    if (before) Object.defineProperty(globalThis, "document", before);
+    else Reflect.deleteProperty(globalThis, "document");
+  });
+
+  function createElement(kind: string) {
+    if (kind === "video") {
+      const video = new Video();
+      videos.push(video);
+
+      return video;
+    }
+
+    let time = -1;
+
+    return {
+      getContext: () => ({
+        drawImage: (video: Video) => {
+          time = video.time;
+        },
+      }),
+      toDataURL: (_type: string, quality: number) => `${time}:${quality}`,
+    };
+  }
+
+  Object.assign(globalThis, { document: { createElement } });
+
+  return videos;
+}
+
+test("parallel decoders save all frames in timeline order with the opening poster", async () => {
+  using stack = new DisposableStack();
+  const videos = captureElements(stack);
+  const saved = Promise.withResolvers<Parameters<SaveStrip>[0]>();
+  stack.defer(filmstrips.watch("/parallel.mp4", () => {}, saved.resolve));
+  expect(videos).toHaveLength(4);
+
+  videos[1]?.dispatchEvent(new Event("loadedmetadata"));
+  await settle();
+  expect(filmstrips.frames("/parallel.mp4").every(Option.isSome)).toBeTrue();
+
+  for (const video of videos) video.dispatchEvent(new Event("loadedmetadata"));
+  const preview = await saved.promise;
+  expect(preview.poster).toBe("0:0.8");
+  expect(preview.frames).toEqual(slotsFrom(0).map((slot) => `${slot + 0.5}:0.6`));
+});
+
+test("leaving during metadata loading releases every decoder and allows retry", async () => {
+  using stack = new DisposableStack();
+  const videos = captureElements(stack);
+  const src = "/cancel.mp4";
+  filmstrips.watch(src, () => {})();
+  await settle();
+  expect(videos.map((video) => [video.src, video.loads])).toEqual(
+    Array.from({ length: 4 }, () => ["", 1]),
+  );
+  stack.defer(filmstrips.watch(src, () => {}));
+  expect(videos.filter((video) => video.src === src)).toHaveLength(4);
+});
 
 test("each frame shows on the track as soon as it is drawn", () => {
   const { calls, grab } = decoder();

@@ -2,13 +2,19 @@ import { Option } from "effect";
 
 import {
   pictureAt,
+  sceneUsesGpuFeatures,
   secondsAt,
   timeline,
   totalFrames,
   type Composition,
 } from "../../../src/core/composition.ts";
 import { FRAME_HEIGHT, PREVIEW_FRAMES } from "../../../src/core/videoPreviewSchema.ts";
-import { playbackUrl } from "../api/client.ts";
+import {
+  browserStripStorage,
+  hashStripKey,
+  stripCache,
+  type StripCacheStorage,
+} from "./composite-strip-cache.ts";
 import { sourceUrl, type LiveFilm } from "./composition-clip.ts";
 import { sceneStamps } from "./composition-paint.ts";
 import type { Frames } from "./filmstrip.ts";
@@ -64,23 +70,25 @@ export function stripSlots(
 
     const video = shot.scene.video
       ? Option.some({
-          src: playbackUrl(sourceUrl(doc, shot.scene.video.src)),
+          src: sourceUrl(doc, shot.scene.video.src),
           time: secondsAt(doc.film.fps, pictureAt(shot.scene.video, local)),
         })
       : Option.none();
 
-    const key = JSON.stringify([
-      doc.dir,
-      doc.film.width,
-      doc.film.height,
-      doc.film.fps.num,
-      doc.film.fps.den,
-      size.width,
-      size.height,
-      local,
-      shot.scene,
-      sceneStamps(doc, shot.scene),
-    ]);
+    const key = hashStripKey(
+      JSON.stringify([
+        doc.dir,
+        doc.film.width,
+        doc.film.height,
+        doc.film.fps.num,
+        doc.film.fps.den,
+        size.width,
+        size.height,
+        local,
+        shot.scene,
+        sceneStamps(doc, shot.scene),
+      ]),
+    );
 
     return { key, shot: index, frame: local, video };
   });
@@ -91,12 +99,15 @@ export interface PaintResult {
   readonly complete: boolean;
 }
 
-export type PaintSlot = (
+export type PaintSlot = ((
   doc: LiveFilm,
   slot: StripSlot,
   size: StripSize,
   signal: AbortSignal,
-) => Promise<PaintResult>;
+) => Promise<PaintResult>) & {
+  concurrency?: number;
+  release?: () => Promise<void> | undefined;
+};
 
 export interface StripTarget {
   readonly doc: LiveFilm;
@@ -110,23 +121,14 @@ const KEPT = 24 * PREVIEW_FRAMES;
 
 const NONE: Frames = Array.from({ length: PREVIEW_FRAMES }, () => Option.none());
 
-const IDLE_TIMEOUT_MS = 100;
+const itemKey = (doc: LiveFilm) => `${doc.id}\0${doc.dir}`;
 
-function scheduleIdle(run: () => void) {
-  if ("requestIdleCallback" in globalThis) {
-    const id = requestIdleCallback(run, { timeout: IDLE_TIMEOUT_MS });
+const scope = (doc: LiveFilm) => `${itemKey(doc)}\0${doc.owner ?? ""}\0`;
 
-    return () => cancelIdleCallback(id);
-  }
-
-  const id = setTimeout(run, 0);
-
-  return () => clearTimeout(id);
-}
-
-export function createCompositeStrip(
-  paint: PaintSlot & { release?: () => Promise<void> | undefined },
-) {
+export function createCompositeStrip(paint: PaintSlot, storage?: StripCacheStorage) {
+  const disk = storage && stripCache(storage);
+  const hydrated = new Set<string>();
+  const concurrency = paint.concurrency ?? 1;
   const pictures = new Map<string, string>();
   const partials = new Map<string, string>();
   const failed = new Set<string>();
@@ -134,8 +136,13 @@ export function createCompositeStrip(
   let target: StripTarget | undefined;
   let snapshot: Frames = NONE;
   let snapshotTarget: StripTarget | undefined;
-  let active: AbortController | undefined;
-  let cancelIdle: (() => void) | undefined;
+  const inFlight = new Map<string, AbortController>();
+  let gpuBusy = false;
+  let pressure: AbortController | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let animation: number | undefined;
+  let first = true;
+  let dirty = false;
   let unsubscribe: (() => void) | undefined;
 
   function cached(key: string) {
@@ -150,8 +157,12 @@ export function createCompositeStrip(
   }
 
   function build(next: StripTarget): Frames {
+    const prefix = scope(next.doc);
+
     return next.slots.map((slot) =>
-      Option.fromUndefinedOr(cached(slot.key) ?? partials.get(slot.key)),
+      Option.fromUndefinedOr(
+        cached(prefix + slot.key) ?? (next === target ? partials.get(slot.key) : undefined),
+      ),
     );
   }
 
@@ -160,6 +171,7 @@ export function createCompositeStrip(
 
     if (snapshotTarget === next) return snapshot;
 
+    hydrate(next.doc);
     snapshot = build(next);
     snapshotTarget = next;
 
@@ -167,19 +179,26 @@ export function createCompositeStrip(
   }
 
   function notify() {
+    animation = undefined;
+
     for (const listener of listeners) listener();
   }
 
-  function refresh(next: StripTarget) {
+  function refresh(next: StripTarget, done: boolean) {
     snapshot = build(next);
     snapshotTarget = next;
-    notify();
+
+    if (first || done || typeof requestAnimationFrame === "undefined") {
+      first = false;
+
+      if (animation !== undefined) globalThis.cancelAnimationFrame?.(animation);
+      notify();
+    } else animation ??= requestAnimationFrame(notify);
   }
 
   function remember(key: string, picture: string) {
     pictures.delete(key);
     pictures.set(key, picture);
-    const evicted: string[] = [];
 
     while (pictures.size > KEPT) {
       const oldest = pictures.keys().next().value;
@@ -187,24 +206,53 @@ export function createCompositeStrip(
       if (oldest === undefined) break;
 
       pictures.delete(oldest);
-      evicted.push(oldest);
+    }
+  }
+
+  function hydrate(doc: LiveFilm) {
+    const prefix = scope(doc);
+
+    if (!disk || hydrated.has(prefix)) return;
+    hydrated.add(prefix);
+
+    if (hydrated.size > 24) {
+      const oldest = hydrated.keys().next().value;
+
+      if (oldest !== undefined) hydrated.delete(oldest);
     }
 
-    if (target && target.slots.some((slot) => slot.key === key || evicted.includes(slot.key)))
-      refresh(target);
+    for (const [key, picture] of disk.load(itemKey(doc), doc.owner ?? "")) {
+      if (!pictures.has(prefix + key)) remember(prefix + key, picture);
+    }
+  }
+
+  function persist() {
+    if (!dirty || !disk || !target) return;
+    dirty = false;
+    const { doc } = target;
+    const prefix = scope(doc);
+    const entries: [string, string][] = [];
+
+    for (const [key, picture] of pictures) {
+      if (key.startsWith(prefix)) entries.push([key.slice(prefix.length), picture]);
+    }
+
+    disk.save(itemKey(doc), doc.owner ?? "", entries);
   }
 
   function nextMissing(next: StripTarget) {
     const shots = timeline(next.doc.film);
     const time = next.time();
+    const prefix = scope(next.doc);
     let chosen: StripSlot | undefined;
     let distance = Infinity;
 
     for (const slot of next.slots) {
-      if (pictures.has(slot.key) || failed.has(slot.key)) continue;
+      if (pictures.has(prefix + slot.key) || failed.has(slot.key) || inFlight.has(slot.key))
+        continue;
       const shot = shots[slot.shot];
 
-      if (!shot) continue;
+      if (!shot || (gpuBusy && sceneUsesGpuFeatures(shot.scene))) continue;
       const gap = Math.abs(secondsAt(next.doc.film.fps, shot.from + slot.frame) - time);
 
       if (gap < distance) {
@@ -221,83 +269,103 @@ export function createCompositeStrip(
   }
 
   function pump() {
-    if (active || cancelIdle || !target) return;
+    if (inFlight.size || timer !== undefined || pressure || !target || blocked(target)) return;
 
-    if (blocked(target)) return;
-
-    if (!nextMissing(target)) {
-      void paint.release?.();
-
-      return;
-    }
-
-    cancelIdle = scheduleIdle(() => {
-      cancelIdle = undefined;
-      start();
-    });
+    if (nextMissing(target)) timer = setTimeout(start, 0);
   }
 
   function start() {
-    if (active || !target) return;
+    timer = undefined;
 
-    if (blocked(target)) return;
+    while (inFlight.size < concurrency) {
+      if (!target || pressure || blocked(target)) break;
+      const slot = nextMissing(target);
 
-    const current = target;
-    const slot = nextMissing(current);
+      if (!slot) break;
+      void run(target, slot);
+    }
+  }
 
-    if (!slot) return;
-
+  async function run(current: StripTarget, slot: StripSlot) {
     const controller = new AbortController();
-    active = controller;
+    const scene = current.doc.film.scenes[slot.shot];
+    const gpu = scene && sceneUsesGpuFeatures(scene);
 
-    function finish() {
-      if (active !== controller) return;
-      active = undefined;
-      pump();
+    if (gpu) gpuBusy = true;
+    inFlight.set(slot.key, controller);
+    let changed = false;
+
+    try {
+      const { picture, complete } = await paint(current.doc, slot, current.size, controller.signal);
+
+      if (controller.signal.aborted) return;
+
+      if (complete) {
+        remember(scope(current.doc) + slot.key, picture);
+        dirty = true;
+      } else {
+        partials.set(slot.key, picture);
+        failed.add(slot.key);
+      }
+
+      changed = true;
+    } catch (error) {
+      if (controller.signal.aborted) return;
+
+      if (error instanceof PreviewPressure) {
+        const pending = stop();
+        const waiting = new AbortController();
+        pressure = waiting;
+        await pending;
+
+        if (!waiting.signal.aborted)
+          error.onAvailable(waiting.signal, () => {
+            if (pressure !== waiting) return;
+            pressure = undefined;
+            pump();
+          });
+
+        return;
+      }
+
+      failed.add(slot.key);
     }
 
-    void paint(current.doc, slot, current.size, controller.signal)
-      .then(
-        ({ picture, complete }) => {
-          if (controller.signal.aborted || active !== controller) return;
+    inFlight.delete(slot.key);
 
-          if (complete) {
-            partials.delete(slot.key);
-            remember(slot.key, picture);
-          } else {
-            partials.set(slot.key, picture);
-            failed.add(slot.key);
+    if (gpu) gpuBusy = false;
+    const done = !inFlight.size && !nextMissing(current);
 
-            if (target) refresh(target);
-          }
-        },
-        async (error) => {
-          if (controller.signal.aborted || active !== controller) return;
+    if (done) {
+      void paint.release?.();
+      persist();
+    }
 
-          if (error instanceof PreviewPressure) {
-            await paint.release?.();
+    if (changed || (done && animation !== undefined)) refresh(current, done);
 
-            if (controller.signal.aborted || active !== controller) return;
-            await new Promise<void>((resolve) => {
-              controller.signal.addEventListener("abort", () => resolve(), { once: true });
-              error.onAvailable(controller.signal, resolve);
-            });
-
-            return;
-          }
-
-          failed.add(slot.key);
-        },
-      )
-      .finally(finish);
+    if (!done && target === current && timer === undefined) start();
   }
 
   function stop() {
-    cancelIdle?.();
-    cancelIdle = undefined;
-    active?.abort();
-    active = undefined;
-    void paint.release?.();
+    clearTimeout(timer);
+    timer = undefined;
+
+    if (animation !== undefined) {
+      globalThis.cancelAnimationFrame?.(animation);
+      animation = undefined;
+
+      if (listeners.size > 0) notify();
+    }
+
+    pressure?.abort();
+    pressure = undefined;
+
+    for (const controller of inFlight.values()) controller.abort();
+    inFlight.clear();
+    gpuBusy = false;
+    persist();
+
+    return paint.release?.();
   }
 
   return {
@@ -307,7 +375,10 @@ export function createCompositeStrip(
     },
     watch(next: StripTarget, onChange: () => void) {
       if (!unsubscribe) {
-        const offBusy = onPreviewBusy(stop);
+        const offBusy = onPreviewBusy(() => {
+          void stop();
+        });
+
         const offIdle = onPreviewIdle(pump);
         unsubscribe = () => {
           offBusy();
@@ -318,8 +389,10 @@ export function createCompositeStrip(
       listeners.add(onChange);
 
       if (target !== next) {
-        if (target) stop();
+        if (target) void stop();
         target = next;
+        first = true;
+        hydrate(next.doc);
         partials.clear();
         failed.clear();
       }
@@ -332,16 +405,16 @@ export function createCompositeStrip(
         if (listeners.size === 0) {
           unsubscribe?.();
           unsubscribe = undefined;
+          void stop();
           target = undefined;
           snapshotTarget = undefined;
           snapshot = NONE;
           partials.clear();
           failed.clear();
-          stop();
         }
       };
     },
   };
 }
 
-export const compositeStrips = createCompositeStrip(createStripPainter());
+export const compositeStrips = createCompositeStrip(createStripPainter(), browserStripStorage());
