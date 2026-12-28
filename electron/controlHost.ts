@@ -246,13 +246,14 @@ export const controlLayer = (dir: () => string, options?: ControlOptions) =>
         if (yield* Ref.get(app.switching))
           return yield* new ControlError({ message: "Cutfac is already switching workspaces." });
 
-        if (Option.contains(yield* currentRoot, root)) return yield* state;
-        const switcher = yield* Ref.get(app.switchWorkspace);
+        if (!Option.contains(yield* currentRoot, root)) {
+          const switcher = yield* Ref.get(app.switchWorkspace);
 
-        if (!(yield* switcher(root)))
-          return yield* new ControlError({
-            message: `Could not switch Cutfac to workspace ${root}.`,
-          });
+          if (!(yield* switcher(root)))
+            return yield* new ControlError({
+              message: `Could not switch Cutfac to workspace ${root}.`,
+            });
+        }
 
         return yield* state.pipe(
           Effect.filterOrFail((next) => next.workspace.root === root, unavailable),

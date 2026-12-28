@@ -290,6 +290,31 @@ it.live("switching never initializes or migrates folders, or follows linked root
   }),
 );
 
+it.effect("switching to the active root waits for its first board snapshot without reopening", () =>
+  Effect.gen(function* () {
+    const { root, app, frame, state, server, local } = yield* board;
+    yield* initWorkspace(root, { name: "Studio" });
+    yield* Ref.set(app.snapshot, Option.none());
+    const checked = yield* Deferred.make<void>();
+    const window = yield* Effect.fromOption(yield* Ref.get(app.window));
+    window.webContents.isLoadingMainFrame = () => {
+      Deferred.doneUnsafe(checked, Effect.void);
+
+      return false;
+    };
+
+    const pending = yield* switchWorkspaceControl(root, { agent: "codex" }).pipe(
+      local,
+      Effect.forkChild,
+    );
+
+    yield* Deferred.await(checked);
+    yield* reportState(frame, state).pipe(Effect.provideService(WorkspaceServer, server));
+    yield* TestClock.adjust("100 millis");
+    expect(yield* Fiber.join(pending)).toEqual(state);
+  }),
+);
+
 it.effect.each([
   { scenario: "stale board", duration: "10 seconds", message: "board to be ready" },
   { scenario: "stalled switch", duration: "20 seconds", message: "Cutfac to switch workspaces" },
