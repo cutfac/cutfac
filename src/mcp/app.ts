@@ -2,7 +2,6 @@ import { Effect, Schema } from "effect";
 import { Toolkit } from "effect/ai";
 
 import { Conflict, InvalidRequest } from "../core/errors.ts";
-import { getItem } from "../core/items.ts";
 import { Workspace } from "../core/workspace.ts";
 import {
   listWorkspacesControl,
@@ -10,12 +9,7 @@ import {
   showControl,
   switchWorkspaceControl,
 } from "../desktopControl.ts";
-import {
-  type ControlError,
-  ControlState,
-  ControlSwitchWorkspace,
-  ControlWorkspace,
-} from "../desktopControlProtocol.ts";
+import { type ControlError, ControlSwitchWorkspace } from "../desktopControlProtocol.ts";
 import { ComposeMemory } from "./composeMemory.ts";
 import { McpSession } from "./session.ts";
 import { describe, Id, tool, toolRunner } from "./tool.ts";
@@ -23,7 +17,6 @@ import { describe, Id, tool, toolRunner } from "./tool.ts";
 const GetAppState = tool("get_app_state", {
   description:
     "Read the matching Cutfac desktop workspace, open item tabs and focused item, including its playhead (seconds or null) and selection (time range, cuts, canvas items or null). Read selection.pointers for frame regions and times the user pointed at, including staged item pointers.",
-  success: ControlState,
   readonly: true,
 });
 
@@ -34,13 +27,11 @@ const Show = tool("show", {
     id: Schema.optionalKey(Id),
     time: Schema.optionalKey(Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0))),
   }),
-  success: ControlState,
 });
 
 const ListWorkspaces = tool("list_workspaces", {
   description:
     "List known Cutfac workspaces and show which one is currently active in Cutfac Desktop.",
-  success: Schema.Struct({ workspaces: Schema.Array(ControlWorkspace) }),
   readonly: true,
 });
 
@@ -50,7 +41,6 @@ const SwitchWorkspace = tool("switch_workspace", {
   parameters: Schema.Struct({
     root: Schema.String.annotate(describe("absolute path to an existing Cutfac workspace folder")),
   }),
-  success: ControlState,
 });
 
 export const AppToolkit = Toolkit.make(GetAppState, Show, ListWorkspaces, SwitchWorkspace);
@@ -75,6 +65,7 @@ export const appHandlers = AppToolkit.toLayer(
       show: (input) =>
         run.app(
           Effect.gen(function* () {
+            const { getItem } = yield* Effect.promise(() => import("../core/items.ts"));
             const { root } = yield* Workspace;
             yield* state;
 

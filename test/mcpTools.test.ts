@@ -8,6 +8,8 @@ import { updateDetails } from "../src/core/history.ts";
 import { readHistory } from "../src/core/historyStore.ts";
 import { createItem, getItem } from "../src/core/items.ts";
 import { Workspace } from "../src/core/workspace.ts";
+import { AppToolkit } from "../src/mcp/app.ts";
+import { CutfacToolkit } from "../src/mcp/server.ts";
 import { testEffect } from "./effect.ts";
 import { mcpServer, Overview, upToDateAgents } from "./mcpClient.ts";
 import { fakeAgents, tempWorkspace } from "./support.ts";
@@ -40,6 +42,30 @@ const ItemInputs = Schema.Struct({
   doc: Schema.Struct({ inputs: Schema.optional(Schema.Record(Schema.String, Schema.String)) }),
 });
 
+const ToolEntry = Schema.Struct({
+  name: Schema.String,
+  inputSchema: Schema.Struct({ type: Schema.String }),
+  outputSchema: Schema.optionalKey(Schema.Json),
+});
+
+const RawTools = Schema.Struct({ tools: Schema.Array(ToolEntry) });
+
+const RawToolResult = Schema.Struct({
+  structuredContent: Schema.optionalKey(Schema.Json),
+  content: Schema.Array(
+    Schema.Struct({ type: Schema.String, text: Schema.optionalKey(Schema.String) }),
+  ),
+});
+
+const verifyToolResult = (result: typeof RawToolResult.Type) => {
+  const structured = result.structuredContent;
+
+  expect(structured).toBeDefined();
+  expect(Schema.is(Schema.JsonObject)(structured)).toBe(true);
+  expect(result.content[0]?.type).toBe("text");
+  expect(JSON.parse(result.content[0]?.text ?? "null")).toEqual(structured);
+};
+
 describe("the MCP server's tools", () => {
   it.live(
     "lists the workspace tools",
@@ -63,6 +89,142 @@ describe("the MCP server's tools", () => {
         expect(names).toContain("send_feedback_to_cutfac");
         expect(names).toContain("update_brief");
         expect(names).toContain("render");
+      }),
+    20_000,
+  );
+
+  it.live(
+    "every tool has an object input schema, no output schema, and a small listing",
+    () =>
+      Effect.gen(function* () {
+        const ws = yield* Workspace;
+
+        yield* upToDateAgents;
+        const server = yield* mcpServer(ws.root);
+        const raw = yield* server.request("tools/list", {}, Schema.Json);
+        const { tools } = yield* Schema.decodeUnknownEffect(RawTools)(raw);
+        const expected = [...Object.keys(CutfacToolkit.tools), ...Object.keys(AppToolkit.tools)];
+
+        expect(tools.map((entry) => entry.name).toSorted()).toEqual(expected.toSorted());
+        expect(Buffer.byteLength(JSON.stringify(raw))).toBeLessThan(150_000);
+
+        for (const entry of tools) {
+          expect({ name: entry.name, type: entry.inputSchema.type }).toEqual({
+            name: entry.name,
+            type: "object",
+          });
+          expect(Object.hasOwn(entry, "outputSchema")).toBe(false);
+        }
+      }),
+    20_000,
+  );
+
+  it.live(
+    "tool results carry both structured content and the same JSON text",
+    () =>
+      Effect.gen(function* () {
+        const ws = yield* Workspace;
+
+        yield* upToDateAgents;
+        const server = yield* mcpServer(ws.root);
+
+        const call = (name: string, args: Schema.JsonObject) =>
+          server.request("tools/call", { name, arguments: args }, RawToolResult);
+
+        const created = yield* call("create_item", { title: "Raw result" });
+
+        verifyToolResult(created);
+
+        const { id } = yield* Schema.decodeUnknownEffect(Schema.Struct({ id: Schema.String }))(
+          created.structuredContent,
+        );
+
+        verifyToolResult(yield* call("get_item", { id }));
+        verifyToolResult(yield* call("workspace_overview", {}));
+      }),
+    20_000,
+  );
+
+  it.live(
+    "compose and update_planning reject invalid payloads while decoding parameters",
+    () =>
+      Effect.gen(function* () {
+        const ws = yield* Workspace;
+
+        yield* upToDateAgents;
+        const server = yield* mcpServer(ws.root);
+
+        const film = {
+          version: 1,
+          output: "Invalid.mp4",
+          width: 144,
+          height: 256,
+          fps: { num: 30, den: 1 },
+          scenes: [
+            {
+              id: "s1",
+              frames: 30,
+              background: "#000000",
+              layers: [{ kind: "bogus" }],
+            },
+          ],
+        };
+
+        const compose = yield* Effect.flip(
+          server.call("compose", { id: "missing", film }, Schema.Json),
+        );
+
+        expect(compose.message).toContain("Invalid parameters for tool 'compose'");
+
+        for (const kind of ["text", "box", "image", "scene3d"])
+          expect(compose.message).toContain(kind);
+
+        const planning = yield* Effect.flip(
+          server.call(
+            "update_planning",
+            {
+              id: "missing",
+              change: {
+                kind: "canvas",
+                ops: [{ op: "add", item: { kind: "sticky", id: "n", x: 1, y: 2 } }],
+              },
+            },
+            Schema.Json,
+          ),
+        );
+
+        expect(planning.message).toContain("Invalid parameters for tool 'update_planning'");
+
+        for (const kind of [
+          "note",
+          "cut",
+          "reference",
+          "row",
+          "rect",
+          "ellipse",
+          "text",
+          "arrow",
+          "line",
+        ])
+          expect(planning.message).toContain(kind);
+        expect(planning.message).not.toContain('"rect" | "ellipse"');
+
+        const missingField = yield* Effect.flip(
+          server.call(
+            "update_planning",
+            {
+              id: "missing",
+              change: {
+                kind: "canvas",
+                ops: [{ op: "add", item: { kind: "note", id: "n", x: 1, y: 2 } }],
+              },
+            },
+            Schema.Json,
+          ),
+        );
+
+        expect(missingField.message).toContain("Invalid parameters for tool 'update_planning'");
+        expect(missingField.message).toContain('["change"]["ops"][0]["item"]["text"]');
       }),
     20_000,
   );

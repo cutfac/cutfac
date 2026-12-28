@@ -17,14 +17,13 @@ import {
   CommandFailed,
   Conflict,
   FetchFailed,
+  FreeLimitReached,
   InvalidRequest,
   NotFound,
   StaleRevision,
   WorkspaceError,
 } from "../core/errors.ts";
-import { answeredWithError } from "../core/logFile.ts";
 import { Workspace } from "../core/workspace.ts";
-import { FreeLimitReached } from "../plan.ts";
 import { type McpRun, guardRun } from "./runGuard.ts";
 import { McpSession } from "./session.ts";
 
@@ -65,31 +64,39 @@ const asJson = <S extends Schema.Constraint>(success: S) =>
     encode: SchemaGetter.transform(withoutUndefined),
   })(success);
 
-/** A Cutfac MCP tool, with the hints a client shows the user before it runs. */
-export const tool = <
+const JsonResult = asJson(Schema.Unknown);
+
+type JsonResultSchema = typeof JsonResult & {
+  readonly Type: object;
+  readonly Rebuild: JsonResultSchema;
+};
+
+interface ToolOptions<Parameters extends Schema.Constraint> {
+  readonly description: string;
+  readonly parameters?: Parameters | undefined;
+  /** Only reads the workspace. */
+  readonly readonly?: boolean | undefined;
+  /** Replaces something the agent or user wrote before, rather than adding to it. */
+  readonly overwrites?: boolean | undefined;
+  /** Calling it again with the same arguments changes nothing further. */
+  readonly idempotent?: boolean | undefined;
+  /** Reaches the network (store listings, yt-dlp downloads). */
+  readonly network?: boolean | undefined;
+}
+
+const buildTool = <
   const Name extends string,
-  Parameters extends Schema.Constraint = typeof Tool.EmptyParams,
-  Success extends Schema.Constraint = typeof Schema.Void,
+  Parameters extends Schema.Constraint,
+  Success extends Schema.Constraint,
 >(
   name: Name,
-  options: {
-    readonly description: string;
-    readonly parameters?: Parameters | undefined;
-    readonly success: Success;
-    /** Only reads the workspace. */
-    readonly readonly?: boolean | undefined;
-    /** Replaces something the agent or user wrote before, rather than adding to it. */
-    readonly overwrites?: boolean | undefined;
-    /** Calling it again with the same arguments changes nothing further. */
-    readonly idempotent?: boolean | undefined;
-    /** Reaches the network (store listings, yt-dlp downloads). */
-    readonly network?: boolean | undefined;
-  },
+  options: ToolOptions<Parameters>,
+  success: Success,
 ) =>
   Tool.make(name, {
     description: options.description,
     parameters: options.parameters,
-    success: asJson(options.success),
+    success,
     failure: CutfacFailure,
   })
     .annotate(Tool.Readonly, options.readonly === true)
@@ -97,13 +104,40 @@ export const tool = <
     .annotate(Tool.Idempotent, options.readonly === true || options.idempotent === true)
     .annotate(Tool.OpenWorld, options.network === true);
 
+type ToolResult = Tool.Tool<
+  string,
+  {
+    readonly parameters: Schema.Constraint;
+    readonly success: Schema.Constraint;
+    readonly failure: typeof CutfacFailure;
+    readonly failureMode: "error";
+  }
+>;
+
+/** A Cutfac MCP tool, with the hints a client shows the user before it runs. */
+export function tool<
+  const Name extends string,
+  Parameters extends Schema.Constraint = typeof Tool.EmptyParams,
+>(
+  name: Name,
+  options: ToolOptions<Parameters>,
+): ReturnType<typeof buildTool<Name, Parameters, JsonResultSchema>>;
+export function tool(name: string, options: ToolOptions<Schema.Constraint>): ToolResult {
+  return buildTool(name, options, JsonResult);
+}
+
 /**
  * Marks a tool call that fails in the app's log, with the message the agent sees. The call itself
  * ends well, as the error goes back to the agent, so the log would otherwise not say.
  */
 export const logFailure = <A, E extends { readonly message: string }, R>(
   call: Effect.Effect<A, E, R>,
-) => Effect.tapError(call, (error) => answeredWithError(error.message));
+) =>
+  Effect.tapError(call, (error) =>
+    Effect.promise(() => import("../core/logFile.ts")).pipe(
+      Effect.flatMap(({ answeredWithError }) => answeredWithError(error.message)),
+    ),
+  );
 
 /** What the core needs to run a tool; captured once when the server starts. */
 type ToolServices =
@@ -144,23 +178,3 @@ export const toolRunner = Effect.gen(function* () {
 });
 
 export const Id = Schema.String.annotate(describe("item id, such as hooks/first-try"));
-
-export const Ok = Schema.Struct({ ok: Schema.Literal(true) });
-
-export const AbsDir = Schema.String.annotate(
-  describe("absolute folder; read and write files here"),
-);
-
-export const Created = Schema.Struct({ id: Schema.String, absDir: AbsDir });
-
-export const FreeVersion = Schema.optional(
-  Schema.String.annotate(
-    describe("in the Cutfac app's free version, how many of its videos are used; tell the user"),
-  ),
-);
-
-export const AwaitingDecision = Schema.Finite.annotate(
-  describe(
-    "requests whose versions or result wait for the user to pick, keep or roll back on the board",
-  ),
-);

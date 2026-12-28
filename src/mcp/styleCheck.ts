@@ -1,10 +1,9 @@
 import { Effect, Schema } from "effect";
 import { Toolkit } from "effect/ai";
 
-import { ShotCheck } from "../core/styleCheckSchema.ts";
-import { checkStyleFrames } from "../core/styleCheckStore.ts";
+import type { ShotCheck } from "../core/styleCheckSchema.ts";
 import { McpRun, guardWrite } from "./runGuard.ts";
-import { AbsDir, Id, describe, tool, toolRunner } from "./tool.ts";
+import { Id, describe, tool, toolRunner } from "./tool.ts";
 
 const ShotFrame = Schema.Struct({
   shot: Schema.NonEmptyString.annotate(describe("shot id, which is also the scene id for its cut")),
@@ -44,14 +43,6 @@ const CheckStyleFrames = tool("check_style_frames", {
         describe("why a remaining difference is intended; replaces the note for that shot"),
       ),
     ),
-  }),
-  success: Schema.Struct({
-    dir: AbsDir,
-    shots: Schema.Array(ShotCheck),
-    notes: Schema.Array(Schema.String).annotate(
-      describe("what could not be compared or needs attention"),
-    ),
-    next: Schema.String,
   }),
   overwrites: true,
   idempotent: true,
@@ -96,6 +87,10 @@ export const styleCheckHandlers = StyleCheckToolkit.toLayer(
       check_style_frames: ({ id, feedbackId, frames, notes }) =>
         run(
           Effect.gen(function* () {
+            const { checkStyleFrames } = yield* Effect.promise(
+              () => import("../core/styleCheckStore.ts"),
+            );
+
             const { dir, doc, compared } = yield* checkStyleFrames(
               id,
               feedbackId,

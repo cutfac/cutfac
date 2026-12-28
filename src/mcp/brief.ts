@@ -1,9 +1,9 @@
-import { Effect, Schema } from "effect";
+import { Effect } from "effect";
 import { Toolkit } from "effect/ai";
 
-import { BRIEF_FILE, BriefPatch, PLATFORMS, PURPOSES, updateBrief } from "../core/brief.ts";
+import { BRIEF_FILE, BriefPatch } from "../core/briefSchema.ts";
 import { Workspace } from "../core/workspace.ts";
-import { describe, tool, toolRunner } from "./tool.ts";
+import { tool, toolRunner } from "./tool.ts";
 
 const UpdateBrief = tool("update_brief", {
   description:
@@ -11,12 +11,6 @@ const UpdateBrief = tool("update_brief", {
     "about them. Call it when the user says something that changes these, then tell them what changed in one line. " +
     "What you leave out stays as it is.",
   parameters: BriefPatch,
-  success: Schema.Struct({
-    path: Schema.String.annotate(describe("absolute path of brief.md")),
-    purpose: Schema.optional(Schema.Literals(PURPOSES)),
-    platforms: Schema.Array(Schema.Literals(PLATFORMS)),
-    body: Schema.String,
-  }),
   overwrites: true,
   idempotent: true,
 });
@@ -31,6 +25,7 @@ export const briefHandlers = BriefToolkit.toLayer(
       update_brief: (patch) =>
         run.write(
           Effect.gen(function* () {
+            const { updateBrief } = yield* Effect.promise(() => import("../core/brief.ts"));
             const ws = yield* Workspace;
             const brief = yield* updateBrief(patch);
 

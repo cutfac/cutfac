@@ -1,35 +1,18 @@
-import { Effect, Layer, Option, Schema } from "effect";
+import { Context, Effect, Layer, Option, Schema } from "effect";
 import { Toolkit } from "effect/ai";
 
-import { adoptedPlan } from "../core/adoption.ts";
 import { ClipCommand } from "../core/clipCommands.ts";
 import { clipSpan } from "../core/clipSlice.ts";
-import {
-  Composition,
-  FrameIndex,
-  FrameRange,
-  LiveComposition,
-  usesGpuFeatures,
-} from "../core/composition.ts";
+import { Composition, FrameIndex, FrameRange, usesGpuFeatures } from "../core/composition.ts";
 import { ScenePatch } from "../core/compositionPatch.ts";
-import { editSelections } from "../core/compositionSelection.ts";
-import {
-  liveComposition,
-  saveFilm,
-  saveProduction,
-  savePatch,
-  saveCommand,
-} from "../core/compositionStore.ts";
 import { InvalidRequest } from "../core/errors.ts";
-import { type Item, getItem } from "../core/items.ts";
-import { RENDER_STATUSES, type RenderState } from "../core/render.ts";
-import { PREVIEW_HINT, RENDER_STAGES, RENDER_UNITS } from "../core/renderProgress.ts";
-import { SCENE_HINT } from "../core/sceneRender.ts";
-import { SceneProgress, SceneSpecs } from "../core/sceneSchema.ts";
-import { type Feedback, Region } from "../core/schema.ts";
-import { workOn } from "../plan.ts";
+import type { Item } from "../core/items.ts";
+import type { RenderState } from "../core/render.ts";
+import { PREVIEW_HINT } from "../core/renderProgress.ts";
+import { SCENE_HINT, SceneSpecs } from "../core/sceneSchema.ts";
+import type { Feedback } from "../core/schema.ts";
 import { ComposeMemory } from "./composeMemory.ts";
-import { McpRenders, type RenderReport } from "./renderJobs.ts";
+import type { McpRenders, RenderReport } from "./renderJobs.ts";
 import { McpRun, guardWrite } from "./runGuard.ts";
 import { Id, describe, tool, toolRunner } from "./tool.ts";
 
@@ -62,41 +45,6 @@ const Compose = tool("compose", {
     patch: Schema.optional(ScenePatch),
     command: Schema.optional(ClipCommand),
     revision: Schema.optional(Schema.String),
-  }),
-  success: Schema.Struct({
-    composition: Schema.optional(LiveComposition),
-    desktopRender: Schema.optional(
-      Schema.Boolean.annotate(
-        describe("For GPU films: authorized Desktop connection now, not a hardware check."),
-      ),
-    ),
-    resizedArtwork: Schema.optionalKey(
-      Schema.Array(
-        Schema.Struct({
-          shot: Schema.String,
-          layer: Schema.String,
-          planned: Schema.Array(Schema.Int),
-          actual: Schema.Array(Schema.Int),
-        }),
-      ),
-    ),
-    updated: Schema.optional(
-      Schema.Struct({ revision: Schema.String, changes: Schema.Array(FrameRange) }),
-    ),
-    unavailableSelections: Schema.optionalKey(Schema.Array(Schema.String)),
-    selections: Schema.Array(
-      Schema.Struct({
-        feedbackId: Schema.String,
-        revision: Schema.optional(Schema.String),
-        range: FrameRange,
-        scenes: Schema.Array(Schema.String),
-        layers: Schema.optionalKey(
-          Schema.Array(Schema.Struct({ sceneId: Schema.String, layerId: Schema.String })),
-        ),
-        region: Schema.optional(Region),
-      }),
-    ),
-    next: Schema.String,
   }),
   overwrites: true,
 });
@@ -155,24 +103,6 @@ const Render = tool("render", {
       Schema.String.annotate(describe("which version this is when you make several, such as v2")),
     ),
   }),
-  success: Schema.Struct({
-    scene: Schema.optional(SceneProgress),
-    revision: Schema.optional(Schema.String),
-    digest: Schema.optional(Schema.String),
-    mixed: Schema.optional(Schema.Boolean),
-    reuse: Schema.optional(Schema.Struct({ encoded: Schema.Int, reused: Schema.Int })),
-    status: Schema.Literals(RENDER_STATUSES),
-    stage: Schema.Literals(RENDER_STAGES),
-    percent: Schema.optional(Schema.Finite.annotate(describe("of the stage, 0 to 100"))),
-    done: Schema.optional(Schema.Finite),
-    total: Schema.optional(Schema.Finite),
-    unit: Schema.optional(Schema.Literals(RENDER_UNITS)),
-    seconds: Schema.Finite.annotate(describe("how long it has run")),
-    code: Schema.optional(Schema.Finite.annotate(describe("the command's exit code"))),
-    output: Schema.optional(Schema.String),
-    log: Schema.Array(Schema.String).annotate(describe("the last lines it printed")),
-    next: Schema.String,
-  }),
 });
 
 export type RenderCall = typeof Render.parametersSchema.Type;
@@ -185,11 +115,33 @@ const NEXT: Record<RenderState["status"], string> = {
     "The render stopped. Do not claim delivery or retry automatically. Ask before starting again.",
 };
 
-const framedShotIds = (feedback: Feedback) => {
+type Relations = {
+  readonly adoptedPlan: (typeof import("../core/adoption.ts"))["adoptedPlan"];
+};
+
+const loadRelations: Effect.Effect<Relations> = Effect.promise(() =>
+  import("../core/adoption.ts").then((adoption) => ({ adoptedPlan: adoption.adoptedPlan })),
+);
+
+const loadRenders = Effect.gen(function* () {
+  const scope = yield* Effect.scope;
+  const services = yield* Effect.context<Layer.Services<typeof McpRenders.layer>>();
+
+  return yield* Effect.cached(
+    Effect.gen(function* () {
+      const jobs = yield* Effect.promise(() => import("./renderJobs.ts"));
+      const built = yield* Layer.buildWithScope(Layer.fresh(jobs.McpRenders.layer), scope);
+
+      return Context.get(built, jobs.McpRenders);
+    }).pipe(Effect.setContext(services), Effect.uninterruptible),
+  );
+});
+
+const framedShotIds = (feedback: Feedback, relations: Relations) => {
   const creative = feedback.creative;
 
   if (creative === undefined) return [];
-  const plan = Option.getOrUndefined(adoptedPlan(creative));
+  const plan = Option.getOrUndefined(relations.adoptedPlan(creative));
 
   if (plan === undefined) return [];
 
@@ -198,29 +150,30 @@ const framedShotIds = (feedback: Feedback) => {
   );
 };
 
-const productionInFilm = (feedback: Feedback, film: Composition) => {
+const productionInFilm = (feedback: Feedback, film: Composition, relations: Relations) => {
   const creative = feedback.creative;
 
   if (creative?.kind !== "produce") return false;
 
-  const framed = framedShotIds(feedback);
+  const framed = framedShotIds(feedback, relations);
 
   if (framed.length === 0) return false;
 
   const byScene = creative.adopt !== undefined;
+
   const present = new Set(film.scenes.map((scene) => (byScene ? scene.id : clipSpan(scene).id)));
 
   return framed.some((id) => present.has(id));
 };
 
-const styleFrameProduction = (source: Item, film: Composition) =>
+const styleFrameProduction = (source: Item, film: Composition, relations: Relations) =>
   Option.fromUndefinedOr(
     source.doc.feedback.findLast(
-      (feedback) => feedback.status === "open" && productionInFilm(feedback, film),
+      (feedback) => feedback.status === "open" && productionInFilm(feedback, film, relations),
     ),
   );
 
-function nextStep({ state, publication, desktop }: RenderReport) {
+function nextStep({ state, publication, desktop }: RenderReport, relations: Relations) {
   if (state.status === "done" && state.output?.startsWith("review/ranges/") === true)
     return "Pass output as file to review_media with clip-relative seconds (times:[0], transitions:[] for a still). This review MP4 did not publish or change the master.";
 
@@ -230,7 +183,7 @@ function nextStep({ state, publication, desktop }: RenderReport) {
       : "Read the log, correct the film or assets, then call compose for the latest revision before rendering.";
 
   const production = Option.flatMap(publication, ({ item, film }) =>
-    styleFrameProduction(item, film),
+    styleFrameProduction(item, film, relations),
   );
 
   if (Option.isSome(production))
@@ -239,7 +192,7 @@ function nextStep({ state, publication, desktop }: RenderReport) {
   return NEXT[state.status];
 }
 
-function report(result: RenderReport) {
+function report(result: RenderReport, relations: Relations) {
   const { state, now } = result;
   const { progress } = state;
 
@@ -259,7 +212,7 @@ function report(result: RenderReport) {
     code: state.code,
     output: state.output,
     log: state.status === "failed" ? state.log : state.log.slice(-SHOWN_LINES),
-    next: nextStep(result),
+    next: nextStep(result, relations),
   };
 }
 
@@ -268,7 +221,9 @@ export const RenderToolkit = Toolkit.make(Render, Compose);
 /** Renders run in the background between calls, and are killed when the server shuts down. */
 export const renderHandlers = RenderToolkit.toLayer(
   Effect.gen(function* () {
-    const renders = yield* McpRenders;
+    const renders = yield* loadRenders;
+
+    const probe = (id: string) => Effect.flatMap(renders, (current) => current.probe(id));
     const mcpRun = yield* McpRun;
     const memory = yield* ComposeMemory;
     const run = yield* toolRunner;
@@ -277,6 +232,18 @@ export const renderHandlers = RenderToolkit.toLayer(
       compose: ({ id, film, revision, patch, command, feedbackId }) =>
         run(
           Effect.gen(function* () {
+            const [plan, store, items, selection, adoption] = yield* Effect.promise(() =>
+              Promise.all([
+                import("../plan.ts"),
+                import("../core/compositionStore.ts"),
+                import("../core/items.ts"),
+                import("../core/compositionSelection.ts"),
+                import("../core/adoption.ts"),
+              ]),
+            );
+
+            const relations: Relations = { adoptedPlan: adoption.adoptedPlan };
+
             if (feedbackId !== undefined && film === undefined)
               return yield* new InvalidRequest({
                 message: "Supply feedbackId here only with film for a production request.",
@@ -295,11 +262,11 @@ export const renderHandlers = RenderToolkit.toLayer(
                 return yield* new InvalidRequest({
                   message: "Send the latest revision with one command or patch, without film.",
                 });
-              yield* workOn(id);
+              yield* plan.workOn(id);
 
               const saved =
                 "kind" in change
-                  ? yield* saveCommand(
+                  ? yield* store.saveCommand(
                       id,
                       change,
                       revision,
@@ -307,12 +274,12 @@ export const renderHandlers = RenderToolkit.toLayer(
                       undefined,
                       guard(change.feedbackId),
                     )
-                  : yield* savePatch(id, change, revision, guard(change.feedbackId));
+                  : yield* store.savePatch(id, change, revision, guard(change.feedbackId));
 
               const { gpu, ...updated } = saved;
 
               yield* memory.remember(id, updated.revision);
-              const desktopRender = gpu === true ? yield* renders.probe(id) : undefined;
+              const desktopRender = gpu === true ? yield* probe(id) : undefined;
 
               return {
                 updated,
@@ -324,28 +291,28 @@ export const renderHandlers = RenderToolkit.toLayer(
               };
             }
 
-            const item = yield* getItem(id);
+            const item = yield* items.getItem(id);
 
-            if (film !== undefined) yield* workOn(id);
+            if (film !== undefined) yield* plan.workOn(id);
 
             const resizedArtwork =
               film !== undefined && feedbackId !== undefined
-                ? yield* saveProduction(id, film, revision, feedbackId, guard(feedbackId))
+                ? yield* store.saveProduction(id, film, revision, feedbackId, guard(feedbackId))
                 : [];
 
             if (film !== undefined && feedbackId === undefined)
-              yield* saveFilm(item, film, revision, undefined, guard(undefined));
+              yield* store.saveFilm(item, film, revision, undefined, guard(undefined));
 
-            const current = yield* liveComposition(item);
+            const current = yield* store.liveComposition(item);
 
             if (Option.isSome(current)) yield* memory.remember(id, current.value.revision);
 
             const targets = Option.isSome(current)
-              ? editSelections(item, current.value)
+              ? selection.editSelections(item, current.value)
               : { selections: [], unavailableSelections: [] };
 
             const gpu = Option.exists(current, (doc) => usesGpuFeatures(doc.film));
-            const desktopRender = gpu ? yield* renders.probe(id) : undefined;
+            const desktopRender = gpu ? yield* probe(id) : undefined;
 
             const baseNext =
               resizedArtwork.length > 0
@@ -364,7 +331,7 @@ export const renderHandlers = RenderToolkit.toLayer(
             const hasStyleFrames =
               film !== undefined &&
               named !== undefined &&
-              Option.exists(current, (doc) => productionInFilm(named, doc.film));
+              Option.exists(current, (doc) => productionInFilm(named, doc.film, relations));
 
             const styleNext =
               hasStyleFrames && feedbackId !== undefined
@@ -383,7 +350,16 @@ export const renderHandlers = RenderToolkit.toLayer(
             };
           }),
         ),
-      render: (call) => run.write(Effect.map(renders.render(call), report)),
+      render: (call) =>
+        run.write(
+          Effect.gen(function* () {
+            const current = yield* renders;
+            const result = yield* current.render(call);
+            const relations = yield* loadRelations;
+
+            return report(result, relations);
+          }),
+        ),
     });
   }),
-).pipe(Layer.provide(McpRenders.layer));
+);

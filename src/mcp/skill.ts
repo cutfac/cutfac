@@ -1,16 +1,9 @@
-import { Effect, Layer, Schema } from "effect";
+import { Cause, Context, Deferred, Effect, Layer } from "effect";
 import { Toolkit } from "effect/ai";
 
-import {
-  BUNDLED_SKILL,
-  type SkillCopy,
-  SkillState,
-  isStale,
-  skillCopies,
-  syncSkill,
-} from "../core/skill.ts";
+import type { SkillCopy } from "../core/skill.ts";
 import { Workspace } from "../core/workspace.ts";
-import { describe, tool, toolRunner } from "./tool.ts";
+import { tool, toolRunner } from "./tool.ts";
 
 // Absolute paths, so the agent can write a copy without knowing the workspace root.
 export const absoluteCopies = Effect.fn("mcpSkill.absoluteCopies")(function* (
@@ -29,15 +22,6 @@ const GetSkill = tool("get_skill", {
     "guide to making and editing videos with these tools, so read `markdown` when no copy of it is loaded, " +
     "or when a workspace_overview notice sends you here. " +
     "Missing and outdated copies are replaced on their own; an edited copy is the user's, so change it only with their consent.",
-  success: Schema.Struct({
-    markdown: Schema.String.annotate(describe("the bundled SKILL.md")),
-    copies: Schema.Array(
-      Schema.Struct({
-        path: Schema.String.annotate(describe("absolute path of the copy")),
-        state: SkillState,
-      }),
-    ),
-  }),
   readonly: true,
 });
 
@@ -46,33 +30,62 @@ export const SkillToolkit = Toolkit.make(GetSkill);
 export const skillHandlers = SkillToolkit.toLayer(
   Effect.gen(function* () {
     const run = yield* toolRunner;
+    const skillSync = yield* SkillSync;
 
     return SkillToolkit.of({
       get_skill: () =>
         run(
-          Effect.map(Effect.flatMap(skillCopies(), absoluteCopies), (copies) => ({
-            markdown: BUNDLED_SKILL.markdown,
-            copies,
-          })),
+          Effect.gen(function* () {
+            yield* skillSync.ready;
+
+            const { BUNDLED_SKILL, skillCopies } = yield* Effect.promise(
+              () => import("../core/skill.ts"),
+            );
+
+            const copies = yield* skillCopies();
+
+            return { markdown: BUNDLED_SKILL.markdown, copies: yield* absoluteCopies(copies) };
+          }),
         ),
     });
   }),
 );
 
 /**
- * Gives a workspace made by an earlier version the current skill before the server takes requests,
- * so the agent reads it from its first task. A copy that could not be written shows up in
+ * Gives a workspace made by an earlier version the current skill when the server starts, so the
+ * agent reads it from its first task. A copy that could not be written shows up in
  * workspace_overview's notices instead, and serving goes on.
  */
-export const SkillSync = Layer.effectDiscard(
-  syncSkill().pipe(
-    Effect.flatMap((copies) =>
-      Effect.forEach(
-        copies.filter(isStale),
-        (copy) => Effect.logInfo(`Wrote the cutfac skill to ${copy.path}`),
-        { discard: true },
-      ),
-    ),
-    Effect.catchTag("WorkspaceError", (error) => Effect.logWarning(error.message)),
-  ),
-);
+const syncWorkspaceSkill = Effect.gen(function* () {
+  const { isStale, syncSkill } = yield* Effect.promise(() => import("../core/skill.ts"));
+  const copies = yield* syncSkill();
+
+  yield* Effect.forEach(
+    copies.filter(isStale),
+    (copy) => Effect.logInfo(`Wrote the cutfac skill to ${copy.path}`),
+    { discard: true },
+  );
+}).pipe(Effect.catchTag("WorkspaceError", (error) => Effect.logWarning(error.message)));
+
+export class SkillSync extends Context.Service<
+  SkillSync,
+  { readonly ready: Effect.Effect<void> }
+>()("cutfac/mcp/SkillSync") {
+  static readonly layer = Layer.effect(
+    SkillSync,
+    Effect.gen(function* () {
+      const done = yield* Deferred.make<void>();
+
+      yield* Effect.forkScoped(
+        syncWorkspaceSkill.pipe(
+          Effect.tapCause((cause) =>
+            Effect.logWarning("Could not sync the cutfac skill", Cause.pretty(cause)),
+          ),
+          Effect.ensuring(Deferred.succeed(done, undefined)),
+        ),
+      );
+
+      return SkillSync.of({ ready: Deferred.await(done) });
+    }),
+  );
+}

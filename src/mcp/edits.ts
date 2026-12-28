@@ -1,45 +1,15 @@
 import { Effect, Option, Schema } from "effect";
 import { Toolkit } from "effect/ai";
 
-import { CanvasApplied, CanvasEdit } from "../core/canvasChange.ts";
-import { canvasSelection, CanvasSelectionView } from "../core/canvasLayout.ts";
-import { liveComposition } from "../core/compositionStore.ts";
-import { resolveEditWithCanvas } from "../core/edits.ts";
-import { saveVariant, variantSave } from "../core/editVariants.ts";
+import { CanvasEdit } from "../core/canvasEditOps.ts";
+import { canvasSelection } from "../core/canvasLayout.ts";
 import { InvalidRequest } from "../core/errors.ts";
-import { findFeedback, getItem, openFeedback } from "../core/items.ts";
 import { PlanningResult } from "../core/planningResult.ts";
-import { readPlanning } from "../core/planningStore.ts";
-import { Feedback } from "../core/schema.ts";
 import { figureStyles } from "../core/storyboard.ts";
-import { styleCheckNeeded } from "../core/styleCheckStore.ts";
-import { Variant } from "../core/variantSchema.ts";
 import { Workspace } from "../core/workspace.ts";
-import { workOn } from "../plan.ts";
 import { ComposeMemory } from "./composeMemory.ts";
-import { PointerDetails, pointerDetailsForCall } from "./pointerDetails.ts";
 import { McpRun, guardWrite } from "./runGuard.ts";
-import { AbsDir, Id, Ok, describe, tool, toolRunner } from "./tool.ts";
-
-const OpenFeedbackEntry = Schema.Struct({
-  item: Schema.String,
-  title: Schema.String,
-  absDir: AbsDir,
-  pointerDetails: Schema.optionalKey(PointerDetails),
-  canvas: Schema.optional(
-    CanvasSelectionView.annotate(
-      describe(
-        "for a canvas request: the selected items now, plus missing and changed ids; get_item.canvas has the whole layout",
-      ),
-    ),
-  ),
-  feedback: Feedback,
-});
-
-const ResolveResult = Schema.Struct({
-  ...Ok.fields,
-  canvas: Schema.optional(CanvasApplied),
-});
+import { Id, describe, tool, toolRunner } from "./tool.ts";
 
 const ListOpenFeedback = tool("list_open_feedback", {
   description:
@@ -52,7 +22,6 @@ const ListOpenFeedback = tool("list_open_feedback", {
     "For a planning request, return the structured result in resolve_feedback.planning. " +
     "A request with canvas includes a canvas view of its selection (whole when the whole canvas is targeted, missing for ids gone, changedSinceRequest for items changed since it was sent); get_item.canvas has the full layout. " +
     "Cutfac refuses writes to a request that is `waiting`, or whose `run` belongs to another live board run (`owned`), even if the user asks; cancel or stop it on the board first. A run's own request is not affected.",
-  success: Schema.Struct({ feedback: Schema.Array(OpenFeedbackEntry) }),
   readonly: true,
 });
 
@@ -88,7 +57,6 @@ const ResolveFeedback = tool("resolve_feedback", {
       ),
     ),
   }),
-  success: ResolveResult,
 });
 
 const SaveVariant = tool("save_variant", {
@@ -116,11 +84,6 @@ const SaveVariant = tool("save_variant", {
       ),
     ),
   }),
-  success: Schema.Struct({
-    variant: Variant,
-    saved: Schema.Finite.annotate(describe("versions of the request saved so far")),
-    wanted: Schema.optional(Schema.Finite.annotate(describe("versions the user asked for"))),
-  }),
 });
 
 export const EditsToolkit = Toolkit.make(ListOpenFeedback, ResolveFeedback, SaveVariant);
@@ -138,6 +101,15 @@ export const editsHandlers = EditsToolkit.toLayer(
       list_open_feedback: () =>
         run(
           Effect.gen(function* () {
+            const [{ getItem, openFeedback }, { pointerDetailsForCall }, { readPlanning }] =
+              yield* Effect.promise(() =>
+                Promise.all([
+                  import("../core/items.ts"),
+                  import("./pointerDetails.ts"),
+                  import("../core/planningFile.ts"),
+                ]),
+              );
+
             const ws = yield* Workspace;
             const open = yield* openFeedback();
             const details = yield* pointerDetailsForCall;
@@ -168,6 +140,10 @@ export const editsHandlers = EditsToolkit.toLayer(
       resolve_feedback: ({ item, feedbackId, resolution, suggestion, planning, canvas }) =>
         run(
           Effect.gen(function* () {
+            const [{ styleCheckNeeded }, { resolveEditWithCanvas }] = yield* Effect.promise(() =>
+              Promise.all([import("../core/styleCheckStore.ts"), import("../core/edits.ts")]),
+            );
+
             yield* guard(item, feedbackId);
 
             const needed = yield* styleCheckNeeded(item, feedbackId);
@@ -194,6 +170,20 @@ export const editsHandlers = EditsToolkit.toLayer(
       save_variant: ({ item, feedbackId, label, media, revision }) =>
         run(
           Effect.gen(function* () {
+            const [
+              { workOn },
+              { findFeedback, getItem },
+              { liveComposition },
+              { saveVariant, variantSave },
+            ] = yield* Effect.promise(() =>
+              Promise.all([
+                import("../plan.ts"),
+                import("../core/items.ts"),
+                import("../core/compositionStore.ts"),
+                import("../core/editVariants.ts"),
+              ]),
+            );
+
             yield* workOn(item);
 
             const expected = revision ?? Option.getOrUndefined(yield* memory.last(item));

@@ -11,7 +11,7 @@ import { fileKey } from "../src/core/fileName.ts";
 import type { FilmRowRequest } from "../src/core/filmRowSchema.ts";
 import type { IfMatch } from "../src/core/itemRevision.ts";
 import { addFeedback } from "../src/core/items.ts";
-import type { PlanningChange } from "../src/core/planning.ts";
+import { Planning, type PlanningChange } from "../src/core/planning.ts";
 import { MAIN_ROW } from "../src/core/planningCanvas.ts";
 import type { RunToken } from "../src/core/runOwnership.ts";
 import { Workspace } from "../src/core/workspace.ts";
@@ -25,7 +25,14 @@ import { tempWorkspace } from "./support.ts";
 
 const it = testEffect(Layer.merge(tempWorkspace("MCP planning"), FetchHttpClient.layer));
 
-const decode = Schema.decodeUnknownEffect(PlanningToolkit.tools.get_planning.successSchema);
+const PlanningResult = Schema.Struct({
+  id: Schema.String,
+  owner: Schema.String,
+  planning: Planning,
+  revision: Schema.String,
+});
+
+const decode = Schema.decodeUnknownEffect(PlanningResult);
 
 const answer = <E>(stream: Stream.Stream<{ readonly encodedResult: unknown }, E>) =>
   Stream.runLast(stream).pipe(

@@ -2,7 +2,7 @@ import { Effect, Layer, Logger } from "effect";
 import { McpProtocol, McpServer, type Tool, Toolkit } from "effect/ai";
 
 import { version } from "../../package.json" with { type: "json" };
-import { SERVER_NAME } from "../core/agents.ts";
+import { SERVER_NAME } from "../core/serverNames.ts";
 import { AppToolkit, appHandlers } from "./app.ts";
 import { BriefToolkit, briefHandlers } from "./brief.ts";
 import { ComposeMemory } from "./composeMemory.ts";
@@ -132,8 +132,8 @@ export const makeMcpLayer = (
         ],
       }),
     ),
-    // Provided last so it is built first: the stdio server starts taking requests once it is built.
-    Layer.provide(SkillSync),
+    // Skill sync starts in the background while stdio starts up; get_skill and workspace_overview await SkillSync.ready.
+    Layer.provide(SkillSync.layer),
     Layer.provide(Layer.succeed(Logger.LogToStderr, true)),
   );
 };

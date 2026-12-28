@@ -1,9 +1,6 @@
 import { Effect, Option, Schema } from "effect";
 import { Toolkit } from "effect/ai";
 
-import { currentRevision } from "../core/compositionRevision.ts";
-import { checkNoLiveRun, redo, undo } from "../core/history.ts";
-import { loadHistory } from "../core/historyStore.ts";
 import { IfMatch, NO_REVISION } from "../core/itemRevision.ts";
 import type { Item } from "../core/items.ts";
 import { McpRun, guardRun } from "./runGuard.ts";
@@ -18,14 +15,6 @@ const Step = Schema.Struct({
 const options = {
   overwrites: true,
   parameters: Step,
-  success: Schema.Struct({
-    id: Id,
-    cursor: Schema.Int,
-    entries: Schema.Int,
-    canUndo: Schema.Boolean,
-    canRedo: Schema.Boolean,
-    revisions: Schema.Struct({ item: Schema.String, history: Schema.String, film: Schema.String }),
-  }),
 };
 
 export const HistoryToolkit = Toolkit.make(
@@ -46,20 +35,35 @@ export const historyHandlers = HistoryToolkit.toLayer(
     const run = yield* toolRunner;
     const mcpRun = yield* McpRun;
 
-    const before = Effect.fnUntraced(function* (item: Item) {
-      yield* guardRun().pipe(Effect.provideService(McpRun, mcpRun));
-      yield* checkNoLiveRun(item);
-    });
-
     const step =
-      (direction: typeof undo) =>
+      (direction: "undo" | "redo") =>
       ({ id, ifMatch, entry }: typeof Step.Type) =>
         run.write(
           Effect.gen(function* () {
-            const updated = yield* direction(id, ifMatch, entry, before);
-            const history = yield* loadHistory(updated);
+            const [{ currentRevision }, history, { loadHistory }] = yield* Effect.promise(() =>
+              Promise.all([
+                import("../core/compositionRevision.ts"),
+                import("../core/history.ts"),
+                import("../core/historyStore.ts"),
+              ]),
+            );
+
+            const before = (item: Item) =>
+              Effect.gen(function* () {
+                yield* guardRun().pipe(Effect.provideService(McpRun, mcpRun));
+                yield* history.checkNoLiveRun(item);
+              });
+
+            const updated = yield* (direction === "undo" ? history.undo : history.redo)(
+              id,
+              ifMatch,
+              entry,
+              before,
+            );
+
+            const historyDoc = yield* loadHistory(updated);
             const film = yield* currentRevision(updated);
-            const { cursor, entries } = history.doc;
+            const { cursor, entries } = historyDoc.doc;
 
             return {
               id: updated.id,
@@ -69,13 +73,13 @@ export const historyHandlers = HistoryToolkit.toLayer(
               canRedo: cursor < entries.length,
               revisions: {
                 item: updated.revision,
-                history: history.revision,
+                history: historyDoc.revision,
                 film: Option.isSome(film) ? film.value.revision : NO_REVISION,
               },
             };
           }),
         );
 
-    return HistoryToolkit.of({ undo_item: step(undo), redo_item: step(redo) });
+    return HistoryToolkit.of({ undo_item: step("undo"), redo_item: step("redo") });
   }),
 );

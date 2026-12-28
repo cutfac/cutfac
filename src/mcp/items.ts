@@ -1,114 +1,20 @@
 import { Effect, Option, Schema, Struct } from "effect";
 import { Toolkit } from "effect/ai";
 
-import { CanvasLayout, canvasLayout } from "../core/canvasLayout.ts";
-import { currentRevision } from "../core/compositionRevision.ts";
-import { awaitsDecision } from "../core/editVariants.ts";
+import { canvasLayout } from "../core/canvasLayout.ts";
 import { InvalidRequest } from "../core/errors.ts";
-import { updateDetails } from "../core/history.ts";
-import { loadHistory } from "../core/historyStore.ts";
 import { NO_REVISION, ownerOf } from "../core/itemRevision.ts";
-import { getItem, listItems } from "../core/items.ts";
-import { asAttached, loadKept } from "../core/keptStore.ts";
-import { addLinkedVideo } from "../core/linkedVideos.ts";
-import { Planning } from "../core/planning.ts";
-import { planningRevisionDetail } from "../core/planningFile.ts";
-import { PointerEvidence, pointerBatch } from "../core/pointerEvidence.ts";
-import { itemReferences, listReferences } from "../core/references.ts";
-import { Aspect, ItemDoc, ItemPatch, ItemStatus } from "../core/schema.ts";
+import type { Planning } from "../core/planning.ts";
+import { ItemPatch, ItemStatus } from "../core/schema.ts";
 import { Workspace } from "../core/workspace.ts";
-import { createCountedItem, freeVersionNote, planStatus, workOn } from "../plan.ts";
-import { PointerDetails, pointerDetailsWith } from "./pointerDetails.ts";
 import { guardRun } from "./runGuard.ts";
-import {
-  AbsDir,
-  AwaitingDecision,
-  Created,
-  FreeVersion,
-  Id,
-  describe,
-  tool,
-  toolRunner,
-} from "./tool.ts";
+import { Id, describe, tool, toolRunner } from "./tool.ts";
 
 const READ_FIRST =
   "Pass the item's revision: call get_item and send its revisions.item as revision, then retry.";
 
 /** How long a markdown doc in get_item may be before it is cut. */
 const DOC_PREVIEW_CHARS = 8000;
-
-const MediaFile = Schema.Struct({
-  name: Schema.String,
-  kind: Schema.Literals(["video", "image"]),
-  aspect: Schema.optional(Aspect),
-  size: Schema.Finite.annotate(describe("bytes")),
-  mtime: Schema.Finite.annotate(describe("epoch milliseconds")),
-});
-
-const ReferenceFile = Schema.Struct({
-  path: Schema.String.annotate(
-    describe("relative to the item folder, such as references/logo.png"),
-  ),
-  name: Schema.String,
-  dir: Schema.Boolean,
-  files: Schema.optional(
-    Schema.Finite.annotate(describe("for a folder: files in it, all the way down")),
-  ),
-  size: Schema.Finite.annotate(describe("bytes; for a folder, of everything in it")),
-  mtime: Schema.Finite.annotate(describe("epoch milliseconds")),
-  kind: Schema.optional(Schema.Literals(["video", "image"])),
-});
-
-const ItemSummary = Schema.Struct({
-  id: Schema.String,
-  title: Schema.String,
-  status: ItemStatus,
-  format: Schema.optional(Schema.String),
-  media: Schema.Finite.annotate(describe("media file count")),
-  openFeedback: Schema.Finite,
-  awaitingDecision: AwaitingDecision,
-});
-
-const ItemDetail = Schema.Struct({
-  planning: Schema.optional(Planning),
-  canvas: Schema.optional(CanvasLayout),
-  planningError: Schema.optional(Schema.String),
-  id: Schema.String,
-  dir: Schema.String,
-  absDir: AbsDir,
-  doc: ItemDoc,
-  pointerDetails: Schema.optionalKey(PointerDetails),
-  kept: Schema.optionalKey(
-    Schema.Array(PointerEvidence).annotate(
-      describe(
-        "videos the user keeps on this item for every run, read live; read them, never edit them",
-      ),
-    ),
-  ),
-  media: Schema.Array(MediaFile),
-  references: Schema.Array(ReferenceFile).annotate(
-    describe(
-      "files and folders the user gave this item to work from; read them, never change them",
-    ),
-  ),
-  docs: Schema.Record(Schema.String, Schema.String).annotate(
-    describe(`markdown files in the folder by name, cut at ${DOC_PREVIEW_CHARS} characters`),
-  ),
-  updatedAt: Schema.Finite,
-  revisions: Schema.Struct({
-    item: Schema.String.annotate(
-      describe("item.yaml as read now; update_item takes it as revision"),
-    ),
-    planning: Schema.String,
-    history: Schema.String,
-    kept: Schema.String,
-    film: Schema.String.annotate(describe("the composition's revision, or 'none' without one")),
-  }).annotate(
-    describe(
-      "tokens of the item's files as this call read them; a write that sends one saves nothing if its file changed since",
-    ),
-  ),
-});
 
 const ListItems = tool("list_items", {
   description:
@@ -129,7 +35,6 @@ const ListItems = tool("list_items", {
       Schema.String.annotate(describe("only items made in this format, by id from list_formats")),
     ),
   }),
-  success: Schema.Struct({ items: Schema.Array(ItemSummary) }),
   readonly: true,
 });
 
@@ -143,7 +48,6 @@ const GetItem = tool("get_item", {
     "Figures show visible bounds and style. Arrow ends are absolute, with to naming the bound item or {row, cut}. Optional arrow motion indicates camera, subject or entrance direction. Each cut's figures are composition sketches in frame fractions. " +
     `A markdown doc is cut at ${DOC_PREVIEW_CHARS} characters, so read the file in the folder for the rest.`,
   parameters: Schema.Struct({ id: Id }),
-  success: ItemDetail,
   readonly: true,
 });
 
@@ -170,7 +74,6 @@ const CreateItem = tool("create_item", {
       ),
     ),
   }),
-  success: Schema.Struct({ ...Created.fields, freeVersion: FreeVersion }),
 });
 
 const UpdateItem = tool("update_item", {
@@ -191,11 +94,6 @@ const UpdateItem = tool("update_item", {
     ),
     ...ItemPatch.fields,
   }),
-  success: Schema.Struct({
-    id: Schema.String,
-    status: ItemStatus,
-    updated: Schema.optional(Schema.String),
-  }),
   overwrites: true,
   idempotent: true,
 });
@@ -206,7 +104,6 @@ const AddVideoReference = tool("add_video_reference", {
     "Returns the item-relative path. The board lists it separately and keeps the current edit in place. " +
     "For a download alone, report the saved reference without creating an item, replacing the preview or rendering.",
   parameters: Schema.Struct({ id: Id, url: Schema.NonEmptyString }),
-  success: Schema.Struct({ path: Schema.String }),
   network: true,
 });
 
@@ -236,6 +133,16 @@ export const itemsHandlers = ItemsToolkit.toLayer(
       add_video_reference: ({ id, url }) =>
         run(
           Effect.gen(function* () {
+            const [{ workOn }, { getItem }, { itemReferences }, { addLinkedVideo }] =
+              yield* Effect.promise(() =>
+                Promise.all([
+                  import("../plan.ts"),
+                  import("../core/items.ts"),
+                  import("../core/references.ts"),
+                  import("../core/linkedVideos.ts"),
+                ]),
+              );
+
             yield* workOn(id);
             const item = yield* getItem(id);
 
@@ -249,28 +156,58 @@ export const itemsHandlers = ItemsToolkit.toLayer(
 
       list_items: ({ status, format }) =>
         run(
-          Effect.map(listItems(), (items) => ({
-            items: items
-              .filter(
-                (item) =>
-                  (status === undefined || item.doc.status === status) &&
-                  (format === undefined || item.doc.format === format),
-              )
-              .map((item) => ({
-                id: item.id,
-                title: item.doc.title,
-                status: item.doc.status,
-                format: item.doc.format,
-                media: item.media.length,
-                openFeedback: item.doc.feedback.filter((f) => f.status === "open").length,
-                awaitingDecision: item.doc.feedback.filter(awaitsDecision).length,
-              })),
-          })),
+          Effect.gen(function* () {
+            const [{ listItems }, { awaitsDecision }] = yield* Effect.promise(() =>
+              Promise.all([import("../core/items.ts"), import("../core/editVariants.ts")]),
+            );
+
+            const items = yield* listItems();
+
+            return {
+              items: items
+                .filter(
+                  (item) =>
+                    (status === undefined || item.doc.status === status) &&
+                    (format === undefined || item.doc.format === format),
+                )
+                .map((item) => ({
+                  id: item.id,
+                  title: item.doc.title,
+                  status: item.doc.status,
+                  format: item.doc.format,
+                  media: item.media.length,
+                  openFeedback: item.doc.feedback.filter((f) => f.status === "open").length,
+                  awaitingDecision: item.doc.feedback.filter(awaitsDecision).length,
+                })),
+            };
+          }),
         ),
 
       get_item: ({ id }) =>
         run(
           Effect.gen(function* () {
+            const [
+              { getItem },
+              { planningRevisionDetail },
+              { asAttached, loadKept },
+              { loadHistory },
+              { currentRevision },
+              { itemReferences, listReferences },
+              { pointerDetailsWith },
+              { pointerBatch },
+            ] = yield* Effect.promise(() =>
+              Promise.all([
+                import("../core/items.ts"),
+                import("../core/planningFile.ts"),
+                import("../core/keptStore.ts"),
+                import("../core/historyStore.ts"),
+                import("../core/compositionRevision.ts"),
+                import("../core/references.ts"),
+                import("./pointerDetails.ts"),
+                import("../core/pointerEvidence.ts"),
+              ]),
+            );
+
             const ws = yield* Workspace;
             const item = yield* getItem(id);
 
@@ -321,6 +258,10 @@ export const itemsHandlers = ItemsToolkit.toLayer(
       create_item: (input) =>
         run.write(
           Effect.gen(function* () {
+            const { createCountedItem, freeVersionNote, planStatus } = yield* Effect.promise(
+              () => import("../plan.ts"),
+            );
+
             const ws = yield* Workspace;
             const item = yield* createCountedItem(input);
 
@@ -335,6 +276,14 @@ export const itemsHandlers = ItemsToolkit.toLayer(
       update_item: ({ id, revision, ...patch }) =>
         run(
           Effect.gen(function* () {
+            const [{ workOn }, { getItem }, { updateDetails }] = yield* Effect.promise(() =>
+              Promise.all([
+                import("../plan.ts"),
+                import("../core/items.ts"),
+                import("../core/history.ts"),
+              ]),
+            );
+
             yield* workOn(id);
 
             yield* guardRun();

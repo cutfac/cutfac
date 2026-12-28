@@ -2,8 +2,7 @@ import { Effect, Schema } from "effect";
 import { Toolkit } from "effect/ai";
 
 import { IfMatch } from "../core/itemRevision.ts";
-import { importLocalMedia, LocalImportTarget } from "../core/localMediaImport.ts";
-import { workOn } from "../plan.ts";
+import { LocalImportTarget } from "../core/localImportSchema.ts";
 import { guardRun, McpRun } from "./runGuard.ts";
 import { describe, Id, tool, toolRunner } from "./tool.ts";
 
@@ -28,12 +27,6 @@ const ImportLocalMedia = tool("import_local_media", {
     ),
     ifMatch: Schema.optionalKey(IfMatch),
   }),
-  success: Schema.Struct({
-    id: Id,
-    target: LocalImportTarget,
-    path: Schema.String,
-    revisions: Schema.Struct({ item: Schema.String }),
-  }),
 });
 
 export const MediaImportToolkit = Toolkit.make(ImportLocalMedia);
@@ -48,6 +41,10 @@ export const mediaImportHandlers = MediaImportToolkit.toLayer(
       import_local_media: ({ id, source, target, name, ifMatch }) =>
         run.write(
           Effect.gen(function* () {
+            const [{ workOn }, { importLocalMedia }] = yield* Effect.promise(() =>
+              Promise.all([import("../plan.ts"), import("../core/localMediaImport.ts")]),
+            );
+
             yield* workOn(id);
 
             return yield* importLocalMedia(id, { source, target, name, ifMatch, before });

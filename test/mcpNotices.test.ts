@@ -89,6 +89,42 @@ describe("what the MCP server tells the agent to look at", () => {
   );
 
   it.live(
+    "a cold workspace's skill is synced before get_skill and workspace_overview answer",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const ws = yield* Workspace;
+
+        yield* fs.writeFileString(
+          join(ws.root, "brief.md"),
+          "---\npurpose: promote\nplatforms:\n  - tiktok\n---\n",
+        );
+        yield* upToDateAgents;
+
+        const clearSkills = Effect.all([
+          fs.remove(join(ws.root, ".claude"), { recursive: true, force: true }),
+          fs.remove(join(ws.root, ".agents"), { recursive: true, force: true }),
+        ]);
+
+        for (const tool of ["get_skill", "workspace_overview"] as const) {
+          yield* clearSkills;
+          const server = yield* mcpServer(ws.root);
+
+          if (tool === "get_skill") {
+            const skill = yield* server.call("get_skill", {}, Skill);
+
+            expect(skill.copies.map((copy) => copy.state)).toEqual(["current", "current"]);
+          } else {
+            const { notices } = yield* server.call("workspace_overview", {}, Overview);
+
+            expect(notices).toEqual([]);
+          }
+        }
+      }),
+    30_000,
+  );
+
+  it.live(
     "keeps the workspace skill current and tells the agent about an edited copy",
     () =>
       Effect.gen(function* () {

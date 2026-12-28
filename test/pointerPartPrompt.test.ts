@@ -1,14 +1,13 @@
 import { expect } from "bun:test";
 
-import { Effect, Layer, Option } from "effect";
+import { Effect, Layer, Option, Schema } from "effect";
 
 import { currentRevision } from "../src/core/compositionRevision.ts";
 import { buildEditPrompt, editImages } from "../src/core/editPrompt.ts";
 import { findFeedback, getItem } from "../src/core/items.ts";
 import { resolveItemPointers } from "../src/core/pointerEvidence.ts";
 import { Workspace } from "../src/core/workspace.ts";
-import { EditsToolkit } from "../src/mcp/edits.ts";
-import { ItemsToolkit } from "../src/mcp/items.ts";
+import { PointerDetails } from "../src/mcp/pointerDetails.ts";
 import { scene, video } from "./cutFixtures.ts";
 import { testEffect } from "./effect.ts";
 import { mcpServer } from "./mcpClient.ts";
@@ -16,6 +15,16 @@ import { partOf } from "./pointerPartSupport.ts";
 import { fakeAgents, tempWorkspace } from "./support.ts";
 
 const it = testEffect(Layer.merge(tempWorkspace(), fakeAgents));
+
+const ItemPointerDetails = Schema.Struct({
+  pointerDetails: Schema.optionalKey(PointerDetails),
+});
+
+const OpenFeedbackPointerDetails = Schema.Struct({
+  feedback: Schema.Array(
+    Schema.Struct({ item: Schema.String, pointerDetails: Schema.optionalKey(PointerDetails) }),
+  ),
+});
 
 const at = "2026-01-01T00:00:00Z";
 
@@ -396,23 +405,15 @@ it.effect(
 );
 
 it.live(
-  "get_item and list_open_feedback expose each saved part and its current location through their success schemas",
+  "get_item and list_open_feedback expose each saved part and its current location",
   () =>
     Effect.gen(function* () {
       const { ws, files } = yield* fixture;
       const server = yield* mcpServer(ws.root);
 
-      const get = server.call(
-        "get_item",
-        { id: "owner" },
-        ItemsToolkit.tools.get_item.successSchema,
-      );
+      const get = server.call("get_item", { id: "owner" }, ItemPointerDetails);
 
-      const list = server.call(
-        "list_open_feedback",
-        {},
-        EditsToolkit.tools.list_open_feedback.successSchema,
-      );
+      const list = server.call("list_open_feedback", {}, OpenFeedbackPointerDetails);
 
       const detail = yield* get;
       const open = yield* list;

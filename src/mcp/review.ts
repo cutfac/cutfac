@@ -1,19 +1,11 @@
 import { Effect, Schema } from "effect";
 import { Toolkit } from "effect/ai";
 
-import {
-  DEFAULT_FRAMES,
-  MAX_FRAMES,
-  MAX_STRIPS,
-  reviewChecklist,
-  reviewMedia,
-} from "../core/review.ts";
-import { SafeZone } from "../core/reviewSchema.ts";
-import { verifyItem } from "../core/verify.ts";
+import { DEFAULT_FRAMES, MAX_FRAMES, MAX_STRIPS } from "../core/reviewSchema.ts";
 import { Workspace } from "../core/workspace.ts";
-import { AbsDir, Id, describe, tool, toolRunner } from "./tool.ts";
+import { Id, describe, tool, toolRunner } from "./tool.ts";
 
-const Check = Schema.Struct({ name: Schema.String, ok: Schema.Boolean, detail: Schema.String });
+const Seconds = Schema.Array(Schema.Finite);
 
 const VerifyItem = tool("verify_item", {
   description:
@@ -23,21 +15,8 @@ const VerifyItem = tool("verify_item", {
     "and a draft kept only in the film needs no MP4. Call it after a successful full render, never for a review range. Fix each failed check " +
     "before the item goes to review. It changes nothing; review_media shows what a viewer sees.",
   parameters: Schema.Struct({ id: Id }),
-  success: Schema.Struct({
-    ok: Schema.Boolean.annotate(describe("every check on every video passed")),
-    media: Schema.Array(
-      Schema.Struct({ file: Schema.String, ok: Schema.Boolean, checks: Schema.Array(Check) }),
-    ),
-  }),
   readonly: true,
 });
-
-const ReviewShot = Schema.Struct({
-  t: Schema.Finite.annotate(describe("seconds")),
-  file: Schema.String.annotate(describe("relative to absDir")),
-});
-
-const Seconds = Schema.Array(Schema.Finite);
 
 const ReviewMedia = tool("review_media", {
   description:
@@ -75,23 +54,6 @@ const ReviewMedia = tool("review_media", {
       ),
     ),
   }),
-  success: Schema.Struct({
-    absDir: AbsDir,
-    sheet: Schema.optional(Schema.String.annotate(describe("relative to absDir"))),
-    frames: Schema.Array(ReviewShot),
-    strips: Schema.Array(ReviewShot),
-    safeZone: Schema.optional(
-      SafeZone.annotate(
-        describe(
-          "the margins dimmed on the frames: top and bottom as fractions of the height, left and right of the width",
-        ),
-      ),
-    ),
-    notes: Schema.Array(Schema.String).annotate(describe("what could not be made or was left out")),
-    checklist: Schema.Array(Schema.String).annotate(
-      describe("what to check on the frames before you name the defects"),
-    ),
-  }),
   overwrites: true,
   idempotent: true,
 });
@@ -105,24 +67,30 @@ export const reviewHandlers = ReviewToolkit.toLayer(
     return ReviewToolkit.of({
       verify_item: ({ id }) =>
         run(
-          Effect.map(verifyItem(id), (media) => ({
-            ok: media.every((report) => report.ok),
-            media,
-          })),
+          Effect.gen(function* () {
+            const { verifyItem } = yield* Effect.promise(() => import("../core/verify.ts"));
+            const media = yield* verifyItem(id);
+
+            return { ok: media.every((report) => report.ok), media };
+          }),
         ),
 
       review_media: ({ id, file, times, transitions, safeZones }) =>
         run.write(
           Effect.gen(function* () {
+            const { reviewChecklist, reviewMedia } = yield* Effect.promise(
+              () => import("../core/review.ts"),
+            );
+
             const ws = yield* Workspace;
+            const reviewed = yield* reviewMedia(id, file, { times, transitions, safeZones });
+            const { dir, file: _file, at: _at, ...review } = reviewed;
 
-            const { dir, ...review } = yield* reviewMedia(id, file, {
-              times,
-              transitions,
-              safeZones,
-            });
-
-            return { absDir: yield* ws.abs(dir), ...review, checklist: reviewChecklist(review) };
+            return {
+              absDir: yield* ws.abs(dir),
+              ...review,
+              checklist: reviewChecklist(reviewed),
+            };
           }),
         ),
     });

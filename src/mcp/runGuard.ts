@@ -1,8 +1,7 @@
 import { Context, Effect, Layer, Option } from "effect";
 
 import { Conflict } from "../core/errors.ts";
-import { getItem } from "../core/items.ts";
-import { type RunToken, runIsLive } from "../core/runOwnership.ts";
+import type { RunToken } from "../core/runOwnership.ts";
 import type { AgentRun } from "../core/schema.ts";
 
 /** The run token this MCP server was started with, when its agent runs from the board. */
@@ -22,6 +21,7 @@ const checkRun = Effect.fnUntraced(function* () {
   if (Option.isNone(token)) return token;
 
   const own = token.value;
+  const { getItem } = yield* Effect.promise(() => import("../core/items.ts"));
 
   const run = yield* getItem(own.item).pipe(
     Effect.map((source) =>
@@ -55,6 +55,10 @@ export const guardWrite = Effect.fn("runGuard.guardWrite")(function* (
 
   if (Option.isSome(token) && token.value.item === item && token.value.request === feedbackId)
     return;
+
+  const [{ getItem }, { runIsLive }] = yield* Effect.promise(() =>
+    Promise.all([import("../core/items.ts"), import("../core/runOwnership.ts")]),
+  );
 
   const target = yield* getItem(item);
   const request = target.doc.feedback.find((entry) => entry.id === feedbackId);

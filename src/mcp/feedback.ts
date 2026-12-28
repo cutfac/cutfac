@@ -1,9 +1,8 @@
 import { Effect, Option, Schema } from "effect";
 import { McpSchema, McpServer, Toolkit } from "effect/ai";
 
-import { MAX_TEAM_FEEDBACK_CHARS, sendTeamFeedback } from "../core/teamFeedback.ts";
-import { feedbackInstallId } from "../errorReports.ts";
-import { Ok, describe, tool, toolRunner } from "./tool.ts";
+import { MAX_TEAM_FEEDBACK_CHARS } from "../core/teamFeedbackSchema.ts";
+import { describe, tool, toolRunner } from "./tool.ts";
 
 const SendFeedbackToCutfac = tool("send_feedback_to_cutfac", {
   description:
@@ -25,7 +24,6 @@ const SendFeedbackToCutfac = tool("send_feedback_to_cutfac", {
       ),
     ),
   }),
-  success: Ok,
   network: true,
 });
 
@@ -46,6 +44,10 @@ export const feedbackHandlers = FeedbackToolkit.toLayer(
         Effect.flatMap(Effect.serviceOption(McpSchema.McpRequestContext), (request) =>
           run(
             Effect.gen(function* () {
+              const [{ sendTeamFeedback }, { feedbackInstallId }] = yield* Effect.promise(() =>
+                Promise.all([import("../core/teamFeedback.ts"), import("../errorReports.ts")]),
+              );
+
               yield* sendTeamFeedback({
                 message,
                 email,

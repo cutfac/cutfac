@@ -1,23 +1,11 @@
 import { Effect, Schema } from "effect";
 import { Toolkit } from "effect/ai";
 
-import { deriveFilmRowWithRevision } from "../core/filmRow.ts";
 import { FilmRowRequest } from "../core/filmRowSchema.ts";
 import { IfMatch, ownerOf } from "../core/itemRevision.ts";
-import { getItem } from "../core/items.ts";
-import { Planning, PlanningChange } from "../core/planning.ts";
-import { BeforePlanningCommit, loadPlanning, planningAnswer } from "../core/planningFile.ts";
-import { changePlanningWithRevision } from "../core/planningStore.ts";
-import { workOn } from "../plan.ts";
+import { PlanningChange } from "../core/planning.ts";
 import { guardRun, McpRun } from "./runGuard.ts";
 import { Id, tool, toolRunner } from "./tool.ts";
-
-const PlanningResult = Schema.Struct({
-  id: Id,
-  owner: Schema.String,
-  planning: Planning,
-  revision: Schema.String,
-});
 
 const IF_MATCH =
   "To reject stale edits, use get_planning's owner and revision as ifMatch: { owner, planning: revision }.";
@@ -27,7 +15,6 @@ const GetPlanning = tool("get_planning", {
     "Read an item's full planning book: versions, drafts, current version and canvas rows and items. " +
     IF_MATCH,
   parameters: Schema.Struct({ id: Id }),
-  success: PlanningResult,
   readonly: true,
 });
 
@@ -45,7 +32,6 @@ const UpdatePlanning = tool("update_planning", {
     change: PlanningChange,
     ifMatch: Schema.optionalKey(IfMatch),
   }),
-  success: PlanningResult,
   overwrites: true,
 });
 
@@ -58,22 +44,27 @@ const CreateFilmRow = tool("create_film_row", {
     "Returns the updated book and planning revision. " +
     IF_MATCH,
   parameters: Schema.Struct({ id: Id, ...FilmRowRequest.fields }),
-  success: PlanningResult,
   overwrites: true,
 });
 
 export const PlanningToolkit = Toolkit.make(GetPlanning, UpdatePlanning, CreateFilmRow);
 
+const loadPlanningCore = () =>
+  Promise.all([import("../core/items.ts"), import("../core/planningFile.ts")]);
+
 export const planningHandlers = PlanningToolkit.toLayer(
   Effect.gen(function* () {
     const run = yield* toolRunner;
-    const check = guardRun().pipe(Effect.provideService(McpRun, yield* McpRun));
-    const guarded = Effect.provideService(BeforePlanningCommit, check);
+    const mcpRun = yield* McpRun;
+    const check = guardRun().pipe(Effect.provideService(McpRun, mcpRun));
 
     return PlanningToolkit.of({
       get_planning: ({ id }) =>
         run(
           Effect.gen(function* () {
+            const [{ getItem }, { loadPlanning, planningAnswer }] =
+              yield* Effect.promise(loadPlanningCore);
+
             const item = yield* getItem(id);
             const read = yield* loadPlanning(item);
 
@@ -84,22 +75,48 @@ export const planningHandlers = PlanningToolkit.toLayer(
       update_planning: ({ id, change, ifMatch }) =>
         run.write(
           Effect.gen(function* () {
+            const [[{ getItem }, planningFile], { workOn }, { changePlanningWithRevision }] =
+              yield* Effect.promise(() =>
+                Promise.all([
+                  loadPlanningCore(),
+                  import("../plan.ts"),
+                  import("../core/planningStore.ts"),
+                ]),
+              );
+
             yield* workOn(id);
-            const result = yield* changePlanningWithRevision(id, change, ifMatch).pipe(guarded);
+
+            const result = yield* changePlanningWithRevision(id, change, ifMatch).pipe(
+              Effect.provideService(planningFile.BeforePlanningCommit, check),
+            );
+
             const item = yield* getItem(id);
 
-            return { id: item.id, owner: ownerOf(item), ...planningAnswer(result) };
+            return { id: item.id, owner: ownerOf(item), ...planningFile.planningAnswer(result) };
           }),
         ),
 
       create_film_row: ({ id, ...request }) =>
         run.write(
           Effect.gen(function* () {
+            const [[{ getItem }, planningFile], { workOn }, { deriveFilmRowWithRevision }] =
+              yield* Effect.promise(() =>
+                Promise.all([
+                  loadPlanningCore(),
+                  import("../plan.ts"),
+                  import("../core/filmRow.ts"),
+                ]),
+              );
+
             yield* workOn(id);
-            const result = yield* deriveFilmRowWithRevision(id, request).pipe(guarded);
+
+            const result = yield* deriveFilmRowWithRevision(id, request).pipe(
+              Effect.provideService(planningFile.BeforePlanningCommit, check),
+            );
+
             const item = yield* getItem(id);
 
-            return { id: item.id, owner: ownerOf(item), ...planningAnswer(result) };
+            return { id: item.id, owner: ownerOf(item), ...planningFile.planningAnswer(result) };
           }),
         ),
     });

@@ -1,11 +1,8 @@
 import { Effect, Schema } from "effect";
 import { Toolkit } from "effect/ai";
 
-import { ABOUT_FILE } from "../core/about.ts";
-import { learn, learnInputOf } from "../core/learn.ts";
-import { LearnedDoc, PreprocessResult } from "../core/learnedSchema.ts";
 import { Workspace } from "../core/workspace.ts";
-import { AbsDir, describe, tool, toolRunner } from "./tool.ts";
+import { describe, tool, toolRunner } from "./tool.ts";
 
 const Learn = tool("learn", {
   description:
@@ -15,14 +12,6 @@ const Learn = tool("learn", {
     "with what matters for the videos.",
   parameters: Schema.Struct({
     source: Schema.String.annotate(describe("a link, or an absolute path to a file or folder")),
-  }),
-  success: Schema.Struct({
-    id: Schema.String,
-    absDir: AbsDir,
-    doc: LearnedDoc,
-    preprocess: Schema.optional(PreprocessResult),
-    about: Schema.String.annotate(describe("absolute path of about.md")),
-    warnings: Schema.Array(Schema.String),
   }),
   network: true,
 });
@@ -37,6 +26,10 @@ export const learnHandlers = LearnToolkit.toLayer(
       learn: ({ source }) =>
         run.write(
           Effect.gen(function* () {
+            const [{ ABOUT_FILE }, { learn, learnInputOf }] = yield* Effect.promise(() =>
+              Promise.all([import("../core/about.ts"), import("../core/learn.ts")]),
+            );
+
             const ws = yield* Workspace;
             const { learned, warnings } = yield* learn(learnInputOf(source));
 

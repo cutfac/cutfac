@@ -1,6 +1,6 @@
 import { expect } from "bun:test";
 
-import { Effect, FileSystem, Layer, Option, Path, Stream } from "effect";
+import { Effect, FileSystem, Layer, Option, Path, Schema, Stream } from "effect";
 import { FetchHttpClient } from "effect/http";
 
 import { Conflict, InvalidRequest, StaleRevision } from "../src/core/errors.ts";
@@ -15,6 +15,13 @@ import { ENDED, boardRun, changeFeedback } from "./mcpGuardSupport.ts";
 import { tempWorkspace } from "./support.ts";
 
 const services = Layer.merge(tempWorkspace("local import"), FetchHttpClient.layer);
+
+const Imported = Schema.Struct({
+  id: Schema.String,
+  target: Schema.Literals(["media", "references"]),
+  path: Schema.String,
+  revisions: Schema.Struct({ item: Schema.String }),
+});
 
 const it = testEffect(services);
 
@@ -43,13 +50,9 @@ const fixture = Effect.gen(function* () {
   const call = (params: Parameters<typeof handlers.handle>[1]) =>
     handlers.handle("import_local_media", params).pipe(
       Effect.flatMap(Stream.runLast),
-      Effect.map((output) => {
-        const { result } = Option.getOrThrow(output);
-
-        if (!("path" in result)) throw new Error("Import did not return a path");
-
-        return result;
-      }),
+      Effect.flatMap((output) =>
+        Effect.orDie(Schema.decodeUnknownEffect(Imported)(Option.getOrThrow(output).result)),
+      ),
     );
 
   return { fs, path, ws, dir, source, bytes, item, id: item.id, call };

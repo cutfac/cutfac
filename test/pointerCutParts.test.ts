@@ -1,14 +1,13 @@
 import { expect } from "bun:test";
 
-import { Effect, Layer, Option } from "effect";
+import { Effect, Layer, Option, Schema } from "effect";
 
 import { resolveAnchor } from "../src/core/clipSelection.ts";
 import { saveFilm } from "../src/core/compositionStore.ts";
 import { Conflict } from "../src/core/errors.ts";
 import { findFeedback, getItem } from "../src/core/items.ts";
 import { Workspace } from "../src/core/workspace.ts";
-import { EditsToolkit } from "../src/mcp/edits.ts";
-import { ItemsToolkit } from "../src/mcp/items.ts";
+import { PointerDetails } from "../src/mcp/pointerDetails.ts";
 import { scene, video } from "./cutFixtures.ts";
 import { testEffect } from "./effect.ts";
 import { mcpServer } from "./mcpClient.ts";
@@ -24,6 +23,16 @@ import {
 import { fakeAgents, tempWorkspace } from "./support.ts";
 
 const it = testEffect(Layer.merge(tempWorkspace("Cut parts"), fakeAgents));
+
+const ItemPointerDetails = Schema.Struct({
+  pointerDetails: Schema.optionalKey(PointerDetails),
+});
+
+const OpenFeedbackPointerDetails = Schema.Struct({
+  feedback: Schema.Array(
+    Schema.Struct({ item: Schema.String, pointerDetails: Schema.optionalKey(PointerDetails) }),
+  ),
+});
 
 it.live("the saved cut uses the source plan's numbers and the picked version's frames", () =>
   Effect.gen(function* () {
@@ -177,17 +186,9 @@ it.live(
       const ws = yield* Workspace;
       const server = yield* mcpServer(ws.root);
 
-      const details = yield* server.call(
-        "get_item",
-        { id: owner.id },
-        ItemsToolkit.tools.get_item.successSchema,
-      );
+      const details = yield* server.call("get_item", { id: owner.id }, ItemPointerDetails);
 
-      const open = yield* server.call(
-        "list_open_feedback",
-        {},
-        EditsToolkit.tools.list_open_feedback.successSchema,
-      );
+      const open = yield* server.call("list_open_feedback", {}, OpenFeedbackPointerDetails);
 
       const expected = [
         {

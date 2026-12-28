@@ -1,14 +1,10 @@
 import { Effect, Schema } from "effect";
 import { Toolkit } from "effect/ai";
 
-import { filmToken } from "../core/compositionEdits.ts";
-import { pickVariant, restoreBefore } from "../core/edits.ts";
 import { InvalidRequest } from "../core/errors.ts";
-import { loadHistory } from "../core/historyStore.ts";
 import { IfMatch } from "../core/itemRevision.ts";
-import { type Item, findFeedback } from "../core/items.ts";
-import { applyVariantMerge, previewVariantMerge } from "../core/variantApply.ts";
-import { PartPreview, PartRange, PartSide } from "../core/variantMergeSchema.ts";
+import type { Item } from "../core/items.ts";
+import { PartRange, PartSide } from "../core/variantMergeSchema.ts";
 import { McpRun, guardWrite } from "./runGuard.ts";
 import { Id, describe, tool, toolRunner } from "./tool.ts";
 
@@ -24,16 +20,6 @@ const Match = Schema.optionalKey(
   ),
 );
 
-const Decision = {
-  id: Id,
-  feedbackId: Schema.NonEmptyString,
-  revisions: Schema.Struct({
-    item: Schema.String,
-    film: Schema.String,
-    history: Schema.String,
-  }),
-};
-
 const PickVariant = tool("pick_variant", {
   description:
     "Keep a whole saved version as the result of an edit, replacing the current video. " +
@@ -43,11 +29,6 @@ const PickVariant = tool("pick_variant", {
     file: Schema.optionalKey(Schema.NonEmptyString),
     revision: Schema.optionalKey(Schema.NonEmptyString),
     ifMatch: Match,
-  }),
-  success: Schema.Struct({
-    ...Decision,
-    variantId: Schema.NonEmptyString,
-    picked: Schema.optionalKey(Schema.String),
   }),
   overwrites: true,
 });
@@ -66,7 +47,6 @@ const PreviewVariantMerge = tool("preview_variant_merge", {
     "For each preview item id, choose mine (current) or theirs (version). Set split to cut at eligible range edges. " +
     "Preview again with your choices before calling merge_variant.",
   parameters: Schema.Struct(Merge),
-  success: PartPreview,
   readonly: true,
 });
 
@@ -79,12 +59,6 @@ const MergeVariant = tool("merge_variant", {
     revision: Schema.NonEmptyString,
     ifMatch: Match,
   }),
-  success: Schema.Struct({
-    ...Decision,
-    variantId: Schema.NonEmptyString,
-    revision: Schema.optionalKey(Schema.String),
-    taken: Schema.Int,
-  }),
   overwrites: true,
 });
 
@@ -92,11 +66,14 @@ const RestoreEdit = tool("restore_edit", {
   description:
     "Roll back an edit to the video saved before the request. Saved versions stay available to pick again.",
   parameters: Schema.Struct({ ...Request, ifMatch: Match }),
-  success: Schema.Struct({ ...Decision, decision: Schema.Literal("restored") }),
   overwrites: true,
 });
 
 const decisionResult = Effect.fnUntraced(function* (item: Item, feedbackId: string) {
+  const [{ filmToken }, { loadHistory }] = yield* Effect.promise(() =>
+    Promise.all([import("../core/compositionEdits.ts"), import("../core/historyStore.ts")]),
+  );
+
   return {
     id: item.id,
     feedbackId,
@@ -127,6 +104,10 @@ export const variantsHandlers = VariantsToolkit.toLayer(
       pick_variant: ({ item, feedbackId, variantId, file, revision, ifMatch }) =>
         run.write(
           Effect.gen(function* () {
+            const [{ pickVariant }, { findFeedback }] = yield* Effect.promise(() =>
+              Promise.all([import("../core/edits.ts"), import("../core/items.ts")]),
+            );
+
             if (revision !== undefined && file === undefined)
               return yield* new InvalidRequest({
                 message: "Pass file alongside revision to verify a seen take.",
@@ -154,11 +135,23 @@ export const variantsHandlers = VariantsToolkit.toLayer(
         ),
 
       preview_variant_merge: ({ item, feedbackId, variantId, ...options }) =>
-        run(previewVariantMerge(item, feedbackId, variantId, options)),
+        run(
+          Effect.gen(function* () {
+            const { previewVariantMerge } = yield* Effect.promise(
+              () => import("../core/variantApply.ts"),
+            );
+
+            return yield* previewVariantMerge(item, feedbackId, variantId, options);
+          }),
+        ),
 
       merge_variant: ({ item, feedbackId, variantId, ifMatch, ...options }) =>
         run.write(
           Effect.gen(function* () {
+            const { applyVariantMerge } = yield* Effect.promise(
+              () => import("../core/variantApply.ts"),
+            );
+
             const merged = yield* applyVariantMerge(
               item,
               feedbackId,
@@ -180,6 +173,8 @@ export const variantsHandlers = VariantsToolkit.toLayer(
       restore_edit: ({ item, feedbackId, ifMatch }) =>
         run.write(
           Effect.gen(function* () {
+            const { restoreBefore } = yield* Effect.promise(() => import("../core/edits.ts"));
+
             const restored = yield* restoreBefore(
               item,
               feedbackId,
