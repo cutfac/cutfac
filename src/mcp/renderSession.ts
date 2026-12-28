@@ -55,11 +55,19 @@ const makeSession = Effect.gen(function* () {
   const { closed } = yield* RenderStdio;
   const { token } = yield* McpRun;
   const owner = Option.getOrUndefined(token);
-  const disconnect = Deferred.await(closed).pipe(Effect.andThen(Effect.fail(disconnected())));
+  const retired = yield* Deferred.make<never, CommandFailed>();
+  yield* Effect.addFinalizer(() => Deferred.fail(retired, cancelled()));
+
+  const disconnect = Deferred.await(closed).pipe(
+    Effect.andThen(Effect.fail(disconnected())),
+    Effect.raceFirst(Deferred.await(retired)),
+  );
 
   /** Fails unless this session may still render the item; returns its board run's host. */
   const check = Effect.fn("mcp.render.checkOwner")(function* (id: string, host?: number) {
     if (yield* Deferred.isDone(closed)) return yield* disconnected();
+
+    if (yield* Deferred.isDone(retired)) return yield* cancelled();
 
     const source = yield* getItem(id);
     const request = source.doc.feedback.find((f) => f.id === owner?.request);
@@ -178,7 +186,11 @@ const makeLocal = Effect.gen(function* () {
     // RPC drains open calls on EOF, so the render must stop before that drain, not after.
     const fiber = yield* local
       .runOwned(input, verify, progress)
-      .pipe(Effect.raceFirst(session.disconnect), Deferred.into(result), Effect.forkIn(scope));
+      .pipe(
+        Effect.raceFirst(session.disconnect),
+        Deferred.into(result),
+        Effect.forkIn(scope, { startImmediately: true }),
+      );
 
     const initial = yield* Deferred.await(started).pipe(Effect.raceFirst(Deferred.await(result)));
 

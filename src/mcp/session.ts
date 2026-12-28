@@ -8,6 +8,7 @@ import {
   Result,
   Schema,
   Scope,
+  ScopedRef,
   Semaphore,
   Stdio,
   Stream,
@@ -25,6 +26,7 @@ import {
   ControlPresenceClientInfo,
   type ControlState,
 } from "../desktopControlProtocol.ts";
+import type { McpRenders } from "./renderJobs.ts";
 
 export interface ToolActivity {
   readonly activity?: string | undefined;
@@ -102,8 +104,10 @@ export const matchingState = (root: string, state: ControlState) =>
     ? Effect.succeed(state)
     : Effect.fail(mismatchError(root, state.workspace.root));
 
+type RenderLookup = Effect.Effect<McpRenders["Service"], Conflict, Workspace>;
+
 export const McpSession = Context.Reference<{
-  readonly check: Effect.Effect<void, Conflict>;
+  readonly check: Effect.Effect<void, Conflict, Workspace>;
   readonly observe: (state: ControlState) => Effect.Effect<ControlState, Conflict>;
   readonly clientMeta: Effect.Effect<ControlClientMeta | undefined>;
   readonly track: <A, E, R>(
@@ -111,6 +115,12 @@ export const McpSession = Context.Reference<{
     effect: Effect.Effect<A, E, R>,
   ) => Effect.Effect<A, E, R>;
   readonly workspace: Effect.Effect<Option.Option<WorkspaceService>>;
+  readonly renders: Effect.Effect<
+    RenderLookup,
+    never,
+    Scope.Scope | Layer.Services<typeof McpRenders.layer>
+  >;
+  readonly withSwitchLock: Semaphore.Semaphore["withPermit"];
   readonly canRebind: boolean;
   readonly rebind: (
     nextRoot: string,
@@ -122,6 +132,8 @@ export const McpSession = Context.Reference<{
     clientMeta: Effect.undefined,
     track: (_info, effect) => effect,
     workspace: Effect.succeedNone,
+    renders: Effect.flatMap(Effect.scope, makeWorkspaceRenders),
+    withSwitchLock: (effect) => effect,
     canRebind: false,
     rebind: (nextRoot) =>
       Effect.fail(
@@ -158,6 +170,19 @@ const activityFields = ({ activity, itemId }: ToolActivity = {}) => {
   return fields;
 };
 
+const makeWorkspaceRenders = Effect.fnUntraced(function* (scope: Scope.Scope) {
+  const services = yield* Effect.context<Layer.Services<typeof McpRenders.layer>>();
+
+  return yield* Effect.cached(
+    Effect.gen(function* () {
+      const jobs = yield* Effect.promise(() => import("./renderJobs.ts"));
+      const built = yield* Layer.buildWithScope(Layer.fresh(jobs.McpRenders.layer), scope);
+
+      return Context.get(built, jobs.McpRenders);
+    }).pipe(Effect.setContext(services), Effect.uninterruptible),
+  );
+});
+
 export const sessionLayer = (agent: Option.Option<string>, desktop: boolean, dir: string) =>
   Layer.effectContext(
     Effect.gen(function* () {
@@ -169,16 +194,37 @@ export const sessionLayer = (agent: Option.Option<string>, desktop: boolean, dir
         });
       }
 
-      const services =
-        yield* Effect.context<Effect.Services<ReturnType<typeof Desktop.readControl>>>();
+      const services = yield* Effect.context<
+        | Effect.Services<ReturnType<typeof Desktop.readControl>>
+        | Layer.Services<ReturnType<typeof Workspace.layer>>
+        | Layer.Services<typeof McpRenders.layer>
+      >();
 
-      const workspaceServices =
-        yield* Effect.context<Layer.Services<ReturnType<typeof Workspace.layer>>>();
+      const bind = Effect.fnUntraced(function* (workspace: WorkspaceService) {
+        const renders = yield* makeWorkspaceRenders(yield* Effect.scope).pipe(
+          Effect.provideContext(Context.add(services, Workspace, workspace)),
+        );
 
-      const workspaceRef = yield* Ref.make(initialWorkspace);
-      const currentRoot = Effect.map(Ref.get(workspaceRef), (ws) => ws.root);
-      const rebindLock = Semaphore.makeUnsafe(1);
+        return { workspace, renders };
+      });
+
+      const binding = yield* ScopedRef.fromAcquire(bind(initialWorkspace));
+      const workspace = Effect.map(ScopedRef.get(binding), (current) => current.workspace);
+      const currentRoot = Effect.map(workspace, (ws) => ws.root);
+      const switchLock = yield* Semaphore.make(1);
       const mismatch = yield* Ref.make(Option.none<string>());
+
+      const currentBinding = Effect.gen(function* () {
+        const current = yield* ScopedRef.get(binding);
+
+        if (current.workspace !== (yield* Workspace)) {
+          return yield* new Conflict({
+            message: "The workspace changed during this call. Check get_app_state and try again.",
+          });
+        }
+
+        return current;
+      });
 
       const activity = yield* SynchronizedRef.make<SessionActivity>({
         identity: Option.none(),
@@ -219,9 +265,11 @@ export const sessionLayer = (agent: Option.Option<string>, desktop: boolean, dir
               Effect.result,
             );
 
+            const { workspace: bound } = yield* currentBinding;
+
             if (Result.isSuccess(read)) return yield* Effect.asVoid(observe(read.success));
 
-            const root = yield* currentRoot;
+            const { root } = bound;
             const observed = yield* Ref.get(mismatch);
 
             if (Option.isSome(observed)) return yield* mismatchError(root, observed.value);
@@ -266,9 +314,9 @@ export const sessionLayer = (agent: Option.Option<string>, desktop: boolean, dir
           });
         }
 
-        const built = yield* Effect.provideContext(
-          Layer.build(Workspace.layer(nextRoot)).pipe(Effect.scoped),
-          workspaceServices,
+        const built = yield* Layer.build(Workspace.layer(nextRoot)).pipe(
+          Effect.scoped,
+          Effect.provideContext(services),
         );
 
         const opened = Context.get(built, Workspace);
@@ -279,12 +327,12 @@ export const sessionLayer = (agent: Option.Option<string>, desktop: boolean, dir
           });
         }
 
-        yield* Ref.set(workspaceRef, opened);
+        yield* ScopedRef.set(binding, bind(opened));
         yield* Ref.set(mismatch, Option.none());
         yield* change((last) => last);
 
         return opened;
-      }, rebindLock.withPermit);
+      });
 
       const track = <A, E, R>(info: ToolActivity, effect: Effect.Effect<A, E, R>) =>
         Effect.acquireUseRelease(
@@ -330,7 +378,9 @@ export const sessionLayer = (agent: Option.Option<string>, desktop: boolean, dir
         observe,
         clientMeta,
         track,
-        workspace: Effect.asSome(Ref.get(workspaceRef)),
+        workspace: Effect.asSome(workspace),
+        renders: Effect.succeed(Effect.flatMap(currentBinding, (current) => current.renders)),
+        withSwitchLock: switchLock.withPermit,
         canRebind: desktop,
         rebind,
       }).pipe(Context.add(Stdio.Stdio, Stdio.make({ ...stdio, stdin })));

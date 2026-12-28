@@ -52,11 +52,11 @@ export const skillHandlers = SkillToolkit.toLayer(
 );
 
 /**
- * Gives a workspace made by an earlier version the current skill when the server starts, so the
- * agent reads it from its first task. A copy that could not be written shows up in
+ * Gives a workspace made by an earlier version the current skill when the session binds to it,
+ * so the agent reads it from its first task. A copy that could not be written shows up in
  * workspace_overview's notices instead, and serving goes on.
  */
-const syncWorkspaceSkill = Effect.gen(function* () {
+export const syncWorkspaceSkill = Effect.gen(function* () {
   const { isStale, syncSkill } = yield* Effect.promise(() => import("../core/skill.ts"));
   const copies = yield* syncSkill();
 

@@ -1,4 +1,4 @@
-import { Context, Effect, Layer, Option, Schema } from "effect";
+import { Effect, Option, Schema } from "effect";
 import { Toolkit } from "effect/ai";
 
 import { ClipCommand } from "../core/clipCommands.ts";
@@ -12,8 +12,9 @@ import { PREVIEW_HINT } from "../core/renderProgress.ts";
 import { SCENE_HINT, SceneSpecs } from "../core/sceneSchema.ts";
 import type { Feedback } from "../core/schema.ts";
 import { ComposeMemory } from "./composeMemory.ts";
-import type { McpRenders, RenderReport } from "./renderJobs.ts";
+import type { RenderReport } from "./renderJobs.ts";
 import { McpRun, guardWrite } from "./runGuard.ts";
+import { McpSession } from "./session.ts";
 import { Id, describe, tool, toolRunner } from "./tool.ts";
 
 /** Lines of output a result carries when the render didn't fail, enough to see where it is. */
@@ -123,20 +124,6 @@ const loadRelations: Effect.Effect<Relations> = Effect.promise(() =>
   import("../core/adoption.ts").then((adoption) => ({ adoptedPlan: adoption.adoptedPlan })),
 );
 
-const loadRenders = Effect.gen(function* () {
-  const scope = yield* Effect.scope;
-  const services = yield* Effect.context<Layer.Services<typeof McpRenders.layer>>();
-
-  return yield* Effect.cached(
-    Effect.gen(function* () {
-      const jobs = yield* Effect.promise(() => import("./renderJobs.ts"));
-      const built = yield* Layer.buildWithScope(Layer.fresh(jobs.McpRenders.layer), scope);
-
-      return Context.get(built, jobs.McpRenders);
-    }).pipe(Effect.setContext(services), Effect.uninterruptible),
-  );
-});
-
 const framedShotIds = (feedback: Feedback, relations: Relations) => {
   const creative = feedback.creative;
 
@@ -221,7 +208,8 @@ export const RenderToolkit = Toolkit.make(Render, Compose);
 /** Renders run in the background between calls, and are killed when the server shuts down. */
 export const renderHandlers = RenderToolkit.toLayer(
   Effect.gen(function* () {
-    const renders = yield* loadRenders;
+    const session = yield* McpSession;
+    const renders = yield* session.renders;
 
     const probe = (id: string) => Effect.flatMap(renders, (current) => current.probe(id));
     const mcpRun = yield* McpRun;
@@ -349,7 +337,7 @@ export const renderHandlers = RenderToolkit.toLayer(
                 styleNext,
             };
           }),
-        ),
+        ).pipe(session.withSwitchLock),
       render: (call) =>
         run.write(
           Effect.gen(function* () {
