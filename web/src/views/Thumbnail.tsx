@@ -8,7 +8,7 @@ import { fileUrl, type ItemPointer, type ItemSummary } from "../api.ts";
 import { q, request } from "../api/client.ts";
 import { desktop } from "../desktop.ts";
 import { href } from "../hooks.ts";
-import { CompositionPreview } from "../lib/composition-preview.ts";
+import type { CompositionPreview } from "../lib/composition-preview.ts";
 import { Player } from "../lib/player.ts";
 
 /** Where a video shows from while it isn't playing. */
@@ -172,19 +172,32 @@ function DraftPoster({ doc, item, box }: { doc: LiveComposition; item: ItemSumma
   const canvas = useRef<HTMLCanvasElement>(null);
   const { id, dir } = item;
   useEffect(() => {
-    if (!canvas.current) return;
-    const player = new Player();
-    player.seekOnLoad(POSTER_TIME);
+    const target = canvas.current;
+
+    if (!target) return;
+    let cancelled = false;
     let engine: CompositionPreview | undefined;
 
     function release() {
+      cancelled = true;
       engine?.dispose();
       engine = undefined;
     }
 
-    const done = () => queueMicrotask(release);
-    engine = new CompositionPreview(canvas.current, player, done, 3 * 1024 * 1024, undefined, done);
-    engine.update({ ...doc, id, dir });
+    function done() {
+      queueMicrotask(release);
+    }
+
+    void import("../lib/composition-preview.ts").then(
+      ({ CompositionPreview: Preview }) => {
+        if (cancelled) return;
+        const player = new Player();
+        player.seekOnLoad(POSTER_TIME);
+        engine = new Preview(target, player, done, 3 * 1024 * 1024, undefined, done);
+        engine.update({ ...doc, id, dir });
+      },
+      () => {},
+    );
 
     return release;
   }, [doc, id, dir]);

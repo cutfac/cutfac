@@ -23,7 +23,7 @@ import { pointerOf } from "../../lib/item-pointer.ts";
 import { readStored, writeStored } from "../../lib/storage.ts";
 import { usePlanning } from "./planning-context.ts";
 
-export const CanvasSidebar = createContext<(open: boolean | undefined) => void>(() => {});
+export { CanvasSidebar } from "./canvas-sidebar.ts";
 
 export interface CanvasDetach {
   readonly detached: boolean;

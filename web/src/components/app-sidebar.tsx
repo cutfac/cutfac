@@ -61,7 +61,9 @@ import { pointerOf } from "../lib/item-pointer.ts";
 import { archiveItems, moveItems } from "../lib/items.ts";
 import { handleLinkClick } from "../lib/link-click.ts";
 import { failureSeen } from "../lib/render-seen.ts";
+import { routeOf } from "../lib/route.ts";
 import { attention, inProgress } from "../lib/work.ts";
+import { preloadRoute } from "../views/lazy-views.tsx";
 
 interface MainNavItem {
   view: "board" | "learn" | "templates";
@@ -122,6 +124,8 @@ function LinkRow({
     });
   };
 
+  const preload = () => preloadRoute(routeOf(to)[0]);
+
   const row = (
     <>
       <SidebarMenuButton
@@ -137,6 +141,8 @@ function LinkRow({
             aria-current={active ? "page" : undefined}
             onClick={open}
             onAuxClick={open}
+            onPointerEnter={preload}
+            onFocus={preload}
             onMouseDown={(event) => {
               if (event.button === 1) event.preventDefault();
             }}
@@ -257,6 +263,8 @@ export function AppSidebar({
                 tooltip={withKeys(t.nav.newVideo, APP_KEYS.newVideo)}
                 isActive={view === "new"}
                 onClick={() => openNewVideo()}
+                onPointerEnter={() => preloadRoute("new")}
+                onFocus={() => preloadRoute("new")}
               >
                 <PlusIcon />
                 <span>{t.nav.newVideo}</span>

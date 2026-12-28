@@ -20,7 +20,7 @@ import { cn } from "@/lib/utils";
 
 import { api, onWorkspaceChange } from "./api.ts";
 import { briefApi } from "./briefApi.ts";
-import { CanvasSidebar } from "./components/editor/canvas-window.tsx";
+import { CanvasSidebar } from "./components/editor/canvas-sidebar.ts";
 import { EditorSessionScope, useEditorSessions } from "./components/editor/session.tsx";
 import { EditorTabs } from "./components/editor/tab-bar.tsx";
 import { desktop, insetTitleBar } from "./desktop.ts";
@@ -45,27 +45,39 @@ import {
   startSkipped,
 } from "./lib/onboarding.ts";
 import { Board } from "./views/Board.tsx";
-import { DevTools } from "./views/DevTools.tsx";
-import { ItemView } from "./views/ItemView.tsx";
-import { Learn } from "./views/Learn.tsx";
-import { NewVideo } from "./views/NewVideo.tsx";
-import { Setup } from "./views/Setup.tsx";
-import { Start } from "./views/Start.tsx";
-import { Templates } from "./views/Templates.tsx";
-import { Welcome } from "./views/Welcome.tsx";
+import {
+  LazyDevTools,
+  LazyItemView,
+  LazyLearn,
+  LazyNewVideo,
+  LazyRoute,
+  LazySetup,
+  LazyStart,
+  LazyTemplates,
+  LazyWelcome,
+} from "./views/lazy-views.tsx";
+
+const routeResetKey = (view: string, id: string | undefined) => `${view}/${id ?? ""}`;
 
 export function App() {
   const [view, id] = useHashRoute();
   const onboarding = desktop?.onboarding;
 
   // The dev build's Dev Panel; the bridge has its tools in that window alone.
-  if (desktop?.dev !== undefined && view === "dev") return <DevTools dev={desktop.dev} />;
+  if (desktop?.dev !== undefined && view === "dev")
+    return (
+      <LazyRoute resetKey={routeResetKey(view, id)} fullPage>
+        <LazyDevTools dev={desktop.dev} />
+      </LazyRoute>
+    );
 
   return (
     <>
       {onboarding !== undefined && view === "welcome" ? (
         // The app's first launch runs before there is a workspace, and so a server to talk to.
-        <Welcome onboarding={onboarding} step={id} />
+        <LazyRoute resetKey={routeResetKey(view, id)} fullPage>
+          <LazyWelcome onboarding={onboarding} step={id} />
+        </LazyRoute>
       ) : (
         <Shell view={view} id={id} />
       )}
@@ -142,7 +154,12 @@ function Shell({ view, id }: { view: string; id: string | undefined }) {
     if (location.hash === "" && startFirst) location.hash = href("start");
   }, [startFirst]);
 
-  if (view === "start") return <Start ws={ws} brief={brief} />;
+  if (view === "start")
+    return (
+      <LazyRoute resetKey={routeResetKey(view, id)} fullPage>
+        <LazyStart ws={ws} brief={brief} />
+      </LazyRoute>
+    );
 
   // Nothing to show until it is clear which page opens, so the board doesn't flash first.
   if (landing) return <div className="h-dvh bg-background" />;
@@ -189,13 +206,17 @@ function Shell({ view, id }: { view: string; id: string | undefined }) {
               <EditorSessionScope key={`${ws.root}/${editing}`} id={editing} sessions={sessions}>
                 <CanvasSidebar value={setCanvasSidebar}>
                   <DesktopSeek value={seek}>
-                    <ItemView id={editing} workspace={ws} />
+                    <LazyRoute resetKey={routeResetKey(view, id)}>
+                      <LazyItemView id={editing} workspace={ws} />
+                    </LazyRoute>
                   </DesktopSeek>
                 </CanvasSidebar>
               </EditorSessionScope>
             )
           ) : view === "new" ? (
-            <NewVideo defaultAgent={ws?.config.agent.default} />
+            <LazyRoute resetKey={routeResetKey(view, id)}>
+              <LazyNewVideo defaultAgent={ws?.config.agent.default} />
+            </LazyRoute>
           ) : (
             // Keyed by view so each view opens scrolled to the top.
             <div key={view} className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto">
@@ -267,11 +288,28 @@ function useFirstLaunchDraft(): boolean | undefined {
 }
 
 function renderView(view: string, id: string | undefined) {
-  if (view === "learn") return <Learn />;
+  const resetKey = routeResetKey(view, id);
 
-  if (view === "templates") return <Templates selected={id} />;
+  if (view === "learn")
+    return (
+      <LazyRoute resetKey={resetKey}>
+        <LazyLearn />
+      </LazyRoute>
+    );
 
-  if (view === "setup") return <Setup />;
+  if (view === "templates")
+    return (
+      <LazyRoute resetKey={resetKey}>
+        <LazyTemplates selected={id} />
+      </LazyRoute>
+    );
+
+  if (view === "setup")
+    return (
+      <LazyRoute resetKey={resetKey}>
+        <LazySetup />
+      </LazyRoute>
+    );
 
   return <Board />;
 }

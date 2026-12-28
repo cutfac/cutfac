@@ -29,7 +29,12 @@ import { modHeld } from "../lib/edit-commands.ts";
 import { failureSeen } from "../lib/render-seen.ts";
 import { byWork, isBusy, itemWork, needsYou, type ItemWork } from "../lib/work.ts";
 import { usePicks } from "./BoardPicks.tsx";
+import { preloadItemView } from "./lazy-views.tsx";
 import { Thumbnail } from "./Thumbnail.tsx";
+
+const preloadItem = () => {
+  void preloadItemView().catch(() => undefined);
+};
 
 /**
  * The columns of cards, one for each status, each in the gallery's order. A card drags to another
@@ -316,6 +321,8 @@ function ItemCard({
         data-selected={selected}
         data-faded={faded}
         data-needs={needsYou(work) && !selected}
+        onPointerEnter={preloadItem}
+        onFocus={preloadItem}
         className="relative cursor-grab rounded-3xl transition **:cursor-grab hover:*:bg-muted/50 hover:*:shadow-md has-focus-visible:*:bg-muted/50 has-focus-visible:*:shadow-md has-focus-visible:*:outline-2 has-focus-visible:*:outline-offset-2 has-focus-visible:*:outline-ring *:data-popup-open:bg-muted/50 *:data-popup-open:shadow-md data-[faded=true]:opacity-40 data-[needs=true]:ring-2 data-[needs=true]:ring-selection data-[selected=true]:ring-2 data-[selected=true]:ring-foreground/40"
       >
         <ContextMenuTrigger

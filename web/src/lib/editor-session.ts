@@ -30,7 +30,7 @@ import { remainingPointers } from "./pointer-draft.ts";
 import type { FirstDraft } from "./pointer-handoff.ts";
 import { NO_RUN, type LiveRun } from "./run.ts";
 import { followTarget, rememberTarget } from "./selection-memory.ts";
-import * as story from "./story-machine.ts";
+import * as story from "./story-drafts.ts";
 import { NO_TARGET, type Target } from "./target.ts";
 
 type RestoredDraft = Pick<FirstDraft, "message" | "creative"> & {

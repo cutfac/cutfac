@@ -2,7 +2,7 @@ import { ArchiveIcon, FolderOpenIcon, PanelLeftIcon, PlugZapIcon, PlusIcon } fro
 import { useEffect, useEffectEvent, useState, useSyncExternalStore } from "react";
 
 import { MAIN_NAV } from "@/components/app-sidebar";
-import { CanvasCommandItem, inGroupOrder } from "@/components/editor/canvas-palette";
+import { CanvasCommandItem, inGroupOrder } from "@/components/editor/canvas-command-item";
 import { usePointerItems } from "@/components/item-pointer-provider";
 import { StatusDot } from "@/components/status-dot";
 import {

@@ -17,7 +17,12 @@ import { useMessages } from "../i18n/index.ts";
 import { modHeld } from "../lib/edit-commands.ts";
 import { pointerOf } from "../lib/item-pointer.ts";
 import { isBusy, needsYou, type ItemWork } from "../lib/work.ts";
+import { preloadItemView } from "./lazy-views.tsx";
 import { POSTER_TIME, Thumbnail } from "./Thumbnail.tsx";
+
+const preloadItem = () => {
+  void preloadItemView().catch(() => undefined);
+};
 
 /** The tile's video plays, muted, while the pointer rests on it, and goes back to its start after. */
 function playOnHover(tile: HTMLElement, playing: boolean) {
@@ -73,6 +78,8 @@ function Versions({ item, labels }: { item: ItemSummary; labels: readonly string
       <a
         href={href("item", item.id)}
         className={buttonVariants({ variant: "secondary", size: "xs", className: "relative z-10" })}
+        onPointerEnter={preloadItem}
+        onFocus={preloadItem}
       >
         {t.compare}
         <ArrowRightIcon data-icon="inline-end" />
@@ -114,7 +121,10 @@ export function Tile({
       {/* The tint reaches a little past the tile, so it sits on a wrapper that the link covers too. */}
       <div
         className="relative -m-2 min-w-0 rounded-3xl p-2 transition-colors hover:bg-muted/50 has-focus-visible:bg-muted/50 has-data-popup-open:bg-muted/50"
-        onPointerEnter={(event) => playOnHover(event.currentTarget, true)}
+        onPointerEnter={(event) => {
+          playOnHover(event.currentTarget, true);
+          preloadItem();
+        }}
         onPointerLeave={(event) => playOnHover(event.currentTarget, false)}
       >
         <ContextMenuTrigger
@@ -157,6 +167,7 @@ export function Tile({
                 data-card-link
                 draggable
                 onDragStart={(event) => drag(event, pointer)}
+                onFocus={preloadItem}
                 className="line-clamp-2 text-sm leading-snug font-medium break-keep outline-none after:absolute after:inset-0"
               >
                 {item.title}

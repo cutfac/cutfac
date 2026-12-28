@@ -9,7 +9,7 @@ import {
   MAX_PROMPT_CHARACTERS,
   restoredDraftKey,
   selectionDraftKey,
-} from "./story-machine.ts";
+} from "./story-drafts.ts";
 
 export const savedRequest = Schema.Struct({
   text: Schema.String,

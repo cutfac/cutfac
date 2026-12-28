@@ -24,7 +24,7 @@ import {
   type PointerDraft,
 } from "./pointer-draft.ts";
 import { SavedSelection, selected } from "./selection-memory.ts";
-import { MAX_PROMPT_CHARACTERS, restoredDraftKey } from "./story-machine.ts";
+import { MAX_PROMPT_CHARACTERS, restoredDraftKey } from "./story-drafts.ts";
 import type { Target } from "./target.ts";
 
 const seconds = Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0));
