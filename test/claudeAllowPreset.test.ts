@@ -152,16 +152,21 @@ it.live("inspection reports collisions and neither write direction overwrites th
   }),
 );
 
-it.live("settings symlinks are rejected on inspection and write", () =>
+it.live("settings symlinks preview at the logical path and explicit edits keep the link", () =>
   Effect.gen(function* () {
     const { fs, home, dir, file, inspect, set } = yield* fixture;
     yield* fs.makeDirectory(dir);
-    const target = `${home}/target`;
-    yield* fs.writeFileString(target, "{}");
+    const target = `${home}/target.json`;
+    yield* fs.writeFileString(target, '{"model":"opus"}\n');
     yield* fs.symlink(target, file);
-    expect((yield* Effect.flip(inspect())).message).toContain("symbolic links");
-    expect((yield* Effect.flip(set(true))).message).toContain("symbolic links");
-    expect(yield* fs.readFileString(target)).toBe("{}");
+
+    expect(yield* inspect()).toEqual({ path: file, rule: "mcp__cutfac-dev", enabled: false });
+    yield* set(true);
+    expect(yield* fs.readLink(file)).toBe(target);
+    const updated = yield* fs.readFileString(target);
+    expect(updated).toContain('"model":"opus"');
+    expect(updated).toContain('"mcp__cutfac-dev"');
+    expect((yield* inspect()).enabled).toBe(true);
   }),
 );
 

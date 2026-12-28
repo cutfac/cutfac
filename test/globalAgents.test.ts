@@ -8,7 +8,12 @@ import { TestConsole } from "effect/testing";
 import { connectCommand } from "../src/connect.ts";
 import { ConnectionReport } from "../src/core/agentConnections.ts";
 import { AppData } from "../src/core/appData.ts";
-import { CodexLockWait, withCodexLock, withLockPath } from "../src/core/codexLock.ts";
+import {
+  CodexLockWait,
+  codexLockPath,
+  withCodexLock,
+  withLockPath,
+} from "../src/core/codexLock.ts";
 import { connectionLockPath } from "../src/core/globalFiles.ts";
 import { testEffect } from "./effect.ts";
 
@@ -100,7 +105,7 @@ it.live(
       const other = `${home}/untouched`;
 
       yield* fs.writeFileString(other, "{}");
-      yield* fs.symlink(other, file);
+      yield* fs.link(other, file);
       expect((yield* cli("--agent", "claude", "--off")).ok).toBe(false);
       yield* fs.remove(file);
       yield* fs.writeFileString(file, "invalid-private-content");
@@ -149,24 +154,98 @@ it.live(
     }),
 );
 
-it.live("a busy Codex config leaves the connection active but automatic refresh off", () =>
+for (const kind of ["regular", "file", "folder"] as const)
+  it.live(
+    `a busy Codex config (${kind}) leaves the connection active but automatic refresh off`,
+    () =>
+      Effect.gen(function* () {
+        const { fs, home, cli } = yield* fixture;
+        const config = `${home}/.codex/config.toml`;
+        const folder = `${home}/real-${kind}`;
+        const target = kind === "regular" ? config : `${folder}/config.toml`;
+        const link = kind === "file" ? config : `${home}/.codex`;
+
+        yield* fs.writeFileString(`${home}/codex`, "", { mode: 0o700 });
+
+        if (kind !== "regular") {
+          yield* fs.makeDirectory(folder);
+          yield* fs.writeFileString(target, "");
+
+          if (kind === "file") yield* fs.makeDirectory(`${home}/.codex`);
+          yield* fs.symlink(kind === "file" ? target : folder, link);
+        }
+
+        expect((yield* cli("--agent", "codex")).ok).toBe(true);
+
+        const blocked = yield* withCodexLock(
+          target,
+          cli("--agent", "codex", "--off").pipe(Effect.provideService(CodexLockWait, 0)),
+        );
+
+        expect(blocked.ok).toBe(false);
+        expect(blocked.results.find(({ agent }) => agent === "codex")).toMatchObject({
+          off: true,
+          connected: true,
+          error: expect.stringMatching(/Could not lock .*config\.toml/),
+        });
+
+        const removed = yield* cli("--agent", "codex", "--off");
+
+        expect(removed.ok).toBe(true);
+        expect(removed.results.find(({ agent }) => agent === "codex")).toMatchObject({
+          off: true,
+          connected: false,
+        });
+        expect(yield* fs.readFileString(target)).not.toContain("cutfac-dev");
+
+        if (kind !== "regular")
+          expect(yield* fs.readLink(link)).toBe(kind === "file" ? target : folder);
+      }),
+  );
+
+it.live("a Codex config symlink retargeted during lock acquisition refuses the edit", () =>
   Effect.gen(function* () {
     const { fs, home, cli } = yield* fixture;
+    const link = `${home}/.codex/config.toml`;
+    const a = `${home}/a.toml`;
+    const b = `${home}/b.toml`;
+    const aText = 'model = "a"\n';
+    const bText = 'model = "b"\n';
 
     yield* fs.writeFileString(`${home}/codex`, "", { mode: 0o700 });
-    expect((yield* cli("--agent", "codex")).ok).toBe(true);
+    yield* fs.makeDirectory(`${home}/.codex`);
+    yield* fs.writeFileString(a, aText);
+    yield* fs.writeFileString(b, bText);
+    yield* fs.symlink(a, link);
+    const lockA = yield* codexLockPath(a);
 
-    const blocked = yield* withCodexLock(
-      `${home}/.codex/config.toml`,
-      cli("--agent", "codex", "--off").pipe(Effect.provideService(CodexLockWait, 0)),
+    const swapping: FileSystem.FileSystem = {
+      ...fs,
+      makeDirectory: (path, options) =>
+        Effect.gen(function* () {
+          const made = yield* fs.makeDirectory(path, options);
+
+          if (path === lockA) {
+            yield* fs.remove(link);
+            yield* fs.symlink(b, link);
+          }
+
+          return made;
+        }),
+    };
+
+    const result = yield* cli("--agent", "codex").pipe(
+      Effect.provideService(FileSystem.FileSystem, swapping),
     );
 
-    expect(blocked.ok).toBe(false);
-    expect(blocked.results.find(({ agent }) => agent === "codex")).toMatchObject({
-      off: true,
-      connected: true,
-      error: expect.stringContaining("config.toml"),
-    });
+    const codex = result.results.find(({ agent }) => agent === "codex");
+
+    expect(result.ok).toBe(false);
+    expect(codex?.error).toMatch(/changed/i);
+    expect(codex?.error).toMatch(/try again/i);
+    expect(yield* fs.readLink(link)).toBe(b);
+    expect(yield* fs.readFileString(a)).toBe(aText);
+    expect(yield* fs.readFileString(b)).toBe(bText);
   }),
 );
 
@@ -270,6 +349,74 @@ it.live("connection mutations honor a lock in app data regardless of TMPDIR", ()
     expect(blocked.ok).toBe(false);
     expect(blocked.results[0]?.error).toContain("Could not lock agent settings");
     expect(yield* fs.exists(file)).toBe(false);
+  }),
+);
+
+it.live("a symlinked preferences file is rejected without writing", () =>
+  Effect.gen(function* () {
+    const { fs, home, data, cli } = yield* fixture;
+    const target = `${home}/preferences.json`;
+    const link = `${data}/agent-connections.json`;
+    const original = '{"off":[],"dismissed":false}';
+
+    yield* fs.makeDirectory(data);
+    yield* fs.writeFileString(target, original);
+    yield* fs.symlink(target, link);
+    const status = yield* cli("--status");
+    const result = yield* cli("--dismiss");
+
+    expect(status.ok).toBe(false);
+    expect(status.results[0]?.error).toContain("symbolic link");
+    expect(result).toMatchObject({ ok: false, dismissed: false });
+    expect(result.results[0]?.error).toContain("symbolic link");
+    expect(yield* fs.readLink(link)).toBe(target);
+    expect(yield* fs.readFileString(target)).toBe(original);
+  }),
+);
+
+it.live("a symlinked connection lock is rejected", () =>
+  Effect.gen(function* () {
+    const { fs, home, data, cli } = yield* fixture;
+    const target = `${home}/lock-target`;
+    const link = `${data}/agent-connections.lock`;
+
+    yield* fs.makeDirectory(data);
+    yield* fs.makeDirectory(target);
+    yield* fs.symlink(target, link);
+    const result = yield* cli("--agent", "claude");
+
+    expect(result.ok).toBe(false);
+    expect(result.results[0]?.error).toContain("symbolic link");
+    expect(yield* fs.readLink(link)).toBe(target);
+    expect(yield* fs.readDirectory(target)).toEqual([]);
+  }),
+);
+
+it.live("a linked app-data directory is rejected for preferences reads and mutations", () =>
+  Effect.gen(function* () {
+    const { fs, home, data, cli } = yield* fixture;
+    const real = `${home}/real-app`;
+    const preferences = `${real}/agent-connections.json`;
+    const original = '{"off":[],"dismissed":false}';
+
+    yield* fs.makeDirectory(real);
+    yield* fs.writeFileString(preferences, original);
+    yield* fs.symlink(real, data);
+    const realLock = `${real}/agent-connections.lock`;
+    const status = yield* cli("--status");
+
+    const dismissed = yield* withLockPath(
+      realLock,
+      realLock,
+      cli("--dismiss").pipe(Effect.provideService(CodexLockWait, 0)),
+    );
+
+    expect([status.ok, dismissed.ok]).toEqual([false, false]);
+    expect(status.results[0]?.error).toContain("symbolic link");
+    expect(dismissed.results[0]?.error).toContain("symbolic link");
+    expect(dismissed.results[0]?.error).not.toContain("Could not lock");
+    expect(yield* fs.readFileString(preferences)).toBe(original);
+    expect(yield* fs.exists(`${real}/agent-connections.lock`)).toBe(false);
   }),
 );
 

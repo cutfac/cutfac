@@ -42,6 +42,14 @@ and onboarding never touch agent permission files, allow rules, approval or sand
 or trust markers. Project- and local-scope registrations stay untouched; board-launched runs keep
 their own `--run` ownership and consent rules.
 
+Agent configs and their parent directories may be symbolic links, including a dotfiles checkout
+outside the home directory. Optional Claude settings are included. Existing targets must be
+current-user-owned regular UTF-8 files up to 4 MiB with a single hard link. Dangling or cyclic
+links are refused; a missing ordinary file in a linked existing directory may be created. Cutfac
+refuses the edit if a link is retargeted or the original file changes before publication. Otherwise
+it replaces the resolved file atomically, preserving its mode and the link. Codex aliases share a
+lock keyed to the physical directory. Cutfac preferences and connection locks still reject links.
+
 Explicit-off choices, onboarding results, and notice dismissal live in per-ownership app data
 shared by CLI and app, with connection mutations serialized across processes. Explicit off always
 overrides refresh. Turning off records off first, then removes a verified owned entry; failed
@@ -305,8 +313,8 @@ switching workspaces, revoking approval or turning external access off clears pr
   locking, results, and transport-free protocol schemas. It uses
   injected home, app-data, filesystem, clock, and launch details and has no Electron, MCP, HTTP,
   socket, or UI code. Connection management touches only fixed user-scope config paths and app
-  data under those injected roots. Local import reads a caller-specified source but always writes
-  through `Workspace`.
+  data under those injected roots; a linked config's target may resolve outside them. Local import
+  reads a caller-specified source but always writes through `Workspace`.
 - **CLI:** parses `connect` flags, calls the core engine, prints human or JSON results, and sets
   exit status; it contains no config-format or ownership logic.
 - **Electron main, Bun sidecar, preload:** app lifecycle, userData, passive detection,
