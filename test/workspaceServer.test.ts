@@ -36,7 +36,7 @@ const serverFor = (dir: string, fake: string, devPort: Option.Option<number> = O
             devPort,
           }),
         ),
-        Layer.succeed(ServerEnv, {}),
+        ServerEnv.fromEnv({}),
       ),
     ),
   );

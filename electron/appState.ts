@@ -24,6 +24,7 @@ export class AppState extends Context.Service<
   AppState,
   {
     readonly quitting: Ref.Ref<boolean>;
+    readonly discardingWindow: Ref.Ref<boolean>;
     readonly window: Ref.Ref<Option.Option<BrowserWindow>>;
     readonly workspace: Ref.Ref<Option.Option<string>>;
     readonly origin: Ref.Ref<string>;
@@ -42,6 +43,7 @@ export class AppState extends Context.Service<
 >()("cutfac/desktop/AppState") {
   static readonly make = Effect.all({
     quitting: Ref.make(false),
+    discardingWindow: Ref.make(false),
     window: Ref.make(Option.none<BrowserWindow>()),
     workspace: Ref.make(Option.none<string>()),
     origin: Ref.make(""),

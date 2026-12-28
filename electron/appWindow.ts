@@ -1,7 +1,7 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { Effect, Option, Ref, Schema } from "effect";
+import { Effect, Option, Ref, Schema, Semaphore } from "effect";
 import { app, type BrowserWindow } from "electron";
 
 import { describeError } from "../src/core/errors.ts";
@@ -15,8 +15,17 @@ import { showStartFailure } from "./dialogs.ts";
 import { APP_COMMAND_CHANNEL, EDIT_COMMAND_CHANNEL, LICENSE_KEY_REQUEST_CHANNEL } from "./ipc.ts";
 import { License } from "./license.ts";
 import { MESSAGES } from "./messages.ts";
+import { coordinateOpen, type OpenFlow } from "./openFlow.ts";
+import type { PortTaken } from "./ports.ts";
 import { appState, boardWindow, devLaunch, forkInMain, readNow } from "./runtime.ts";
-import { loadPage, loadWindowPlace, saveWorkspace } from "./settings.ts";
+import {
+  loadPage,
+  loadWindowPlace,
+  saveWorkspace,
+  Settings,
+  type SettingsNotSaved,
+} from "./settings.ts";
+import type { SidecarFailed } from "./sidecar.ts";
 import { WorkspaceServer } from "./workspaceServer.ts";
 
 export const devUrl = Option.map(devLaunch, ({ url }) => url);
@@ -43,30 +52,49 @@ const guardWindow = Ref.makeUnsafe<(window: BrowserWindow) => void>(() => undefi
 export const setWindowGuard = (guard: (window: BrowserWindow) => void) =>
   Effect.runSync(Ref.set(guardWindow, guard));
 
-const windowNow = Effect.gen(function* () {
-  const shown = yield* Ref.get(appState.window);
+const windowLock = Semaphore.makeUnsafe(1);
 
-  if (Option.isSome(shown)) return shown.value;
+const currentWindow = Effect.map(
+  Ref.get(appState.window),
+  Option.filter((window) => !window.isDestroyed()),
+);
 
-  const created = createBoardWindow(yield* loadWindowPlace, {
+const prepareBoardWindow: Effect.Effect<BrowserWindow, never, Settings> = Effect.gen(function* () {
+  return createBoardWindow(yield* loadWindowPlace, {
     preload: preloadPath,
     boardArguments: devTools?.boardArguments,
     inactive,
     guard: readNow(guardWindow),
   });
-
-  yield* Ref.set(appState.window, Option.some(created));
-
-  return created;
 });
 
-const show = Effect.fn("main.show")(function* (url: string, title: string) {
+const discardWindow = (window: BrowserWindow) =>
+  Effect.acquireUseRelease(
+    Ref.set(appState.discardingWindow, true),
+    () =>
+      Effect.gen(function* () {
+        if (Option.contains(yield* Ref.get(appState.window), window)) {
+          yield* Ref.set(appState.window, Option.none());
+        }
+
+        if (!window.isDestroyed()) yield* Effect.sync(() => window.destroy());
+      }),
+    () => Ref.set(appState.discardingWindow, false),
+  );
+
+const showIn = Effect.fn("main.showIn")(function* (
+  prepared: BrowserWindow,
+  url: string,
+  title: string,
+) {
+  const window = prepared.isDestroyed() ? yield* prepareBoardWindow : prepared;
+
   yield* Ref.set(
     appState.origin,
     Option.getOrElse(originOf(url), () => ""),
   );
 
-  const window = yield* windowNow;
+  yield* Ref.set(appState.window, Option.some(window));
 
   window.setTitle(title);
 
@@ -83,41 +111,78 @@ const show = Effect.fn("main.show")(function* (url: string, title: string) {
     ),
   );
 
-  window.webContents.navigationHistory.clear();
+  if (!window.isDestroyed()) window.webContents.navigationHistory.clear();
 });
 
-export const open = Effect.fn("main.open")(function* (
-  workspace: string,
-  entry: "setup" | "editor" = "setup",
-) {
-  const served = yield* Effect.flatMap(WorkspaceServer, (server) => server.serve(workspace));
+const show = Effect.fn("main.show")(function* (url: string, title: string) {
+  const current = yield* currentWindow;
+  yield* showIn(Option.isSome(current) ? current.value : yield* prepareBoardWindow, url, title);
+});
 
-  if (Option.isNone(served)) return false;
+export const open = Effect.fn("main.open")(
+  function* (workspace: string, entry: "setup" | "editor" = "setup") {
+    const page = Effect.map(
+      loadPage(workspace),
+      Option.getOrElse(() => ""),
+    );
 
-  yield* Ref.set(appState.workspace, Option.some(workspace));
-  yield* closeNotifications();
-  yield* saveWorkspace(workspace, entry);
+    type OpenError = BoardNotShown | SidecarFailed | PortTaken | SettingsNotSaved;
 
-  const page =
-    entry === "editor" ? "#/new/skip" : Option.getOrElse(yield* loadPage(workspace), () => "");
+    const server = yield* WorkspaceServer;
+    const settings = yield* Effect.context<Settings>();
 
-  const origin = Option.getOrElse(devUrl, () => served.value.url);
+    const provided = <A, E>(effect: Effect.Effect<A, E, Settings>) =>
+      Effect.provideContext(effect, settings);
 
-  yield* show(
-    boardPage(origin, page, app.getVersion(), served.value.playbackId),
-    path.basename(workspace),
-  );
+    type Served = Option.Option.Value<Effect.Success<typeof server.active>>;
 
-  return true;
-}, changingWorkspace);
+    const flow: OpenFlow<BrowserWindow, Served, OpenError> = {
+      currentWindow,
+      active: server.active,
+      serve: server.serve(workspace),
+      page: entry === "editor" ? Effect.succeed("#/new/skip") : provided(page),
+      prepareWindow: provided(prepareBoardWindow),
+      discardWindow,
+      stopServer: server.stop,
+      save: provided(
+        Effect.all([closeNotifications(), saveWorkspace(workspace, entry)], {
+          concurrency: 2,
+          discard: true,
+        }),
+      ),
+      show: (window, active, hash) =>
+        provided(
+          Effect.gen(function* () {
+            yield* Ref.set(appState.workspace, Option.some(workspace));
+
+            const origin = Option.getOrElse(devUrl, () => active.url);
+
+            yield* showIn(
+              window,
+              boardPage(origin, hash, app.getVersion(), active.playbackId),
+              path.basename(workspace),
+            );
+          }),
+        ),
+    };
+
+    return yield* coordinateOpen(flow);
+  },
+  changingWorkspace,
+  windowLock.withPermits(1),
+);
 
 /** Closes the workspace, if one is open, and shows the first launch on `step`. */
-export const showOnboarding = Effect.fn("main.showOnboarding")(function* (step: OnboardingStep) {
-  yield* Effect.flatMap(WorkspaceServer, (server) => server.stop);
-  yield* Ref.set(appState.workspace, Option.none());
-  yield* closeNotifications();
-  yield* show(boardPage(boardUrl, onboardingPage(step), app.getVersion()), "Cutfac");
-}, changingWorkspace);
+export const showOnboarding = Effect.fn("main.showOnboarding")(
+  function* (step: OnboardingStep) {
+    yield* Effect.flatMap(WorkspaceServer, (server) => server.stop);
+    yield* Ref.set(appState.workspace, Option.none());
+    yield* closeNotifications();
+    yield* show(boardPage(boardUrl, onboardingPage(step), app.getVersion()), "Cutfac");
+  },
+  changingWorkspace,
+  windowLock.withPermits(1),
+);
 
 export const activate = (workspace: string) =>
   open(workspace).pipe(

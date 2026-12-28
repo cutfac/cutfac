@@ -42,7 +42,7 @@ const fixesFor = (
             devPort: Option.none(),
           }),
         ),
-        Layer.succeed(ServerEnv, {
+        ServerEnv.fromEnv({
           PATH: "/bin:/usr/bin",
           FAKE_AGENTS: checkOutput,
         }),

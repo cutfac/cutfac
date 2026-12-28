@@ -21,7 +21,7 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { AgentSetupJson, type AgentSetup } from "../src/core/agentReadiness.ts";
 import type { AgentName } from "../src/core/schema.ts";
 import type { AgentFix } from "../web/src/desktop.ts";
-import { Install, runCli, ServerEnv, type SidecarFailed } from "./sidecar.ts";
+import { Install, readServerEnvNow, runCli, ServerEnv, type SidecarFailed } from "./sidecar.ts";
 
 /** A sign-in waits on the user's browser; one left that long is given up on. */
 const FIX_TIMEOUT = "10 minutes";
@@ -113,7 +113,7 @@ const make = Effect.gen(function* () {
         const handle = yield* spawner.spawn(
           ChildProcess.make("/bin/sh", ["-c", command], {
             cwd: homePath,
-            env: yield* ServerEnv,
+            env: yield* readServerEnvNow,
             extendEnv: false,
             stdin: "ignore",
             detached: true,

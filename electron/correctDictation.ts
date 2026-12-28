@@ -3,7 +3,7 @@ import { Effect, Option, Schema } from "effect";
 import { run, whichIn } from "../src/core/process.ts";
 import { AgentName, agentBinary, isAcpAgent } from "../src/core/schema.ts";
 import { loadAutoCorrect } from "./settings.ts";
-import { ServerEnv } from "./sidecar.ts";
+import { readServerEnvNow } from "./sidecar.ts";
 
 export const Correction = Schema.Struct({
   agent: AgentName,
@@ -114,7 +114,7 @@ export const correctDictation = Effect.fn("dictation.correct")(
   function* ({ agent, text }: typeof Correction.Type) {
     if (isAcpAgent(agent) || !(yield* loadAutoCorrect)) return Option.none<string>();
 
-    const env = yield* ServerEnv;
+    const env = yield* readServerEnvNow;
     const bin = yield* whichIn(agentBinary(agent), env["PATH"] ?? "");
 
     if (Option.isNone(bin)) return Option.none<string>();

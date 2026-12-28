@@ -3,12 +3,19 @@ import path from "node:path";
 
 // @effect-diagnostics strictEffectProvide:off
 import { BunServices } from "@effect/platform-bun";
-import { Deferred, Effect, Fiber, FileSystem, Layer, Option, Schema } from "effect";
-import { FetchHttpClient } from "effect/http";
+import { Context, Deferred, Effect, Fiber, FileSystem, Layer, Option, Ref, Schema } from "effect";
+import { FetchHttpClient, HttpClient } from "effect/http";
+import { ChildProcessSpawner } from "effect/process";
 import { TestClock, TestConsole } from "effect/testing";
 
 import { bindPort } from "../electron/ports.ts";
-import { runCli, startSidecar, type SidecarOptions } from "../electron/sidecar.ts";
+import {
+  Install,
+  runCli,
+  ServerEnv,
+  startSidecar,
+  type SidecarOptions,
+} from "../electron/sidecar.ts";
 import { testEffect } from "./effect.ts";
 import { answers, fakeSidecar, printed } from "./fakeSidecar.ts";
 import { holdPort } from "./support.ts";
@@ -31,6 +38,86 @@ const on = (workspace: string, more: Partial<SidecarOptions> = {}): SidecarOptio
 });
 
 describe("starting the local server", () => {
+  it.effect("builds the server environment without waiting for the login shell", () =>
+    Effect.gen(function* () {
+      const install = Install.of({
+        packaged: true,
+        appPath: "/app",
+        resourcesPath: "/app",
+        logsPath: "/app/logs",
+        homePath: "/home",
+        launchEnv: {},
+        devPort: Option.none(),
+      });
+
+      const context = yield* Layer.build(
+        ServerEnv.layer.pipe(
+          Layer.provide(Layer.succeed(Install, install)),
+          Layer.provide(
+            Layer.succeed(
+              ChildProcessSpawner.ChildProcessSpawner,
+              ChildProcessSpawner.make(() => Effect.never),
+            ),
+          ),
+        ),
+      );
+
+      const reading = yield* Effect.forkScoped(Context.get(context, ServerEnv).read);
+
+      yield* Effect.yieldNow;
+
+      expect(reading.pollUnsafe()).toBeUndefined();
+    }),
+  );
+
+  it.effect("wakes as soon as the server prints its address instead of sleeping out the poll", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const { fake, folder, asApp } = yield* fakeSidecar;
+      const workspace = yield* folder("workspace", ["cutfac.yaml"]);
+
+      yield* fs.writeFileString(
+        fake,
+        [
+          `#!${process.execPath}`,
+          "const [command, ...args] = process.argv.slice(2);",
+          "const flag = (name) => args[args.indexOf(name) + 1];",
+          "if (command === 'serve') {",
+          "  let ready = false;",
+          "  Bun.serve({ hostname: flag('--host'), port: Number(flag('--port')), fetch() {",
+          "    if (ready) return new Response('ok');",
+          "    ready = true;",
+          '    console.log("  web        http://127.0.0.1:" + flag("--port"));',
+          "    return new Response(null, { status: 503 });",
+          "  }});",
+          "  console.log('listening');",
+          "}",
+        ].join("\n"),
+      );
+      yield* fs.chmod(fake, 0o755);
+
+      const statuses = yield* Ref.make<ReadonlyArray<number>>([]);
+
+      const client = HttpClient.transform(yield* HttpClient.HttpClient, (request) =>
+        printed(TestConsole.logLines, "listening").pipe(
+          Effect.andThen(request),
+          Effect.tap(({ status }) => Ref.update(statuses, (all) => [...all, status])),
+        ),
+      );
+
+      const server = yield* Effect.acquireRelease(
+        startSidecar(on(workspace)).pipe(
+          asApp(),
+          Effect.provideService(HttpClient.HttpClient, client),
+        ),
+        (started) => started.stop,
+      );
+
+      expect(server.url).toBe(`http://127.0.0.1:${server.port}/`);
+      expect(yield* Ref.get(statuses)).toEqual([503, 200]);
+    }),
+  );
+
   it.live("sets a new folder up before serving it, and leaves a workspace by either name", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -72,14 +159,15 @@ describe("starting the local server", () => {
     }),
   );
 
-  it.live("fails on a fixed port another program holds, instead of taking another", () =>
+  it.live("fails on a busy fixed port before initializing a new folder", () =>
     Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
       const { folder, asApp } = yield* fakeSidecar;
       const held = yield* bindPort(0);
 
       yield* holdPort(held);
 
-      const workspace = yield* folder("workspace", ["cutfac.yaml"]);
+      const workspace = yield* folder("new");
 
       const error = yield* startSidecar(on(workspace, { port: { fixed: held } })).pipe(
         asApp(),
@@ -87,6 +175,7 @@ describe("starting the local server", () => {
       );
 
       expect(error._tag).toBe("PortTaken");
+      expect(yield* fs.exists(path.join(workspace, "init-ran"))).toBe(false);
     }),
   );
 

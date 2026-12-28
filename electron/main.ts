@@ -96,7 +96,7 @@ function start(): void {
 
   // A quit under way ends the app itself, even when an update's installer closes the windows.
   app.on("window-all-closed", () => {
-    if (!readNow(appState.quitting)) app.quit();
+    if (!readNow(appState.quitting) && !readNow(appState.discardingWindow)) app.quit();
   });
 
   // Electron counts hidden renderers too. Let the board's closed handlers run before checking
@@ -105,6 +105,9 @@ function start(): void {
     yield* Effect.yieldNow;
 
     if (yield* Ref.get(appState.quitting)) return;
+
+    if (yield* Ref.get(appState.discardingWindow)) return;
+
     const remaining = BrowserWindow.getAllWindows();
 
     if (remaining.length > 0 && remaining.every(isGpuWindow)) app.quit();
@@ -113,7 +116,9 @@ function start(): void {
   app.on("browser-window-created", (_event, window) => {
     if (window.webContents.session !== session.defaultSession) return;
     window.once("closed", () => {
-      if (!readNow(appState.quitting)) forkInMain(quitIfOnlyRenderer);
+      if (!readNow(appState.quitting) && !readNow(appState.discardingWindow)) {
+        forkInMain(quitIfOnlyRenderer);
+      }
     });
   });
 
@@ -272,19 +277,22 @@ const boot = Effect.fn("main.boot")(function* (setMenu: Effect.Effect<void, neve
   // The board is dark only; this keeps the title bar, menus and dialogs dark with it.
   nativeTheme.themeSource = "dark";
 
-  const locale = Option.getOrElse(yield* loadLocale, () =>
+  const [storedLocale, followUp, saved] = yield* Effect.all(
+    [loadLocale, loadFollowUp, loadWorkspace],
+    { concurrency: "unbounded" },
+  );
+
+  const locale = Option.getOrElse(storedLocale, () =>
     resolveLocale(undefined, app.getPreferredSystemLanguages()),
   );
 
   yield* Ref.set(appState.locale, locale);
-  yield* Ref.set(appState.followUp, yield* loadFollowUp);
+  yield* Ref.set(appState.followUp, followUp);
   yield* setMenu;
 
   // In dev, Vite serves the board instead.
   if (Option.isNone(devUrl)) serveBoard(boardDir());
   servePlayback();
-
-  const saved = yield* loadWorkspace;
 
   if (Option.isSome(saved)) {
     const [, opened] = yield* Effect.all([refreshConnections, activate(saved.value)], {

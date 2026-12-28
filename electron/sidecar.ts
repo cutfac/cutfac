@@ -33,13 +33,16 @@ const CLI_TIMEOUT = "30 seconds";
 
 const HEALTH_TIMEOUT_SECONDS = 20;
 
-const HEALTH_POLL = "150 millis";
-
 const PING_TIMEOUT = "1 second";
 
 const DRAIN_WAIT = "500 millis";
 
 const OUTPUT_TAIL_LINES = 40;
+
+const HEALTH_POLL_DELAYS_MS = [15, 25, 40, 65, 100, 150] as const;
+
+const healthPollDelayMs = (attempt: number): number =>
+  HEALTH_POLL_DELAYS_MS[Math.min(attempt, HEALTH_POLL_DELAYS_MS.length - 1)] ?? 150;
 
 export type Env = Readonly<Record<string, string | undefined>>;
 
@@ -59,13 +62,8 @@ export interface InstallInfo {
 
 export class Install extends Context.Service<Install, InstallInfo>()("cutfac/desktop/Install") {}
 
-/**
- * The packaged app gives the server its user's terminal environment and nothing from the
- * environment it was launched with, so another program can't open it with variables that make
- * the server, or the agents it runs, load their code under the app's permissions. From a checkout
- * the app was started from the developer's own terminal or editor, so that is kept and only the
- * PATH is widened.
- */
+/** The packaged app gives the server its user's terminal environment and nothing from the app's,
+ * so another program can't make the server or its agents load code under the app's permissions. */
 const readServerEnv = Effect.gen(function* () {
   const install = yield* Install;
   const home = install.launchEnv[DEV_ENV.home];
@@ -77,7 +75,6 @@ const readServerEnv = Effect.gen(function* () {
     };
   }
 
-  // The desktop app ships for macOS only; elsewhere there's no login shell to ask.
   if (process.platform === "win32") return install.launchEnv;
 
   const account = yield* readAccount;
@@ -100,9 +97,21 @@ const readServerEnv = Effect.gen(function* () {
   };
 });
 
-export class ServerEnv extends Context.Service<ServerEnv, Env>()("cutfac/desktop/ServerEnv") {
-  static readonly layer = Layer.effect(ServerEnv, readServerEnv);
+export class ServerEnv extends Context.Service<ServerEnv, { readonly read: Effect.Effect<Env> }>()(
+  "cutfac/desktop/ServerEnv",
+) {
+  static readonly layer = Layer.effect(
+    ServerEnv,
+    Effect.map(Effect.forkScoped(readServerEnv), (reading) =>
+      ServerEnv.of({ read: Fiber.join(reading) }),
+    ),
+  );
+
+  static readonly fromEnv = (env: Env) =>
+    Layer.succeed(ServerEnv, ServerEnv.of({ read: Effect.succeed(env) }));
 }
+
+export const readServerEnvNow = Effect.flatMap(ServerEnv, (service) => service.read);
 
 export const boardDirOf = (install: InstallInfo) =>
   install.packaged
@@ -135,7 +144,7 @@ const resolveLaunch = Effect.gen(function* () {
 
   if (override) return { command: override, args: [], webDir, watchFlags: [] } satisfies Launch;
 
-  const env = yield* ServerEnv;
+  const env = yield* readServerEnvNow;
 
   const bun = yield* whichIn("bun", env["PATH"] ?? "");
 
@@ -161,6 +170,7 @@ interface Running {
   readonly handle: ChildProcessSpawner.ChildProcessHandle;
   readonly tail: Ref.Ref<ReadonlyArray<string>>;
   readonly output: Fiber.Fiber<void>;
+  readonly wake: Queue.Queue<void>;
 }
 
 const forward = (
@@ -168,14 +178,18 @@ const forward = (
   print: (line: string) => Effect.Effect<void>,
   keep: (line: string) => Effect.Effect<void> = () => Effect.void,
   onReady?: Effect.Effect<void>,
+  onLine?: (line: string) => Effect.Effect<void>,
 ) =>
   stream.pipe(
     Stream.decodeText(),
     Stream.splitLines,
     Stream.runForEach((line) =>
-      onReady !== undefined && line === GPU_READY
-        ? onReady
-        : Effect.andThen(keep(line), print(`[sidecar] ${line}`)),
+      Effect.andThen(
+        onLine?.(line) ?? Effect.void,
+        onReady !== undefined && line === GPU_READY
+          ? onReady
+          : Effect.andThen(keep(line), print(`[sidecar] ${line}`)),
+      ),
     ),
   );
 
@@ -198,7 +212,8 @@ const spawn = Effect.fnUntraced(function* (
 ) {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const ready = yield* Queue.dropping<void>(1);
-  const options = childOptions(cwd, { ...(yield* ServerEnv), ...env });
+  const wake = yield* Queue.dropping<void>(1);
+  const options = childOptions(cwd, { ...(yield* readServerEnvNow), ...env });
 
   const command = ChildProcess.make(launch.command, [...launch.args, ...args], {
     ...options,
@@ -226,15 +241,20 @@ const spawn = Effect.fnUntraced(function* (
 
   const onReady = gpu === undefined ? undefined : Effect.asVoid(Queue.offer(ready, undefined));
 
+  const signalReady = (line: string) =>
+    line === GPU_READY || /^\s*web\s+https?:\/\//.test(line)
+      ? Effect.asVoid(Queue.offer(wake, undefined))
+      : Effect.void;
+
   const output = yield* Effect.all(
     [
-      forward(handle.stdout, Console.log, keep, onReady),
+      forward(handle.stdout, Console.log, keep, onReady, signalReady),
       forward(handle.stderr, Console.error, keep),
     ],
     { concurrency: 2, discard: true },
   ).pipe(Effect.ignore, Effect.forkDetach);
 
-  return { handle, tail, output } satisfies Running;
+  return { handle, tail, output, wake } satisfies Running;
 });
 
 const stillRunning = (handle: ChildProcessSpawner.ChildProcessHandle) =>
@@ -273,10 +293,17 @@ const answers = (url: string) =>
 
 const untilHealthy = (url: string, server: Running) => {
   const poll = Effect.gen(function* () {
+    const attempt = yield* Ref.make(0);
+    const ended = Effect.asVoid(Effect.exit(server.handle.exitCode));
+
     while (yield* stillRunning(server.handle)) {
       if (yield* answers(url)) return;
 
-      yield* Effect.sleep(HEALTH_POLL);
+      const count = yield* Ref.getAndUpdate(attempt, (n) => n + 1);
+      const wait = Effect.sleep(Duration.millis(healthPollDelayMs(count)));
+      const woke = Effect.raceFirst(Effect.asVoid(Queue.take(server.wake)), ended);
+
+      yield* Effect.raceFirst(wait, woke);
     }
 
     return yield* new SidecarFailed({ message: yield* describeEnd(server, "The local server") });
@@ -348,13 +375,17 @@ export interface Sidecar {
 }
 
 const serve = Effect.fnUntraced(function* (options: SidecarOptions, scope: Scope.Closeable) {
-  const choice = options.port;
-  const port = yield* "fixed" in choice ? bindPort(choice.fixed) : freePort(choice.last);
-  const launch = yield* resolveLaunch;
+  const [launch, root] = yield* Effect.all(
+    [resolveLaunch, isWorkspaceRoot(options.workspace), Effect.asVoid(readServerEnvNow)],
+    { concurrency: "unbounded" },
+  );
 
-  if (!(yield* isWorkspaceRoot(options.workspace))) {
-    yield* setUp(launch, options.workspace, options.agent, options.env);
-  }
+  const choice = options.port;
+  const setup = root ? Effect.void : setUp(launch, options.workspace, options.agent, options.env);
+
+  const port = yield* "fixed" in choice
+    ? Effect.tap(bindPort(choice.fixed), () => setup)
+    : Effect.andThen(setup, freePort(choice.last));
 
   const install = yield* Install;
   const native = install.packaged || !install.launchEnv["CUTFAC_SIDECAR"];
@@ -429,7 +460,7 @@ export const runCli = Effect.fn("sidecar.runCli")(function* (
   const command = ChildProcess.make(
     launch.command,
     [...launch.args, ...args],
-    childOptions(install.homePath, yield* ServerEnv),
+    childOptions(install.homePath, yield* readServerEnvNow),
   );
 
   return yield* Effect.scoped(

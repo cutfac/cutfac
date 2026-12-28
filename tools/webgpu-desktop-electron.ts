@@ -68,7 +68,7 @@ const services = Layer.mergeAll(
   NetHttpClient,
   Settings.layer({ dir: profile, defaultLibrary: workspace }),
   Workspace.layer(workspace),
-  Layer.succeed(ServerEnv, env),
+  ServerEnv.fromEnv(env),
   Layer.succeed(Install, {
     packaged: Option.isNone(dev),
     appPath: base,

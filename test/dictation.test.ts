@@ -87,7 +87,7 @@ describe("proofreading a transcript", () => {
         const services = () =>
           Layer.merge(
             Settings.layer({ dir, defaultLibrary: dir }),
-            Layer.succeed(ServerEnv, { HOME: dir, USER: "tester", PATH: dir }),
+            ServerEnv.fromEnv({ HOME: dir, USER: "tester", PATH: dir }),
           );
 
         const correct = () => correctDictation(request).pipe(Effect.provide(services()));

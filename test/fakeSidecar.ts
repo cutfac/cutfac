@@ -75,7 +75,10 @@ export const fakeSidecar = Effect.gen(function* () {
           launchEnv: { CUTFAC_SIDECAR: fake },
           devPort: Option.none(),
         }),
-        Effect.provideService(ServerEnv, { FAKE_SIDECAR: mode, SERVER_ONLY: "kept" }),
+        Effect.provideService(
+          ServerEnv,
+          ServerEnv.of({ read: Effect.succeed({ FAKE_SIDECAR: mode, SERVER_ONLY: "kept" }) }),
+        ),
       );
 
   const start = (options: SidecarOptions, mode = "") =>
