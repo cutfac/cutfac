@@ -4,6 +4,9 @@ import { HttpClient, HttpClientRequest } from "effect/http";
 import { APP_VERSION } from "./build.ts";
 import { FetchFailed, InvalidRequest } from "./errors.ts";
 import { recentLogs } from "./feedbackLogs.ts";
+import { MAX_TEAM_FEEDBACK_CHARS } from "./teamFeedbackSchema.ts";
+
+export { MAX_TEAM_FEEDBACK_CHARS } from "./teamFeedbackSchema.ts";
 
 /**
  * Feedback for the people who make Cutfac, as opposed to the feedback a person leaves on an item
@@ -16,9 +19,6 @@ const FeedbackUrl = Config.String("CUTFAC_FEEDBACK_URL");
 
 /** The site gives up on its mail provider well before this, so a longer wait means it is down. */
 const SEND_TIMEOUT = "20 seconds";
-
-/** The site turns away longer messages, so they are stopped here with a clearer error. */
-export const MAX_TEAM_FEEDBACK_CHARS = 5000;
 
 /** Which way in the feedback came. */
 export type TeamFeedbackSource = "board" | "slash" | "agent" | "failure";

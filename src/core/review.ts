@@ -4,9 +4,18 @@ import { InvalidRequest, NotFound } from "./errors.ts";
 import { fileKey } from "./fileName.ts";
 import { getItem } from "./items.ts";
 import { aspectOf, ffmpeg, probe, sceneCuts } from "./media.ts";
-import { ReviewDoc, type ReviewShot, type SafeZone } from "./reviewSchema.ts";
+import {
+  DEFAULT_FRAMES,
+  MAX_FRAMES,
+  MAX_STRIPS,
+  ReviewDoc,
+  type ReviewShot,
+  type SafeZone,
+} from "./reviewSchema.ts";
 import { nowIso } from "./time.ts";
 import { Workspace } from "./workspace.ts";
+
+export { DEFAULT_FRAMES, MAX_FRAMES, MAX_STRIPS } from "./reviewSchema.ts";
 
 const reserved = new Set(["style-frames", "film-row", "ranges", "media"]);
 
@@ -22,15 +31,6 @@ function reviewFolder(file: string, range: boolean) {
 
   return name === "" || reserved.has(name) ? `review/media/${fileKey(file)}` : `review/${stem}`;
 }
-
-/** Frames on the sheet when the caller names no times. */
-export const DEFAULT_FRAMES = 12;
-
-/** Past this many frames the tiles get too small to read. */
-export const MAX_FRAMES = 24;
-
-/** Strips per review; the rest of the cuts are left out with a note. */
-export const MAX_STRIPS = 8;
 
 export const SHEET_FILE = "sheet.jpg";
 

@@ -105,7 +105,10 @@ export const Visual = Schema.Union([
     fit: Schema.optionalKey(Schema.Literals(["stretch", "cover", "contain"])),
   }),
   Scene3D,
-]);
+]).annotate({
+  identifier: "Visual",
+  message: "Expected a layer whose kind is text, box, image or scene3d",
+});
 
 export type Visual = typeof Visual.Type;
 
@@ -159,65 +162,67 @@ export const Scene = Schema.Struct({
   fadeInOffset: Schema.optionalKey(count),
   fadeOutOffset: Schema.optionalKey(count),
   layers: Schema.Array(Visual).check(Schema.isMaxLength(48)),
-}).check(
-  Schema.makeFilter((scene) => {
-    const ids = new Set<string>();
+})
+  .check(
+    Schema.makeFilter((scene) => {
+      const ids = new Set<string>();
 
-    const start = scene.fadeIn ?? 0;
-    const fadeOut = scene.fadeOut ?? 0;
-    const left = scene.fadeInOffset ?? 0;
-    const right = scene.fadeOutOffset ?? 0;
+      const start = scene.fadeIn ?? 0;
+      const fadeOut = scene.fadeOut ?? 0;
+      const left = scene.fadeInOffset ?? 0;
+      const right = scene.fadeOutOffset ?? 0;
 
-    if ((left > 0 && left >= start) || (right > 0 && right >= fadeOut))
-      return "Invalid fade offset";
+      if ((left > 0 && left >= start) || (right > 0 && right >= fadeOut))
+        return "Invalid fade offset";
 
-    if (scene.clip === undefined && (left > 0 || right > 0))
-      return "Only a clipped shot can resume a fade";
+      if (scene.clip === undefined && (left > 0 || right > 0))
+        return "Only a clipped shot can resume a fade";
 
-    if (scene.clip === undefined && start + fadeOut >= scene.frames)
-      return "Leave at least one frame between fades";
+      if (scene.clip === undefined && start + fadeOut >= scene.frames)
+        return "Leave at least one frame between fades";
 
-    for (const layer of scene.layers) {
-      if (ids.has(layer.id)) return `Duplicate layer ${layer.id}`;
-      ids.add(layer.id);
-      const end = layer.until ?? scene.frames;
+      for (const layer of scene.layers) {
+        if (ids.has(layer.id)) return `Duplicate layer ${layer.id}`;
+        ids.add(layer.id);
+        const end = layer.until ?? scene.frames;
 
-      if (
-        layer.motion !== undefined &&
-        (layer.motion.from > (layer.from ?? 0) ||
-          layer.motion.until < end ||
-          (scene.clip === undefined &&
-            (layer.motion.from < 0 || layer.motion.until > scene.frames)))
-      )
-        return `Motion must include ${layer.id} and stay inside its scene`;
+        if (
+          layer.motion !== undefined &&
+          (layer.motion.from > (layer.from ?? 0) ||
+            layer.motion.until < end ||
+            (scene.clip === undefined &&
+              (layer.motion.from < 0 || layer.motion.until > scene.frames)))
+        )
+          return `Motion must include ${layer.id} and stay inside its scene`;
 
-      if ((layer.from ?? 0) >= end || end > scene.frames)
-        return `Layer ${layer.id} must have a non-empty range inside the scene`;
-    }
+        if ((layer.from ?? 0) >= end || end > scene.frames)
+          return `Layer ${layer.id} must have a non-empty range inside the scene`;
+      }
 
-    const visible3d = scene.layers.filter(
-      (layer): layer is Scene3D => layer.kind === "scene3d" && layer.opacity !== 0,
-    );
-
-    const starts = new Set<number>();
-
-    for (const layer of visible3d) starts.add(layer.from ?? 0);
-
-    for (const begin of starts) {
-      if (begin >= scene.frames) continue;
-
-      const active = visible3d.filter(
-        (layer) => (layer.from ?? 0) <= begin && begin < (layer.until ?? scene.frames),
+      const visible3d = scene.layers.filter(
+        (layer): layer is Scene3D => layer.kind === "scene3d" && layer.opacity !== 0,
       );
 
-      const capacity = scene3dCapacity(active);
+      const starts = new Set<number>();
 
-      if (capacity !== true) return capacity;
-    }
+      for (const layer of visible3d) starts.add(layer.from ?? 0);
 
-    return true;
-  }),
-);
+      for (const begin of starts) {
+        if (begin >= scene.frames) continue;
+
+        const active = visible3d.filter(
+          (layer) => (layer.from ?? 0) <= begin && begin < (layer.until ?? scene.frames),
+        );
+
+        const capacity = scene3dCapacity(active);
+
+        if (capacity !== true) return capacity;
+      }
+
+      return true;
+    }),
+  )
+  .annotate({ identifier: "Scene" });
 
 export type Scene = typeof Scene.Type;
 

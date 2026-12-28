@@ -1,8 +1,9 @@
-import { Context, Effect, Layer, Option, Path, Schema } from "effect";
+import { Context, Effect, Layer, Option, Path } from "effect";
 
 import { AppData, appendAppRecord } from "./core/appData.ts";
 import { BUNDLED, COMPILED } from "./core/build.ts";
 import { envVar } from "./core/env.ts";
+import { FreeLimitReached } from "./core/errors.ts";
 import { type Item, type NewItemInput, createItem, getItem } from "./core/items.ts";
 import { run } from "./core/process.ts";
 import { sceneOwner } from "./core/scenes.ts";
@@ -268,10 +269,7 @@ const record = Effect.fnUntraced(function* (
   yield* copy.add([line]);
 });
 
-/** A new video refused because the desktop app's free version has made all of its videos. */
-export class FreeLimitReached extends Schema.TaggedError<FreeLimitReached>()("FreeLimitReached", {
-  message: Schema.String,
-}) {}
+export { FreeLimitReached };
 
 const PRICING_NOTE = `Share ${PRICING_URL} for current plans and prices.`;
 

@@ -11,9 +11,9 @@ import { extension, mediaKind } from "./media.ts";
 import { importMedia } from "./mediaImport.ts";
 import { addItemReferences, type ReferenceCheck } from "./references.ts";
 
-export const MAX_LOCAL_IMPORT_BYTES = 8 * 1024 ** 3;
+export { LocalImportTarget } from "./localImportSchema.ts";
 
-export const LocalImportTarget = Schema.Literals(["media", "references"]);
+export const MAX_LOCAL_IMPORT_BYTES = 8 * 1024 ** 3;
 
 export interface LocalImportOptions {
   readonly source: string;

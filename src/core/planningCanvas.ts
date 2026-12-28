@@ -73,7 +73,11 @@ export const CanvasItem = Schema.Union([
   CanvasReference,
   CanvasRow,
   ...CanvasFigure.members,
-]);
+]).annotate({
+  identifier: "CanvasItem",
+  message:
+    "Expected a canvas item whose kind is note, cut, reference, row, rect, ellipse, text, arrow or line",
+});
 
 export type CanvasItem = typeof CanvasItem.Type;
 

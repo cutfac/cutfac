@@ -2,6 +2,15 @@ import { Schema } from "effect";
 
 import { describe, withDefault } from "./schemaFields.ts";
 
+/** Frames on the sheet when the caller names no times. */
+export const DEFAULT_FRAMES = 12;
+
+/** Past this many frames the tiles get too small to read. */
+export const MAX_FRAMES = 24;
+
+/** Strips per review; the rest of the cuts are left out with a note. */
+export const MAX_STRIPS = 8;
+
 /** A frame or a strip of frames at `t` seconds; `file` is relative to the review folder. */
 export const ReviewShot = Schema.Struct({ t: Schema.Finite, file: Schema.String });
 

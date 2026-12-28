@@ -76,14 +76,30 @@ export const figureStyleFields = {
 
 const base = { ...placed, ...figureStyleFields };
 
-export const CanvasRect = Schema.Struct({
-  ...base,
-  kind: Schema.Literals(["rect", "ellipse"]),
+const box = {
   w: FigureExtent,
   h: FigureExtent,
   fill: Schema.optionalKey(FigureFill),
   text: FigureLabel,
+};
+
+export const CanvasBox = Schema.Struct({
+  ...base,
+  kind: Schema.Literal("rect"),
+  ...box,
 });
+
+export type CanvasBox = typeof CanvasBox.Type;
+
+export const CanvasEllipse = Schema.Struct({
+  ...base,
+  kind: Schema.Literal("ellipse"),
+  ...box,
+});
+
+export type CanvasEllipse = typeof CanvasEllipse.Type;
+
+export const CanvasRect = Schema.Union([CanvasBox, CanvasEllipse]);
 
 export type CanvasRect = typeof CanvasRect.Type;
 
@@ -118,7 +134,13 @@ export const CanvasLine = Schema.Struct({
 
 export type CanvasLine = typeof CanvasLine.Type;
 
-export const CanvasFigure = Schema.Union([CanvasRect, CanvasText, CanvasArrow, CanvasLine]);
+export const CanvasFigure = Schema.Union([
+  CanvasBox,
+  CanvasEllipse,
+  CanvasText,
+  CanvasArrow,
+  CanvasLine,
+]);
 
 export type CanvasFigure = typeof CanvasFigure.Type;
 

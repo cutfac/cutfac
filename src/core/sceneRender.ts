@@ -5,12 +5,12 @@ import type { Item } from "./items.ts";
 import type { RenderCommit } from "./renderCommit.ts";
 import { inspectScene, joinScenes } from "./sceneMedia.ts";
 import { originalDir, originalFile, publishScene, type Sequence } from "./scenes.ts";
+import { SCENE_HINT } from "./sceneSchema.ts";
 import { Workspace } from "./workspace.ts";
 
-export const SCENE_PREFIX = "CutfacScene ";
+export { SCENE_HINT } from "./sceneSchema.ts";
 
-export const SCENE_HINT =
-  "For independent shots, pass scenes (2–32 titles and durations in seconds) in playback order and output as the final MP4 name. In your renderer loop over JSON.parse(process.env.CUTFAC_SCENES), the remaining shots with index (1-based), title, start and duration in seconds, and absolute output. Write each shot as a standalone MP4 with matching H.264 and AAC settings. After closing each file print 'CutfacScene ' plus its index on a flushed stdout line. Cutfac makes each shot editable and joins them. Omit scenes for whole-video commands or individual clip edits.";
+export const SCENE_PREFIX = "CutfacScene ";
 
 export const sceneProgress = (plan: Sequence, index = plan.clips.length + 1) => ({
   batch: plan.batch,

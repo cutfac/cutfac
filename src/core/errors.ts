@@ -51,6 +51,11 @@ export class FetchFailed extends Schema.TaggedError<FetchFailed>()("FetchFailed"
   message: Schema.String,
 }) {}
 
+/** A new video refused because the desktop app's free version has made all its videos. */
+export class FreeLimitReached extends Schema.TaggedError<FreeLimitReached>()("FreeLimitReached", {
+  message: Schema.String,
+}) {}
+
 export type CutfacError =
   | WorkspaceError
   | NotFound
