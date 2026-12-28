@@ -4,15 +4,16 @@ import { messages } from "../i18n/index.ts";
 import { errorText } from "./notify.ts";
 import { createPromptCopy } from "./prompt-copy.ts";
 
-export function copyText(text: string, done: string) {
-  navigator.clipboard
-    .writeText(text)
+const writeText = async (text: string) => navigator.clipboard.writeText(text);
+
+export function copyText(text: string, done: string, failed?: string) {
+  writeText(text)
     .then(() => toast.success(done))
-    .catch((cause) => toast.error(messages().common.couldNotCopy(errorText(cause))));
+    .catch((cause) => toast.error(failed ?? messages().common.couldNotCopy(errorText(cause))));
 }
 
 const promptCopy = createPromptCopy({
-  writeText: (prompt) => navigator.clipboard.writeText(prompt),
+  writeText,
   success: (message) => toast.success(message),
   failure: (message) => toast.error(message),
   offerRetry: (message, action) => toast(message, { action }),

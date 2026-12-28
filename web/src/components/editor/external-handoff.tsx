@@ -1,5 +1,4 @@
 import { ClipboardCopyIcon, CopyIcon, XIcon } from "lucide-react";
-import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
 import { InputGroupButton } from "@/components/ui/input-group";
@@ -12,11 +11,7 @@ import { SelectionArea } from "../selection-area.tsx";
 export function copyHandoffPrompt(prompt: string) {
   const t = messages().composer.handoff;
 
-  try {
-    copyText(prompt, t.copied);
-  } catch {
-    toast.error(t.copyFailed);
-  }
+  copyText(prompt, t.copied, t.copyFailed);
 }
 
 export function ExternalHandoffButton({
