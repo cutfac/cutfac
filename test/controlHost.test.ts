@@ -96,10 +96,16 @@ const board = Effect.gen(function* () {
     isLoadingMainFrame: () => false,
   } as WebContents;
 
+  let minimized = true;
+
   // SAFETY: The host uses only these lifecycle checks, webContents and foreground methods.
   const window = {
     isDestroyed: () => false,
-    isMinimized: () => false,
+    isMinimized: () => minimized,
+    restore: () => {
+      minimized = false;
+      foreground.push("restore");
+    },
     webContents,
     show: () => {
       foreground.push("show");
@@ -137,8 +143,8 @@ const board = Effect.gen(function* () {
 
   const access = Context.get(context, ControlAccess);
 
-  const show = (id: string) =>
-    showControl({ root, id, time: 0 }, { agent: "claude", client: { name: "Claude Code" } }).pipe(
+  const show = (input: Omit<ControlShow, "root">) =>
+    showControl({ root, ...input }, { agent: "claude", client: { name: "Claude Code" } }).pipe(
       local,
     );
 
@@ -344,20 +350,35 @@ it.effect.each([
     }),
 );
 
-it.live("direct show refuses missing items and only foregrounds an acknowledged delivery", () =>
+it.live("item navigation only foregrounds after acknowledgement with explicit focus", () =>
   Effect.gen(function* () {
     const { root, show, state, deliveries, foreground, frame } = yield* board;
     yield* initWorkspace(root, { name: "Studio", paths: { items: "episodes" } });
-    yield* Effect.flip(show("missing"));
+    yield* Effect.flip(show({ id: "missing", focus: true }));
     expect(yield* Queue.size(deliveries)).toBe(0);
     expect(foreground).toEqual([]);
 
-    const pending = yield* Effect.forkChild(show("demo"));
-    const delivery = yield* Queue.take(deliveries);
-    expect(delivery.show).toEqual({ root, id: "demo", time: 0 });
+    for (const input of [{ id: "demo" }, { id: "demo", time: 0, focus: true }]) {
+      const pending = yield* Effect.forkChild(show(input));
+      const delivery = yield* Queue.take(deliveries).pipe(Effect.timeout("2 seconds"));
+      expect(delivery.show).toEqual({ root, ...input });
+      expect(foreground).toEqual([]);
+      yield* acknowledgeShow(frame, delivery.token);
+      expect(yield* Fiber.join(pending)).toEqual(state);
+      expect(foreground).toEqual(input.focus ? ["restore", "show", "focus"] : []);
+    }
+  }),
+);
+
+it.live("show without an item foregrounds by default unless focus is false", () =>
+  Effect.gen(function* () {
+    const { show, state, foreground } = yield* board;
+    expect(yield* show({ focus: false })).toEqual(state);
     expect(foreground).toEqual([]);
-    yield* acknowledgeShow(frame, delivery.token);
-    expect(yield* Fiber.join(pending)).toEqual(state);
+    expect(yield* show({})).toEqual(state);
+    expect(foreground).toEqual(["restore", "show", "focus"]);
+    foreground.length = 0;
+    expect(yield* show({ focus: true })).toEqual(state);
     expect(foreground).toEqual(["show", "focus"]);
   }),
 );
@@ -374,12 +395,12 @@ it.live("show checks legacy items without migrating the workspace, even on refus
     const original = [".factory", "episodes", "factory.yaml"];
 
     for (const id of ["missing", "escape"]) {
-      expect((yield* Effect.flip(show(id))).message).toContain("Could not find that item");
+      expect((yield* Effect.flip(show({ id }))).message).toContain("Could not find that item");
       expect((yield* fs.readDirectory(root)).toSorted()).toEqual(original);
     }
 
     expect(yield* Queue.size(deliveries)).toBe(0);
-    const pending = yield* Effect.forkChild(show("demo"));
+    const pending = yield* Effect.forkChild(show({ id: "demo" }));
     const delivery = yield* Queue.take(deliveries).pipe(Effect.timeout("2 seconds"));
     yield* acknowledgeShow(frame, delivery.token);
     expect(yield* Fiber.join(pending)).toEqual(state);

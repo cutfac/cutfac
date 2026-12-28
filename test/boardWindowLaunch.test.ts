@@ -1,7 +1,10 @@
-import { afterAll, expect, mock, test } from "bun:test";
+import { afterAll, beforeEach, expect, mock, test } from "bun:test";
 import { EventEmitter } from "node:events";
 
-import { Option } from "effect";
+import { Effect, Option, Ref } from "effect";
+import type { BrowserWindow } from "electron";
+
+import { Settings } from "../electron/settings.ts";
 
 const loaded = new Set(Object.keys(require.cache));
 
@@ -17,13 +20,37 @@ function replaceModule(name: string, factory: () => object) {
   });
 }
 
+type SettingsPatch = Parameters<typeof Settings.Service.write>[0];
+
 const calls: string[] = [];
+
+const saved: SettingsPatch[] = [];
+
+const bounds = { x: 20, y: 40, width: 1200, height: 800 };
+
+let current: BrowserWindow | undefined;
+
+beforeEach(() => {
+  current = undefined;
+  calls.length = 0;
+  saved.length = 0;
+});
 
 class FakeWindow extends EventEmitter {
   readonly webContents = Object.assign(new EventEmitter(), { setWindowOpenHandler() {} });
+  isDestroyed = () => false;
+  isVisible = () => false;
+  isMinimized = () => false;
+  isMaximized = () => false;
+  getNormalBounds = () => bounds;
+
+  focus() {
+    calls.push("focus");
+  }
 
   show() {
     calls.push("show");
+    this.emit("show");
   }
 
   showInactive() {
@@ -36,10 +63,20 @@ class FakeWindow extends EventEmitter {
 }
 
 replaceModule("../electron/runtime.ts", () => ({
-  appState: {},
-  boardWindow() {},
-  forkInMain() {},
-  readNow() {},
+  appState: { quitting: Ref.makeUnsafe(false) },
+  boardWindow: () => current,
+  forkInMain(effect: Effect.Effect<void, never, Settings>) {
+    // SAFETY: The close handler only uses Settings.write to save window placement.
+    const settings = {
+      write: (patch: SettingsPatch): ReturnType<typeof Settings.Service.write> =>
+        Effect.sync(() => {
+          saved.push(patch);
+        }),
+    } as typeof Settings.Service;
+
+    Effect.runSync(Effect.provideService(effect, Settings, settings));
+  },
+  readNow: Ref.getUnsafe,
   runNow() {},
 }));
 
@@ -55,7 +92,19 @@ replaceModule("electron", () => ({
   systemPreferences: {},
 }));
 
-const { createBoardWindow, isBackgroundLaunch } = await import("../electron/boardWindow.ts");
+const { bringToFront, createBoardWindow, isBackgroundLaunch } =
+  await import("../electron/boardWindow.ts");
+
+function launch(visibility: "hidden" | "show" | "inactive", maximized: boolean) {
+  current = createBoardWindow(Option.some({ ...bounds, maximized }), {
+    visibility,
+    preload: "preload.cjs",
+    boardArguments: undefined,
+    guard() {},
+  });
+
+  return current;
+}
 
 // Drop imports bound to the fake Electron exports, not modules loaded before this test.
 afterAll(() => {
@@ -72,25 +121,50 @@ test("only the explicit background launch argument suppresses activation", () =>
 });
 
 test.each([
-  { inactive: true, maximized: false, expected: ["showInactive"] },
-  { inactive: true, maximized: true, expected: ["showInactive", "maximize"] },
-  { inactive: false, maximized: false, expected: ["show"] },
-  { inactive: false, maximized: true, expected: ["maximize", "show"] },
-])(
-  "board launch with inactive=$inactive and maximized=$maximized",
-  ({ inactive, maximized, expected }) => {
-    calls.length = 0;
-    const place = Option.some({ x: 0, y: 0, width: 1280, height: 860, maximized });
-
-    const window = createBoardWindow(place, {
-      inactive,
-      preload: "preload.cjs",
-      boardArguments: undefined,
-      guard() {},
-    });
+  { visibility: "inactive", maximized: false, expected: ["showInactive"] },
+  { visibility: "inactive", maximized: true, expected: ["showInactive", "maximize"] },
+  { visibility: "show", maximized: false, expected: ["show"] },
+  { visibility: "show", maximized: true, expected: ["maximize", "show"] },
+  { visibility: "hidden", maximized: false, expected: [] },
+  { visibility: "hidden", maximized: true, expected: [] },
+] as const)(
+  "board launch with visibility=$visibility and maximized=$maximized",
+  ({ visibility, maximized, expected }) => {
+    const window = launch(visibility, maximized);
 
     expect(calls).toEqual([]);
     window.emit("ready-to-show");
     expect(calls).toEqual([...expected]);
+
+    if (visibility === "hidden") {
+      window.show();
+      window.show();
+      expect(calls).toEqual(maximized ? ["show", "maximize", "show"] : ["show", "show"]);
+    }
   },
 );
+
+test("activation before window creation foregrounds a background launch once ready", () => {
+  bringToFront();
+  const window = launch("hidden", true);
+  expect(calls).toEqual([]);
+  window.emit("ready-to-show");
+  expect(calls).toEqual(["show", "maximize", "focus"]);
+});
+
+test("activation during load does not reclaim focus again when ready", () => {
+  const window = launch("hidden", true);
+  bringToFront();
+  expect(calls).toEqual(["show", "maximize", "focus"]);
+  window.emit("ready-to-show");
+  expect(calls).toEqual(["show", "maximize", "focus"]);
+});
+
+test("close saves an occluded board's place but not a never-shown board's", () => {
+  launch("hidden", false).emit("close");
+  expect(saved).toEqual([]);
+  const window = launch("hidden", false);
+  window.show();
+  window.emit("close");
+  expect(saved).toEqual([{ window: { ...bounds, maximized: false } }]);
+});

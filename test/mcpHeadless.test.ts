@@ -19,6 +19,7 @@ import { listenControl } from "../electron/controlSocket.ts";
 import { saveFilm } from "../src/core/compositionStore.ts";
 import { requestEdit } from "../src/core/edits.ts";
 import { createItem } from "../src/core/items.ts";
+import { readRender } from "../src/core/render.ts";
 import { Workspace } from "../src/core/workspace.ts";
 import {
   ControlError,
@@ -28,9 +29,10 @@ import {
   ControlWorkspace,
 } from "../src/desktopControlProtocol.ts";
 import { toolActivity } from "../src/mcp/session.ts";
-import { testEffect } from "./effect.ts";
+import { eventually, testEffect } from "./effect.ts";
 import { type McpFailed, mcpServer } from "./mcpClient.ts";
-import { smallFilm } from "./mcpGuardSupport.ts";
+import { film as draft, framedPlan, smallFilm } from "./mcpGuardSupport.ts";
+import { BLOCKING } from "./mcpRenderProcess.ts";
 import { fakeAgents, tempWorkspace } from "./support.ts";
 
 const it = testEffect(Layer.merge(tempWorkspace("bound"), fakeAgents));
@@ -193,6 +195,9 @@ it.live(
         config: { name: "other" },
         brief: join(app.other, "brief.md"),
       });
+      const copy = { state: "current", path: expect.stringContaining(app.other) };
+      const skill = yield* server.call("get_skill", {}, Schema.Json);
+      expect(skill).toMatchObject({ copies: [copy, copy] });
 
       const { id, absDir } = yield* server.call(
         "create_item",
@@ -207,6 +212,35 @@ it.live(
       expect((yield* state).workspace.root).toBe(app.other);
       yield* server.call("show", { id }, ControlState);
       expect(yield* Ref.get(app.shown)).toEqual([{ root: app.other, id }]);
+    }),
+  20_000,
+);
+
+it.live(
+  "switch_workspace stops the old render and composes, renders and checks frames in the new root",
+  () =>
+    Effect.gen(function* () {
+      const app = yield* desktop;
+      const server = yield* mcpServer(app.cwd, app.options);
+      const other = Effect.provideContext(yield* Layer.build(Workspace.layer(app.other)));
+      const { id, dir } = yield* createItem({ title: "Only in beta" }).pipe(other);
+      const creative = { kind: "produce" as const, plan: framedPlan };
+      const { feedback } = yield* requestEdit(id, { body: "Produce", creative }).pipe(other);
+
+      const old = yield* createItem({ title: "Old render" });
+      const pending = { id: old.id, command: BLOCKING };
+      yield* server.call("render", pending, Schema.Json).pipe(Effect.forkChild);
+      yield* eventually(Effect.map(readRender(old.id), Option.isSome));
+      yield* server.call("switch_workspace", { root: app.other }, ControlState);
+      expect(Option.getOrThrow(yield* readRender(old.id)).status).toBe("stopped");
+
+      yield* server.call("compose", { id, film: draft }, Schema.Json);
+      const render = { id, cwd: dir, command: "test -s composition.json" };
+      expect(yield* server.call("render", render, Schema.Json)).toMatchObject({ status: "done" });
+      const check = { id, feedbackId: feedback.id };
+      expect(yield* server.call("check_style_frames", check, Schema.Json)).toMatchObject({
+        dir: expect.stringContaining(join(app.other, dir, "review/style-frames")),
+      });
     }),
   20_000,
 );
@@ -231,13 +265,8 @@ it.live(
 
       yield* server.call("switch_workspace", { root: app.other }, ControlState);
 
-      const error = yield* Effect.flip(
-        server.call(
-          "save_variant",
-          { item: id, feedbackId: feedback.id, label: "take" },
-          Schema.Json,
-        ),
-      );
+      const input = { item: id, feedbackId: feedback.id, label: "take" };
+      const error = yield* Effect.flip(server.call("save_variant", input, Schema.Json));
 
       expect(error.message).toMatch(/call compose with the item id first/i);
     }),
@@ -423,13 +452,16 @@ it.live(
       ]);
       const show = (input: Schema.JsonObject) => server.call("show", input, ControlState);
       yield* show({});
-      yield* show({ id, time: 1.25 });
+      yield* show({ id, time: 1.25, focus: true });
+      yield* show({ focus: false });
       yield* Effect.flip(show({ time: 1 }));
       yield* Effect.flip(show({ id: "missing" }));
       const shown = yield* Ref.get(app.shown);
-      expect(shown).toMatchObject([{ root: app.root }, { root: app.root, id, time: 1.25 }]);
-      expect(shown[0]?.id).toBeUndefined();
-      expect(shown[0]?.time).toBeUndefined();
+      expect(shown).toEqual([
+        { root: app.root },
+        { root: app.root, id, time: 1.25, focus: true },
+        { root: app.root, focus: false },
+      ]);
       yield* server.disconnect;
       yield* next.pipe(
         Effect.repeat({ until: (records) => records.length === 0 }),

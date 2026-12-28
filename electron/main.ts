@@ -90,6 +90,9 @@ if (devHome !== undefined) {
 
 function start(): void {
   registerBoardScheme();
+  app.on("activate", () => {
+    bringToFront();
+  });
   app.on("second-instance", (_event, argv) => {
     if (!isBackgroundLaunch(argv)) bringToFront();
   });

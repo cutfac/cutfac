@@ -114,6 +114,7 @@ const show = Schema.Struct({
   root,
   id: Schema.optionalKey(item),
   time: Schema.optionalKey(nonNegative),
+  focus: Schema.optionalKey(Schema.Boolean),
 });
 
 const validTime = Schema.makeFilter(

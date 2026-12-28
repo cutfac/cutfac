@@ -12,6 +12,7 @@ import {
 import { type ControlError, ControlSwitchWorkspace } from "../desktopControlProtocol.ts";
 import { ComposeMemory } from "./composeMemory.ts";
 import { McpSession } from "./session.ts";
+import { syncWorkspaceSkill } from "./skill.ts";
 import { describe, Id, tool, toolRunner } from "./tool.ts";
 
 const GetAppState = tool("get_app_state", {
@@ -22,10 +23,15 @@ const GetAppState = tool("get_app_state", {
 
 const Show = tool("show", {
   description:
-    "Bring Cutfac to the front. Pass an existing item id to open or focus it, and optionally time in seconds to seek. The result confirms delivery, not playback.",
+    "Navigate Cutfac Desktop to an existing item and optionally seek to time in seconds. With id, navigation stays in the background unless focus is true. Without id, Cutfac comes to the front unless focus is false. Only foreground Cutfac when the user explicitly asks to see or open it. The result confirms delivery, not playback.",
   parameters: Schema.Struct({
     id: Schema.optionalKey(Id),
     time: Schema.optionalKey(Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0))),
+    focus: Schema.optionalKey(
+      Schema.Boolean.annotate(
+        describe("Bring Cutfac to the front. Defaults to false with id and true without id."),
+      ),
+    ),
   }),
 });
 
@@ -95,36 +101,44 @@ export const appHandlers = AppToolkit.toLayer(
           }),
         ),
       switch_workspace: (input) =>
-        run.app(
-          Effect.gen(function* () {
-            const { root: currentRoot } = yield* Workspace;
+        run
+          .app(
+            Effect.gen(function* () {
+              const { root: currentRoot } = yield* Workspace;
 
-            if (!session.canRebind) {
-              return yield* new Conflict({
-                message: `This session is pinned to ${currentRoot} and cannot switch workspaces. Start a new session without --workspace and outside a workspace folder to switch workspaces.`,
-              });
-            }
+              if (!session.canRebind) {
+                return yield* new Conflict({
+                  message: `This session is pinned to ${currentRoot} and cannot switch workspaces. Start a new session without --workspace and outside a workspace folder to switch workspaces.`,
+                });
+              }
 
-            const valid = yield* decodeSwitch({ root: input.root }).pipe(
-              Effect.mapError(
-                () =>
-                  new InvalidRequest({
-                    message: "Pass an absolute path to an existing Cutfac workspace folder.",
-                  }),
-              ),
-            );
+              const valid = yield* decodeSwitch({ root: input.root }).pipe(
+                Effect.mapError(
+                  () =>
+                    new InvalidRequest({
+                      message: "Pass an absolute path to an existing Cutfac workspace folder.",
+                    }),
+                ),
+              );
 
-            const switched = yield* switchWorkspaceControl(
-              valid.root,
-              yield* session.clientMeta,
-            ).pipe(Effect.mapError(unavailable));
+              const switched = yield* switchWorkspaceControl(
+                valid.root,
+                yield* session.clientMeta,
+              ).pipe(Effect.mapError(unavailable));
 
-            yield* session.rebind(switched.workspace.root);
-            yield* composeMemory.clear;
+              if (switched.workspace.root !== currentRoot) {
+                const opened = yield* session.rebind(switched.workspace.root).pipe(
+                  Effect.tap(() => composeMemory.clear),
+                  Effect.uninterruptible,
+                );
 
-            return yield* session.observe(switched);
-          }),
-        ),
+                yield* syncWorkspaceSkill.pipe(Effect.provideService(Workspace, opened));
+              }
+
+              return yield* session.observe(switched);
+            }),
+          )
+          .pipe(session.withSwitchLock),
     });
   }),
 );

@@ -73,6 +73,8 @@ it.effect(
         { v: 1, op: "state", client: { name: "Editor" } },
         { v: 1, op: "state", client, agent: "codex" },
         { v: 1, op: "show", root, client, agent: "codex", id: "demo/clip", time: 0 },
+        { v: 1, op: "show", root, id: "demo", focus: true },
+        { v: 1, op: "show", root, focus: false },
         working,
         { ...working, activity: "Rendering", itemId: "demo/clip" },
         { ...working, working: false },

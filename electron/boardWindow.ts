@@ -31,15 +31,26 @@ export function isFromApp(event: IpcMainEvent | IpcMainInvokeEvent): boolean {
   return sender !== undefined && isAppUrl(sender);
 }
 
+const pendingFront = Ref.makeUnsafe(false);
+
+const neverShown = new WeakSet<BrowserWindow>();
+
 export function bringToFront(): void {
   const window = boardWindow();
+  Effect.runSync(Ref.set(pendingFront, !window));
 
-  if (!window) return;
+  if (window) foreground(window);
+}
 
+function foreground(window: BrowserWindow): void {
   if (window.isMinimized()) window.restore();
 
   window.show();
   window.focus();
+}
+
+export function showIfRequested(window: BrowserWindow): void {
+  if (Effect.runSync(Ref.getAndSet(pendingFront, false))) foreground(window);
 }
 
 const pendingPlace = SynchronizedRef.makeUnsafe(Option.none<Fiber.Fiber<void>>());
@@ -54,7 +65,7 @@ const replacePending = <R>(next: Effect.Effect<Option.Option<Fiber.Fiber<void>>,
 
 const savePlace = (target: BrowserWindow) =>
   Effect.suspend(() =>
-    target.isDestroyed()
+    target.isDestroyed() || neverShown.has(target)
       ? Effect.void
       : Effect.ignore(
           saveWindowPlace({ ...target.getNormalBounds(), maximized: target.isMaximized() }),
@@ -93,7 +104,7 @@ const stopWatchingAccess = Effect.flatMap(SystemAccess, (access) => access.stopW
 export interface BoardWindowOptions {
   readonly preload: string;
   readonly boardArguments: Array<string> | undefined;
-  readonly inactive: boolean;
+  readonly visibility: "show" | "inactive" | "hidden";
   readonly guard: (window: BrowserWindow) => void;
 }
 
@@ -120,17 +131,26 @@ export function createBoardWindow(
 
   const { webContents } = created;
 
-  created.once("ready-to-show", () => {
-    if (options.inactive) {
-      // Maximizing a hidden window can show it before showInactive gets a chance.
-      created.showInactive();
+  // Maximizing a hidden window can show it.
+  if (options.visibility === "hidden") {
+    if (!readNow(pendingFront)) neverShown.add(created);
+    created.once("show", () => {
+      neverShown.delete(created);
 
       if (placed?.maximized) created.maximize();
-    } else {
+    });
+    created.once("ready-to-show", () => showIfRequested(created));
+  } else {
+    Effect.runSync(Ref.set(pendingFront, false));
+    created.once("ready-to-show", () => {
+      if (options.visibility === "inactive") created.showInactive();
+
       if (placed?.maximized) created.maximize();
-      created.show();
-    }
-  });
+
+      if (options.visibility === "show") created.show();
+    });
+  }
+
   created.on("focus", () => {
     forkInMain(Effect.flatMap(License, (license) => license.refresh));
     forkInMain(stopWatchingAccess);

@@ -275,6 +275,8 @@ export const controlLayer = (dir: () => string, options?: ControlOptions) =>
 
         if (current.root !== input.root) return yield* unavailable();
 
+        const shouldFocus = input.focus ?? input.id === undefined;
+
         if (input.id !== undefined) {
           const token = yield* checkItem(current.root, input.id).pipe(
             Effect.andThen(newUuid),
@@ -295,6 +297,8 @@ export const controlLayer = (dir: () => string, options?: ControlOptions) =>
           yield* deliver(app, current.frame, input, token);
           yield* sameBoard;
         }
+
+        if (!shouldFocus) return;
 
         yield* Effect.try({
           try: () => {

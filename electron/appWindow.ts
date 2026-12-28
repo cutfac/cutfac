@@ -9,7 +9,13 @@ import type { AppCommand, EditCommand, OnboardingStep } from "../web/src/desktop
 import { closeNotifications } from "./attention.ts";
 import { changingWorkspace } from "./boardDocument.ts";
 import { BOARD_URL, boardPage, itemPage, onboardingPage, originOf } from "./boardPages.ts";
-import { bringToFront, createBoardWindow, isAppUrl, isBackgroundLaunch } from "./boardWindow.ts";
+import {
+  bringToFront,
+  createBoardWindow,
+  isAppUrl,
+  isBackgroundLaunch,
+  showIfRequested,
+} from "./boardWindow.ts";
 import { handleDevTools } from "./devTools.ts";
 import { showStartFailure } from "./dialogs.ts";
 import { APP_COMMAND_CHANNEL, EDIT_COMMAND_CHANNEL, LICENSE_KEY_REQUEST_CHANNEL } from "./ipc.ts";
@@ -30,9 +36,11 @@ import { WorkspaceServer } from "./workspaceServer.ts";
 
 export const devUrl = Option.map(devLaunch, ({ url }) => url);
 
-const backgroundLaunch = isBackgroundLaunch(process.argv);
-
-const inactive = Option.exists(devLaunch, ({ restart }) => restart) || backgroundLaunch;
+const visibility = isBackgroundLaunch(process.argv)
+  ? "hidden"
+  : Option.exists(devLaunch, ({ restart }) => restart)
+    ? "inactive"
+    : "show";
 
 const preloadPath = fileURLToPath(new URL("./preload.cjs", import.meta.url));
 
@@ -63,7 +71,7 @@ const prepareBoardWindow: Effect.Effect<BrowserWindow, never, Settings> = Effect
   return createBoardWindow(yield* loadWindowPlace, {
     preload: preloadPath,
     boardArguments: devTools?.boardArguments,
-    inactive,
+    visibility,
     guard: readNow(guardWindow),
   });
 });
@@ -105,8 +113,9 @@ const showIn = Effect.fn("main.showIn")(function* (
   }).pipe(
     Effect.tapError(() =>
       Effect.sync(() => {
-        if (inactive) window.showInactive();
-        else window.show();
+        if (visibility === "inactive") window.showInactive();
+        else if (visibility === "show") window.show();
+        else showIfRequested(window);
       }),
     ),
   );

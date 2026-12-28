@@ -7,8 +7,8 @@ direct: no delegation tool, in-app agent run, or required changes to agent permi
 ## Phases
 
 - **Phase 1 — Connection:** user-scope registration, refresh/off, onboarding, notice, Settings,
-  CLI, workspace binding and rechecks, protocol v1, `get_app_state`, and `show`. `show` opens or
-  focuses an item and seeks; empty `show` foregrounds the app.
+  CLI, workspace binding and rechecks, protocol v1, `get_app_state`, and `show`. Item navigation
+  stays in the background by default; empty `show` foregrounds the app.
 - **Phase 2 — Editing tools:** app selection/playhead reads, variant pick/merge/restore, planning
   tools, undo/redo, and local-path media import.
 - **Phase 3 — Access control & Richer presence:** global external access, client approvals and
@@ -106,8 +106,10 @@ bypasses workspace root guards. The switch controls desktop access, not independ
 At stdio startup, resolve the workspace: valid explicit `--workspace`, else cwd or
 nearest ancestor workspace, else the desktop's active workspace from the control socket. An
 invalid explicit value fails without fallback. If the socket is unavailable, a packaged macOS
-server runs `open -g -b com.cutfac.app` and retries for a bounded time without foregrounding it;
-source builds never launch the app and instead print the actionable start command
+server runs `open -g -b com.cutfac.app --args --background-launch` and retries for a bounded time.
+The board loads but stays hidden until the user clicks the Dock icon, launches Cutfac normally,
+or explicitly requests that an agent bring it to the front.
+Source builds never launch the app and instead print the actionable start command
 (`bun run desktop:dev` here). A reachable app with no workspace, or no workspace after retry,
 fails without creating anything. Non-macOS packaged builds are manual.
 
@@ -124,16 +126,21 @@ message or HTTP write.
   are unaffected by switches or unavailability. `get_app_state` and `show` require a
   reachable desktop whose active root matches the pin.
 - **`list_workspaces`** (read-only) lists known desktop workspaces and marks the active one.
-- **`switch_workspace({ root })`** (write) switches the desktop to an existing workspace. On
-  success a desktop-derived session rebinds its `Workspace` root, clears any mismatch lock and
-  reconnects presence on the new root. Pinned sessions refuse rebinding with an explicit error.
+- **`switch_workspace({ root })`** (write) switches the desktop to an existing workspace and waits
+  for its board to be ready, even when that workspace is already open. A desktop-derived session
+  clears any mismatch and switches all tools together, including `compose`, `render` and
+  `check_style_frames`. Changing roots stops the session's old renders, forgets previous compose
+  revisions, refreshes the new workspace's skill copies and reconnects presence. Pinned sessions
+  refuse rebinding.
 - **`get_app_state`** takes no arguments and returns the matching state directly:
   `{ workspace: { root, name }, tabs: string[], focusedItem: string | null, playhead?: number | null, selection?: ControlSelection | null }`.
   The playhead and selection describe only the focused item (see protocol below). On failure it
   errors, naming bound and active workspaces on mismatch and telling the caller to switch back or
   reconnect.
-- **`show({ id?, time? })`** is a Phase 1 tool. With `id` it opens or focuses that item; `time` is
-  finite, non-negative seconds and requires `id`. Empty `show` foregrounds the app. It uses the
+- **`show({ id?, time?, focus? })`** selects an item in the background unless `focus: true`.
+  The optional `time` is finite, non-negative seconds and requires `id`. Without `id`, `show({})`
+  brings Cutfac to the front and `show({ focus: false })` returns state without changing the
+  window. Only foreground Cutfac when the user explicitly asks to see it. The tool uses the
   bound root, acts only when the desktop active root matches, changes no files, and succeeds
   when delivery to the app is acknowledged, not when video decoding or playback is guaranteed.
 - Tool instructions, skill, and copy prompt call `get_skill` and `workspace_overview` first.
@@ -241,7 +248,7 @@ state. Accepted requests are:
 
 All operations except `presence` accept optional `agent: string` and
 `client: { name: string, version?: string }` metadata. `presence` uses `agent` and `clientInfo`
-for the same approval check. For `show`, `id` and `time` are optional and omitted when absent;
+for the same approval check. For `show`, `id`, `time` and `focus` are optional and omitted when absent;
 `time` requires `id`. Example responses:
 
 ```json
@@ -269,8 +276,9 @@ for the same approval check. For `show`, `id` and `time` are optional and omitte
   target region or range and staged pointers.
   Requests and responses remain closed, including nested selection fields
   (`onExcessProperty: "error"`); older strict readers need updating to accept new fields.
-- `show` accepts only the active workspace root. With `id` it opens or focuses the item; with
-  `time` (seconds) it also seeks. Empty `show` foregrounds the app. It is acknowledged after
+- `show` accepts only the active workspace root. With `id` it selects the item; with
+  `time` (seconds) it also seeks. The boolean `focus` defaults to false with `id` and true
+  without it. Only true restores and foregrounds the window. The request is acknowledged after
   delivery to the board, not after media decode. A wrong root, invalid ID, or time without `id`
   is refused with no UI change.
 - The board reports tabs, focus, playhead and selection and receives validated `show` and presence events
