@@ -1,5 +1,5 @@
 import { describe, expect } from "bun:test";
-import { generateKeyPairSync } from "node:crypto";
+import { generateKeyPairSync, sign } from "node:crypto";
 
 import { BunServices } from "@effect/platform-bun";
 // A workspace made for one check is provided where that check runs.
@@ -23,6 +23,7 @@ import { createItem, listItemIds } from "../src/core/items.ts";
 import { Workspace } from "../src/core/workspace.ts";
 import { CountKeychain, remembered } from "../src/countKeychain.ts";
 import {
+  AccountPublicKey,
   LICENSE_PUBLIC_KEY,
   LicenseKey,
   LicensePublicKey,
@@ -47,7 +48,11 @@ import {
 import { testEffect } from "./effect.ts";
 import { signedGrant, tempWorkspace, testLicenseKey } from "./support.ts";
 
-const it = testEffect(testLicenseKey);
+const signer = generateKeyPairSync("ed25519");
+
+const it = testEffect(
+  Layer.merge(testLicenseKey, Layer.succeed(AccountPublicKey, signer.publicKey)),
+);
 
 const NOW = Date.parse("2026-10-20T00:00:00Z");
 
@@ -57,36 +62,29 @@ const GRACE = Duration.toMillis(OFFLINE_GRACE);
 
 const KEY_1 = Option.some(Redacted.make(LicenseKey.make("KEY-1")));
 
-/** A grant from cutfac.com, saved as `token`. */
 const granted = (token: string) => Option.some(LicenseRecord.cases.LicenseGrant.make({ token }));
 
-/** cutfac.com's grant for KEY-1, heard at `checkedAt`. */
 const signed = (checkedAt: number, expiresAt: number | null = null) =>
   granted(signedGrant(checkedAt, expiresAt));
 
 const plan = signed(NOW - DAY);
 
-/** Whether `record`, saved for KEY-1, unlocks the paid plan at `now`. */
 const paidAt = Effect.fnUntraced(function* (record: Option.Option<LicenseRecord>, now: number) {
   yield* TestClock.setTime(now);
 
   return yield* isPaid({ key: KEY_1, record });
 });
 
-/** Whether settings.json's `text` unlocks the paid plan at NOW. */
 const paidIn = (text: string) => Effect.andThen(TestClock.setTime(NOW), paidInSettings(text));
 
-/** What settings.json may hold as cutfac.com's last answer: one, one from an older app, or junk. */
 type SavedRecord =
   | typeof LicenseRecord.Encoded
   | { readonly checkedAt: number; readonly expiresAt: number | null }
   | { readonly checkedAt: string };
 
-/** The desktop app's settings.json, with `license` saved for the key. */
 const settings = (license?: SavedRecord, licenseKey = "KEY-1") =>
   JSON.stringify({ locale: "en", licenseKey, license });
 
-/** cutfac.com's grant for KEY-1 as settings.json holds it, a day old. */
 const savedPlan = { token: signedGrant(NOW - DAY) };
 
 const free = (used: number): Plan => ({
@@ -104,9 +102,18 @@ function expectPricingLink(message: string) {
 }
 
 describe("paid plan", () => {
-  it.effect("Pro without a key unlocks the desktop plan through the last day of grace", () =>
+  it.effect("only signed account Pro within grace unlocks the desktop plan without a key", () =>
     Effect.gen(function* () {
+      const claims = { sub: "1", plan: "pro", checkedAt: NOW - GRACE, expiresAt: NOW + DAY };
+
+      const token = (overrides: Partial<typeof claims>) => {
+        const body = Buffer.from(JSON.stringify({ ...claims, ...overrides })).toString("base64url");
+
+        return `${body}.${sign(null, Buffer.from(body), signer.privateKey).toString("base64url")}`;
+      };
+
       const pro = {
+        entitlementToken: token({}),
         id: "1",
         email: "user@example.com",
         name: "",
@@ -121,11 +128,19 @@ describe("paid plan", () => {
         edition: "desktop",
         paid: true,
       });
-      expect(
-        yield* paidIn(JSON.stringify({ account: { ...pro, verifiedAt: NOW - 7 * DAY } })),
-      ).toBe(true);
+      const oldest = { ...pro, verifiedAt: NOW - GRACE };
+      expect(yield* paidIn(JSON.stringify({ account: oldest }))).toBe(true);
+
+      const tampered = pro.entitlementToken.replace(/\.(.)/, (_, c) => (c === "A" ? ".B" : ".A"));
 
       for (const account of [
+        { ...pro, entitlementToken: undefined },
+        { ...pro, entitlementToken: tampered },
+        { ...pro, entitlementToken: token({ sub: "other" }) },
+        { ...pro, entitlementToken: token({ plan: "free" }) },
+        { ...pro, entitlementToken: token({ expiresAt: NOW }) },
+        { ...pro, entitlementToken: token({ checkedAt: NOW - GRACE - 1 }) },
+        { ...pro, entitlementToken: token({ checkedAt: NOW + DAY + 1 }) },
         { ...pro, plan: "free" },
         { ...pro, expiresAt: NOW },
         { ...pro, verifiedAt: NOW - 7 * DAY - 1 },
@@ -280,7 +295,6 @@ describe("plan", () => {
   );
 });
 
-/** The desktop app's data folder on this Mac, in a temporary folder removed after the test. */
 const appDataFolder = Layer.effect(
   DesktopData,
   Effect.gen(function* () {
@@ -290,22 +304,18 @@ const appDataFolder = Layer.effect(
   }),
 );
 
-/** The desktop app, with a workspace and its data folder; its files wait on the real clock. */
 const onThisMac = testEffect(
   appDataFolder.pipe(Layer.provideMerge(Layer.mergeAll(tempWorkspace(), testLicenseKey))),
 );
 
-/** The open-source CLI in a workspace, with no data folder. */
 const fromSource = testEffect(tempWorkspace());
 
-/** The file `name` in the desktop app's data folder. */
 const dataFile = Effect.fnUntraced(function* (name: string) {
   const path = yield* Path.Path;
 
   return path.join(yield* Effect.fromOption(yield* DesktopData), name);
 });
 
-/** The videos counted on this Mac, a line each. */
 const counted = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const log = yield* fs.readFileString(yield* dataFile("videos.log"));
@@ -313,7 +323,6 @@ const counted = Effect.gen(function* () {
   return log.split("\n").filter(Boolean);
 });
 
-/** Saves the desktop app's settings.json with `license` for KEY-1. */
 const saveLicense = Effect.fnUntraced(function* (license: SavedRecord) {
   const fs = yield* FileSystem.FileSystem;
 
@@ -373,7 +382,6 @@ describe("making videos on the desktop app", () => {
   );
 });
 
-/** Copies the video `from` to a folder `to`, as an agent making a video by hand would. */
 const byHand = Effect.fnUntraced(function* (from: string, to: string) {
   const ws = yield* Workspace;
   const items = ws.config.paths.items;
@@ -423,7 +431,6 @@ describe("videos the desktop app didn't make", () => {
   );
 });
 
-/** The login keychain's copy of the count, kept in memory for the test. */
 const keychainCopy = Layer.effect(
   CountKeychain,
   Effect.gen(function* () {
@@ -436,14 +443,12 @@ const keychainCopy = Layer.effect(
   }),
 );
 
-/** The desktop app on this Mac, its count kept in the login keychain too. */
 const withKeychain = testEffect(
   appDataFolder.pipe(
     Layer.provideMerge(Layer.mergeAll(tempWorkspace(), testLicenseKey, keychainCopy)),
   ),
 );
 
-/** Ways the count file can be lost. */
 const LOSSES = [
   ["deleted", (fs: FileSystem.FileSystem, file: string) => fs.remove(file)],
   ["emptied", (fs: FileSystem.FileSystem, file: string) => fs.writeFileString(file, "")],

@@ -21,7 +21,8 @@ export const AccountApiUrl = Context.Reference<string>("cutfac/desktop/AccountAp
   defaultValue: () => DEFAULT_API_URL,
 });
 
-export const googleSignInUrl = (apiUrl: string) => `${apiUrl}/v1/auth/google/start?client=desktop`;
+export const googleSignInUrl = (apiUrl: string, challenge: string) =>
+  `${apiUrl}/v1/auth/google/start?client=desktop&code_challenge=${challenge}&code_challenge_method=S256`;
 
 export class AccountRequestError extends Schema.TaggedError<AccountRequestError>()(
   "AccountRequestError",
@@ -44,12 +45,14 @@ const exchangeReply = HttpClientResponse.schemaBodyJson(
     token: Schema.NonEmptyString,
     expiresAt: Schema.NonEmptyString,
     user: AuthUserSchema,
+    entitlementToken: Schema.NullOr(Schema.String),
   }),
 );
 
 const meReply = HttpClientResponse.schemaBodyJson(
   Schema.Struct({
     user: Schema.NullOr(AuthUserSchema),
+    entitlementToken: Schema.NullOr(Schema.String),
     googleEnabled: Schema.optional(Schema.Boolean),
     billingEnabled: Schema.optional(Schema.Boolean),
   }),
@@ -67,11 +70,17 @@ const inTime = <A, R>(request: Effect.Effect<A, AccountRequestError, R>) =>
     orElse: () => Effect.fail(unavailable()),
   }).pipe(Effect.provideService(FetchHttpClient.RequestInit, { redirect: "manual" }));
 
-export const exchangeAuthCode = Effect.fn("account.exchangeAuthCode")(function* (code: string) {
+const withEntitlement = (user: AccountUser, entitlementToken: string | null) =>
+  entitlementToken === null ? user : { ...user, entitlementToken };
+
+export const exchangeAuthCode = Effect.fn("account.exchangeAuthCode")(function* (
+  code: string,
+  verifier: string,
+) {
   const url = yield* AccountApiUrl;
 
   const request = yield* HttpClientRequest.post(`${url}/v1/auth/exchange`).pipe(
-    HttpClientRequest.bodyJson({ code }),
+    HttpClientRequest.bodyJson({ code, code_verifier: verifier }),
     Effect.mapError(unavailable),
   );
 
@@ -86,7 +95,7 @@ export const exchangeAuthCode = Effect.fn("account.exchangeAuthCode")(function* 
 
   if (response.status !== 200) return yield* unavailable();
 
-  const { token, expiresAt, user } = yield* exchangeReply(response).pipe(
+  const { token, expiresAt, user, entitlementToken } = yield* exchangeReply(response).pipe(
     Effect.mapError(unavailable),
   );
 
@@ -94,7 +103,11 @@ export const exchangeAuthCode = Effect.fn("account.exchangeAuthCode")(function* 
 
   if (Option.isNone(expiry)) return yield* unavailable();
 
-  return { token: Redacted.make(token), expiresAt: DateTime.toEpochMillis(expiry.value), user };
+  return {
+    token: Redacted.make(token),
+    expiresAt: DateTime.toEpochMillis(expiry.value),
+    user: withEntitlement(user, entitlementToken),
+  };
 }, inTime);
 
 export const fetchAccountMe = Effect.fn("account.fetchMe")(function* (
@@ -111,9 +124,11 @@ export const fetchAccountMe = Effect.fn("account.fetchMe")(function* (
   if (response.status === 401) return Option.none<AccountUser>();
 
   if (response.status !== 200) return yield* unavailable();
-  const { user } = yield* meReply(response).pipe(Effect.mapError(unavailable));
+  const { user, entitlementToken } = yield* meReply(response).pipe(Effect.mapError(unavailable));
 
-  return Option.fromNullishOr(user);
+  return Option.map(Option.fromNullishOr(user), (profile) =>
+    withEntitlement(profile, entitlementToken),
+  );
 }, inTime);
 
 export const logoutAccount = Effect.fn("account.logout")(function* (

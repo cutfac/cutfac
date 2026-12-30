@@ -131,6 +131,12 @@ const releasedAfterUpdates = (grant: SignedGrant, releasedAt: number | null) =>
   grant.updatesUntil !== null &&
   releasedAt > grant.updatesUntil;
 
+const recent = (checkedAt: number, now: number) => {
+  const age = now - checkedAt;
+
+  return age >= -Duration.toMillis(CLOCK_SKEW) && age <= Duration.toMillis(OFFLINE_GRACE);
+};
+
 /**
  * Whether `grant` holds at `now` for a build released at `releasedAt`: it hasn't run out, the build
  * came out within its updates, and cutfac.com made it within the offline grace. A grant timed well
@@ -141,9 +147,7 @@ const holdsAt = (now: number, releasedAt: number | null) => (grant: SignedGrant)
 
   if (releasedAfterUpdates(grant, releasedAt)) return false;
 
-  const age = now - grant.checkedAt;
-
-  return age >= -Duration.toMillis(CLOCK_SKEW) && age <= Duration.toMillis(OFFLINE_GRACE);
+  return recent(grant.checkedAt, now);
 };
 
 const tokenOf = LicenseRecord.match({
@@ -179,6 +183,16 @@ export const updatesUntil = Effect.fnUntraced(function* ({ key, record }: SavedL
   return Option.flatMap(grant, ({ updatesUntil: until }) => Option.fromNullishOr(until));
 });
 
+export const ACCOUNT_PUBLIC_KEY = createPublicKey({
+  key: Buffer.from("MCowBQYDK2VwAyEAYPgt25tkkqRzft+d4FJmWNGHUKhL/K6nHs2fuc3awJU=", "base64"),
+  format: "der",
+  type: "spki",
+});
+
+export const AccountPublicKey = Context.Reference<KeyObject>("cutfac/AccountPublicKey", {
+  defaultValue: () => ACCOUNT_PUBLIC_KEY,
+});
+
 export const AccountPlan = Schema.Literals(["free", "pro"]);
 
 export type AccountPlan = typeof AccountPlan.Type;
@@ -189,6 +203,7 @@ export const SavedAccount = Schema.Struct({
   name: Schema.String,
   avatarUrl: Schema.NullOr(Schema.String),
   plan: AccountPlan,
+  entitlementToken: Schema.optionalKey(Schema.String),
   verifiedAt: Schema.Finite,
   expiresAt: Schema.Finite,
 });
@@ -200,14 +215,54 @@ const decodeAccount = Schema.decodeUnknownOption(SavedAccount);
 export const savedAccountOf = (settings: Schema.JsonObject): Option.Option<SavedAccount> =>
   decodeAccount(settings.account);
 
+const decodeEntitlement = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Struct({
+      sub: Schema.NonEmptyString,
+      plan: AccountPlan,
+      checkedAt: Schema.Finite,
+      expiresAt: Schema.Finite,
+    }),
+  ),
+);
+
+function openEntitlement(token: string, publicKey: KeyObject) {
+  const [payload, signature, extra] = token.split(".");
+
+  if (payload === undefined || signature === undefined || extra !== undefined)
+    return Option.none<never>();
+  const bytes = Buffer.from(signature, "base64url");
+
+  if (
+    bytes.toString("base64url") !== signature ||
+    !verify(null, Buffer.from(payload, "utf8"), publicKey, bytes)
+  )
+    return Option.none<never>();
+
+  return decodeEntitlement(Buffer.from(payload, "base64url").toString("utf8"));
+}
+
 export const isAccountPaid = Effect.fnUntraced(function* (account: Option.Option<SavedAccount>) {
-  if (Option.isNone(account) || account.value.plan !== "pro") return false;
+  if (Option.isNone(account)) return false;
+  const { id, plan, expiresAt, verifiedAt, entitlementToken } = account.value;
   const now = yield* Clock.currentTimeMillis;
 
-  if (account.value.expiresAt <= now) return false;
-  const age = now - account.value.verifiedAt;
+  if (
+    plan !== "pro" ||
+    entitlementToken === undefined ||
+    expiresAt <= now ||
+    !recent(verifiedAt, now)
+  )
+    return false;
 
-  return age >= -Duration.toMillis(CLOCK_SKEW) && age <= Duration.toMillis(OFFLINE_GRACE);
+  return Option.exists(
+    openEntitlement(entitlementToken, yield* AccountPublicKey),
+    (grant) =>
+      grant.sub === id &&
+      grant.plan === "pro" &&
+      grant.expiresAt > now &&
+      recent(grant.checkedAt, now),
+  );
 });
 
 export const paidInSettings = Effect.fnUntraced(function* (text: string) {

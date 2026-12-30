@@ -1,3 +1,5 @@
+import { createHash, randomBytes } from "node:crypto";
+
 import {
   Clock,
   Context,
@@ -192,7 +194,7 @@ const makeAccount = Effect.fnUntraced(function* (hooks: Hooks) {
   );
 
   const timer = yield* FiberHandle.make<void, never>();
-  const signInAttemptRef = yield* Ref.make(0);
+  const pendingVerifier = yield* Ref.make(Option.none<{ verifier: string; deadline: number }>());
   const lastCheckedRef = yield* Ref.make(Option.none<number>());
   const get = Ref.get(stateRef);
 
@@ -218,6 +220,8 @@ const makeAccount = Effect.fnUntraced(function* (hooks: Hooks) {
   });
 
   const clear = Effect.gen(function* () {
+    yield* Ref.set(pendingVerifier, Option.none());
+    yield* FiberHandle.clear(timer);
     yield* storage.clearToken;
     yield* storage.clearSnapshot;
     yield* Ref.set(snapshotRef, Option.none());
@@ -225,7 +229,6 @@ const makeAccount = Effect.fnUntraced(function* (hooks: Hooks) {
     yield* Ref.set(lastCheckedRef, Option.none());
 
     const wasPaid = yield* Ref.getAndSet(paidRef, false);
-    yield* FiberHandle.clear(timer);
     yield* publish(signedOut);
 
     if (wasPaid) yield* hooks.onPlanChange;
@@ -268,32 +271,60 @@ const makeAccount = Effect.fnUntraced(function* (hooks: Hooks) {
     return yield* publish(signedIn(next));
   });
 
-  const abandon = Effect.fnUntraced(function* (attempt: number) {
+  const discard = (verifier: string) =>
+    Ref.modify(pendingVerifier, (current) =>
+      Option.exists(current, (attempt) => attempt.verifier === verifier)
+        ? [true, Option.none()]
+        : [false, current],
+    );
+
+  const abandon = Effect.fnUntraced(function* (verifier: string) {
     yield* Effect.sleep(SIGN_IN_TIMEOUT);
+
+    if (!(yield* discard(verifier))) return;
     const state = yield* get;
 
-    if ((yield* Ref.get(signInAttemptRef)) === attempt && state.status === "signing-in")
+    if (state.status === "signing-in")
       yield* publish(state.user ? signedIn(state.user) : signedOut);
   });
 
   const signIn = Effect.gen(function* () {
-    const attempt = yield* Ref.updateAndGet(signInAttemptRef, (n) => n + 1);
+    const verifier = randomBytes(32).toString("base64url");
+    const challenge = createHash("sha256").update(verifier).digest("base64url");
+    const deadline = (yield* Clock.currentTimeMillis) + Duration.toMillis(SIGN_IN_TIMEOUT);
+    yield* Ref.set(pendingVerifier, Option.some({ verifier, deadline }));
+    yield* FiberHandle.run(timer, abandon(verifier));
     yield* pending("signing-in");
-    yield* FiberHandle.run(timer, abandon(attempt));
-    yield* hooks
-      .openExternal(googleSignInUrl(apiUrl))
-      .pipe(Effect.onError(() => FiberHandle.clear(timer)));
+    yield* hooks.openExternal(googleSignInUrl(apiUrl, challenge)).pipe(
+      Effect.onError(() =>
+        Effect.gen(function* () {
+          if (yield* discard(verifier)) yield* FiberHandle.clear(timer);
+        }),
+      ),
+    );
 
     return yield* get;
   }).pipe(Effect.catch(report));
 
   const exchangeCode = Effect.fn("account.exchangeCode")(
     function* (code: string) {
-      const current = yield* get;
+      const attempt = yield* Ref.getAndSet(pendingVerifier, Option.none());
 
-      if (current.signedIn && current.status !== "signing-in") return current;
+      if (Option.isNone(attempt)) return yield* get;
+      yield* FiberHandle.clear(timer);
+
+      if (attempt.value.deadline <= (yield* Clock.currentTimeMillis)) {
+        const { user } = yield* get;
+
+        return yield* publish(user ? signedIn(user) : signedOut);
+      }
+
       yield* pending("signing-in");
-      const session = yield* exchangeAuthCode(code).pipe(Effect.provideContext(requests));
+
+      const session = yield* exchangeAuthCode(code, attempt.value.verifier).pipe(
+        Effect.provideContext(requests),
+      );
+
       const previous = yield* Effect.result(storage.loadToken);
 
       if (Result.isFailure(previous) && Option.isSome(yield* Ref.get(snapshotRef)))
@@ -315,7 +346,6 @@ const makeAccount = Effect.fnUntraced(function* (hooks: Hooks) {
       );
     },
     Effect.catch(report),
-    Effect.ensuring(FiberHandle.clear(timer)),
     lock,
   );
 
