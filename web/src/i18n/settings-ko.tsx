@@ -91,6 +91,25 @@ export const settingsKo: SettingsMessages = {
     updateFailed: "업데이트를 확인하지 못했어요. 터미널에서 아래 명령을 실행해 주세요.",
     agentUpdated: (agent, version) => `${agent} ${version} 버전을 사용할 수 있어요.`,
   },
+  account: {
+    dialogTitle: "계정 및 라이선스",
+    title: "컷팩 계정",
+    description: "Pro를 구독 중인 계정으로 로그인하면 이 Mac에서도 Pro를 사용할 수 있어요.",
+    signInGoogle: "Google로 로그인",
+    signingIn: "브라우저에서 로그인하는 중… 다시 열기",
+    errors: {
+      invalid_code: "로그인 링크가 만료되었거나 올바르지 않아요. 다시 로그인해 주세요.",
+      storage_unavailable: "이 Mac의 보안 저장소에 접근하지 못했어요. 다시 시도해 주세요.",
+      browser_failed: "로그인할 브라우저를 열지 못했어요. 다시 시도해 주세요.",
+      request_failed: "계정 상태를 확인하지 못했어요. 다시 시도해 주세요.",
+    },
+    refresh: "새로고침",
+    refreshing: "확인하는 중…",
+    signOut: "로그아웃",
+    planPro: "Pro",
+    planFree: "무료",
+    licenseSection: "라이선스 키",
+  },
   license: {
     title: "라이선스 키",
     description: (portal) => (
@@ -115,7 +134,11 @@ export const settingsKo: SettingsMessages = {
     freeTitle: "무료 버전",
     used: (used, limit) => `영상 ${limit}개 중 ${used}개 사용`,
     upgrade: "가격표 보기",
-    enterKey: "라이선스 키 넣기",
+    enterKey: "로그인 또는 라이선스 키",
+    manageAccount: "계정 관리",
+    accountCue: "계정",
+    manage: "관리",
+    proBadge: "Pro",
     openSource: "오픈소스 버전",
     getDesktop: "데스크톱 앱 받기",
     limitReached:

@@ -90,6 +90,25 @@ export const settingsEn = {
     updateFailed: "Couldn't verify the update. Try this in Terminal.",
     agentUpdated: (agent: string, version: string) => `${agent} ${version} is ready.`,
   },
+  account: {
+    dialogTitle: "Account & license",
+    title: "Cutfac account",
+    description: "Sign in with a Pro account to unlock Pro automatically on this Mac.",
+    signInGoogle: "Sign in with Google",
+    signingIn: "Waiting for browser… Click to open again",
+    errors: {
+      invalid_code: "Sign-in link expired or wasn't valid. Try signing in again.",
+      storage_unavailable: "Couldn't access secure storage on this Mac. Try again.",
+      browser_failed: "Couldn't open your browser to sign in. Try again.",
+      request_failed: "Couldn't check your account. Try again.",
+    },
+    refresh: "Refresh",
+    refreshing: "Refreshing…",
+    signOut: "Sign out",
+    planPro: "Pro",
+    planFree: "Free",
+    licenseSection: "License key",
+  },
   license: {
     title: "License key",
     description: (portal: Link) => (
@@ -118,7 +137,11 @@ export const settingsEn = {
     freeTitle: "Free version",
     used: (used: number, limit: number) => `${used} of ${limit} videos used`,
     upgrade: "View pricing",
-    enterKey: "Enter license key",
+    enterKey: "Sign in or enter a license key",
+    manageAccount: "Manage account",
+    accountCue: "Account",
+    manage: "Manage",
+    proBadge: "Pro",
     openSource: "Open-source version",
     getDesktop: "Get the desktop app",
     limitReached:

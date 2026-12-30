@@ -277,8 +277,36 @@ export interface Dictation {
   setAutoCorrect: (enabled: boolean) => Promise<void>;
 }
 
+export type AccountPlan = "free" | "pro";
+
+export interface AccountUser {
+  readonly id: string;
+  readonly email: string;
+  readonly name: string;
+  readonly avatarUrl: string | null;
+  readonly plan: AccountPlan;
+}
+
+export type AccountStatus = "signed-out" | "signing-in" | "signed-in" | "refreshing";
+
+export interface AccountState {
+  readonly signedIn: boolean;
+  readonly user: AccountUser | null;
+  readonly status: AccountStatus;
+  readonly error?: string;
+}
+
+export interface CutfacAccount {
+  get: () => Promise<AccountState>;
+  signIn: () => Promise<AccountState>;
+  refresh: () => Promise<AccountState>;
+  signOut: () => Promise<AccountState>;
+  onChange: (listener: (state: AccountState) => void) => () => void;
+}
+
 /** What the Electron preload script exposes; absent when the board runs in a plain browser. */
 export interface CutfacDesktop {
+  account: CutfacAccount;
   headless?: {
     connections(): Promise<ConnectionReport>;
     setConnection(agent: AgentName, enabled: boolean): Promise<ConnectionReport>;

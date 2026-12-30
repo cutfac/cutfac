@@ -1,11 +1,13 @@
 import { Option } from "effect";
 import type { ComponentProps } from "react";
 
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Progress } from "@/components/ui/progress";
 
 import type { Plan } from "../api.ts";
 import { desktop } from "../desktop.ts";
+import { useAccount } from "../hooks.ts";
 import { useLocale, useMessages } from "../i18n/index.ts";
 import { downloadUrl, freeVersion, pricingUrl } from "../lib/license.ts";
 
@@ -36,6 +38,7 @@ export function UpgradeButton(props: Pick<ComponentProps<typeof Button>, "size">
 export function PlanCard({ plan }: { plan: Plan | undefined }) {
   const t = useMessages();
   const locale = useLocale();
+  const account = useAccount();
   const free = freeVersion(plan);
 
   // The desktop app run from source serves an open-source board, which needs no pointer to itself.
@@ -55,10 +58,35 @@ export function PlanCard({ plan }: { plan: Plan | undefined }) {
     );
   }
 
-  if (Option.isNone(free)) return null;
+  if (Option.isNone(free)) {
+    const user = account?.signedIn ? account.user : null;
+
+    if (desktop && user !== null && user.plan === "pro") {
+      const desktopApi = desktop;
+
+      return (
+        <div className="grid gap-2 rounded-2xl border bg-card p-3 text-card-foreground group-data-[collapsible=icon]:hidden">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5">
+              <Badge>{t.plan.proBadge}</Badge>
+              <span className="text-xs text-muted-foreground">{t.plan.accountCue}</span>
+            </div>
+            <Button variant="ghost" size="xs" onClick={() => desktopApi.requestLicenseKey()}>
+              {t.plan.manage}
+            </Button>
+          </div>
+          <p className="truncate text-xs text-muted-foreground">{user.email}</p>
+        </div>
+      );
+    }
+
+    return null;
+  }
 
   const { used, limit } = free.value;
   const usage = t.plan.used(used, limit);
+  const signedInUser = account?.signedIn ? account.user : null;
+  const desktopApi = desktop;
 
   return (
     <div className="grid gap-3 rounded-2xl border bg-card p-3 text-card-foreground group-data-[collapsible=icon]:hidden">
@@ -66,6 +94,9 @@ export function PlanCard({ plan }: { plan: Plan | undefined }) {
         <div className="grid gap-0.5">
           <p className="text-sm font-medium">{t.plan.freeTitle}</p>
           <p className="text-xs text-muted-foreground">{usage}</p>
+          {signedInUser === null ? null : (
+            <p className="truncate text-xs text-muted-foreground">{signedInUser.email}</p>
+          )}
         </div>
         <Progress
           aria-label={t.plan.freeTitle}
@@ -76,9 +107,9 @@ export function PlanCard({ plan }: { plan: Plan | undefined }) {
       </div>
       <div className="grid gap-1">
         <UpgradeButton size="sm" />
-        {desktop ? (
-          <Button variant="ghost" size="xs" onClick={() => desktop?.requestLicenseKey()}>
-            {t.plan.enterKey}
+        {desktopApi ? (
+          <Button variant="ghost" size="xs" onClick={() => desktopApi.requestLicenseKey()}>
+            {signedInUser === null ? t.plan.enterKey : t.plan.manageAccount}
           </Button>
         ) : null}
       </div>

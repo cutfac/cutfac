@@ -15,6 +15,8 @@ const SAME_EVERYWHERE = new Set([
   "setup.agents.opencode",
   "setup.agents.antigravity",
   "start.whatToMake.material.placeholder",
+  "account.planPro",
+  "plan.proBadge",
 ]);
 
 /** Every plain string in a dictionary, keyed by its dotted path. */

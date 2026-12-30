@@ -1,9 +1,10 @@
 import { describe, expect } from "bun:test";
 
 // @effect-diagnostics strictEffectProvide:off
-import { Effect, Option, Queue, Ref, Stream } from "effect";
+import { Effect, Layer, Option, Queue, Ref, Stream } from "effect";
 import { TestClock } from "effect/testing";
 
+import { Account } from "../electron/account.ts";
 import { License } from "../electron/license.ts";
 import {
   startUpdates,
@@ -273,6 +274,26 @@ describe("checking from the menu", () => {
 
 describe("a perpetual license whose updates ended", () => {
   const afterEnd = Option.some(UPDATES_ENDED + 1);
+
+  it.effect("activating Account Pro releases a held update without another menu check", () =>
+    Effect.gen(function* () {
+      const { feed, fetched } = yield* fakeFeed([found("1.5.0", true, afterEnd)]);
+      const board = yield* fakeBoard;
+      const paid = yield* Ref.make(false);
+
+      const updates = yield* start(board.notices, feed, licenseEnding(yield* Ref.make(false))).pipe(
+        Effect.provide(Layer.mock(Account, { isPaid: Ref.get(paid) })),
+      );
+
+      yield* TestClock.adjust("0 millis");
+      expect(yield* board.heard).toEqual(["Held 1.5.0"]);
+      yield* Ref.set(paid, true);
+      yield* updates.recheckHeld;
+      yield* updates.recheckHeld;
+      expect(yield* updates.status).toEqual(UpdateStatus.Idle());
+      expect(yield* Ref.get(fetched)).toBe(1);
+    }),
+  );
 
   it.effect("a version released after them isn't downloaded, and the board offers a renewal", () =>
     Effect.gen(function* () {

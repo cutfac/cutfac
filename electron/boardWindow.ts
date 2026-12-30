@@ -8,6 +8,7 @@ import {
 } from "electron";
 
 import { BACKGROUND_LAUNCH_FLAG } from "../src/desktopControlProtocol.ts";
+import { Account } from "./account.ts";
 import { watchDownloadDocument } from "./boardDocument.ts";
 import { onboardingStep, originOf } from "./boardPages.ts";
 import { License } from "./license.ts";
@@ -152,6 +153,7 @@ export function createBoardWindow(
   }
 
   created.on("focus", () => {
+    forkInMain(Effect.flatMap(Account, (account) => account.refreshOnFocus));
     forkInMain(Effect.flatMap(License, (license) => license.refresh));
     forkInMain(stopWatchingAccess);
   });

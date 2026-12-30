@@ -5,15 +5,24 @@ import type { PlatformError } from "effect/PlatformError";
 import { app, shell } from "electron";
 
 import { AppData } from "../src/core/appData.ts";
+import { envVar } from "../src/core/env.ts";
 import { LogDir, logToFile } from "../src/core/logFile.ts";
 import { errorReports } from "../src/errorReports.ts";
+import { Account, accountStorageLayer } from "./account.ts";
+import { safeStorageCipher } from "./accountCipher.ts";
+import {
+  AccountApiUrl,
+  AccountRequestError,
+  DEFAULT_API_URL,
+  normalizeApiUrl,
+} from "./accountRequests.ts";
 import { AgentFixes } from "./agents.ts";
 import { AppState } from "./appState.ts";
 import { controlLayer } from "./controlHost.ts";
 import { devLaunchOf, type DevLaunch } from "./devEnv.ts";
 import { Downloads } from "./downloads.ts";
 import { FirstWorkspace } from "./firstWorkspace.ts";
-import { LICENSE_CHANGE_CHANNEL } from "./ipc.ts";
+import { ACCOUNT_CHANGE_CHANNEL, LICENSE_CHANGE_CHANNEL } from "./ipc.ts";
 import { License } from "./license.ts";
 import { NetHttpClient } from "./netHttp.ts";
 import { platform } from "./platform.ts";
@@ -64,6 +73,14 @@ export const readNow = <A>(ref: Ref.Ref<A>) => Effect.runSync(Ref.get(ref));
 
 export const boardWindow = () => Option.getOrUndefined(readNow(appState.window));
 
+const sendToBoard = (channel: string, ...args: unknown[]) => {
+  const window = boardWindow();
+
+  if (window !== undefined && !window.isDestroyed() && !window.webContents.isDestroyed()) {
+    window.webContents.send(channel, ...args);
+  }
+};
+
 const base = Layer.mergeAll(
   platform,
   Layer.sync(Install, installInfo),
@@ -78,14 +95,43 @@ const services = Layer.mergeAll(settings, ServerEnv.layer, NetHttpClient, appLog
 const license = Layer.unwrap(
   Effect.sync(() =>
     app.isPackaged
-      ? License.layer(
-          Effect.sync(() => boardWindow()?.webContents.send(LICENSE_CHANGE_CHANNEL)),
-        ).pipe(Layer.provide([licenseSettings, ThisMac.layer]))
+      ? License.layer(Effect.sync(() => sendToBoard(LICENSE_CHANGE_CHANNEL))).pipe(
+          Layer.provide([licenseSettings, ThisMac.layer]),
+        )
       : License.unavailable,
   ),
 );
 
 const updates = Updates.layer(boardNotices(boardWindow));
+
+const account = Account.layer({
+  openExternal: (url) =>
+    Effect.tryPromise({
+      try: () => shell.openExternal(url),
+      catch: () => new AccountRequestError({ reason: "unavailable", message: "browser_failed" }),
+    }),
+  onAccountChange: (state) => Effect.sync(() => sendToBoard(ACCOUNT_CHANGE_CHANNEL, state)),
+  onPlanChange: Effect.sync(() => {
+    sendToBoard(LICENSE_CHANGE_CHANNEL);
+    forkInMain(Effect.flatMap(Updates, (u) => u.recheckHeld));
+  }),
+}).pipe(
+  Layer.provide([
+    Layer.effect(
+      AccountApiUrl,
+      app.isPackaged
+        ? Effect.succeed(DEFAULT_API_URL)
+        : Effect.map(envVar("CUTFAC_API_URL"), (raw) =>
+            normalizeApiUrl(Option.getOrUndefined(raw)),
+          ),
+    ),
+    Layer.unwrap(
+      Effect.sync(() =>
+        accountStorageLayer({ dir: app.getPath("userData"), cipher: safeStorageCipher }),
+      ),
+    ),
+  ]),
+);
 
 export const appServices = Layer.mergeAll(
   controlLayer(() => app.getPath("userData"), {
@@ -104,8 +150,7 @@ export const appServices = Layer.mergeAll(
   FirstWorkspace.layer,
   AgentFixes.layer,
   SystemAccess.layer,
-  // Updates ask the license whether it covers a new version, from the one license the app keeps.
-  updates.pipe(Layer.provideMerge(license)),
+  updates.pipe(Layer.provideMerge(Layer.mergeAll(license, account))),
 ).pipe(Layer.provideMerge(WorkspaceServer.layer), Layer.provideMerge(services));
 
 export type AppServices = Layer.Success<typeof appServices>;

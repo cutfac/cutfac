@@ -2,7 +2,7 @@ import { Effect, Option, Ref } from "effect";
 import { app, ipcMain, type BrowserWindow, type IpcMainInvokeEvent } from "electron";
 
 import type { NewVideoLink } from "../web/src/desktop.ts";
-import { parseAppLink } from "./appLinks.ts";
+import { parseAppLink, parseAuthLink } from "./appLinks.ts";
 import { SCHEME } from "./boardPages.ts";
 import {
   NEW_VIDEO_LINK_CHANNEL,
@@ -11,6 +11,7 @@ import {
 } from "./ipc.ts";
 
 export interface LinksHost {
+  onAuthCode?: (code: string) => void;
   isFromApp: (event: IpcMainInvokeEvent) => boolean;
   bringToFront: () => void;
   window: () => BrowserWindow | undefined;
@@ -31,7 +32,16 @@ export interface Links {
 export function handleLinks(host: LinksHost): Links {
   const waiting = Ref.makeUnsafe(Option.none<NewVideoLink>());
 
-  const open = (url: string) =>
+  const open = (url: string) => {
+    const code = parseAuthLink(url);
+
+    if (Option.isSome(code)) {
+      host.bringToFront();
+      host.onAuthCode?.(code.value);
+
+      return;
+    }
+
     Option.match(parseAppLink(url), {
       onNone: () => undefined,
       onSome: (link) => {
@@ -40,6 +50,7 @@ export function handleLinks(host: LinksHost): Links {
         host.window()?.webContents.send(NEW_VIDEO_LINK_CHANNEL);
       },
     });
+  };
 
   app.on("open-url", (event, url) => {
     event.preventDefault();

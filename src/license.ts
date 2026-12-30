@@ -179,11 +179,44 @@ export const updatesUntil = Effect.fnUntraced(function* ({ key, record }: SavedL
   return Option.flatMap(grant, ({ updatesUntil: until }) => Option.fromNullishOr(until));
 });
 
-/** Whether the desktop app's settings.json holds a key that unlocks the paid plan now. */
-export const paidInSettings = (text: string) =>
-  isPaid(
-    Option.match(decodeSettings(text), {
-      onNone: () => ({ key: Option.none(), record: Option.none() }),
-      onSome: savedLicenseOf,
-    }),
+export const AccountPlan = Schema.Literals(["free", "pro"]);
+
+export type AccountPlan = typeof AccountPlan.Type;
+
+export const SavedAccount = Schema.Struct({
+  id: Schema.NonEmptyString,
+  email: Schema.NonEmptyString,
+  name: Schema.String,
+  avatarUrl: Schema.NullOr(Schema.String),
+  plan: AccountPlan,
+  verifiedAt: Schema.Finite,
+  expiresAt: Schema.Finite,
+});
+
+export type SavedAccount = typeof SavedAccount.Type;
+
+const decodeAccount = Schema.decodeUnknownOption(SavedAccount);
+
+export const savedAccountOf = (settings: Schema.JsonObject): Option.Option<SavedAccount> =>
+  decodeAccount(settings.account);
+
+export const isAccountPaid = Effect.fnUntraced(function* (account: Option.Option<SavedAccount>) {
+  if (Option.isNone(account) || account.value.plan !== "pro") return false;
+  const now = yield* Clock.currentTimeMillis;
+
+  if (account.value.expiresAt <= now) return false;
+  const age = now - account.value.verifiedAt;
+
+  return age >= -Duration.toMillis(CLOCK_SKEW) && age <= Duration.toMillis(OFFLINE_GRACE);
+});
+
+export const paidInSettings = Effect.fnUntraced(function* (text: string) {
+  const settings = decodeSettings(text);
+
+  if (Option.isNone(settings)) return false;
+
+  return (
+    (yield* isPaid(savedLicenseOf(settings.value))) ||
+    (yield* isAccountPaid(savedAccountOf(settings.value)))
   );
+});

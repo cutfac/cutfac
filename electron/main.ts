@@ -7,6 +7,7 @@ import { describeError } from "../src/core/errors.ts";
 import { ControlState } from "../src/desktopControlProtocol.ts";
 import type { OnboardingStep } from "../web/src/desktop.ts";
 import { resolveLocale } from "../web/src/i18n/locale.ts";
+import { Account } from "./account.ts";
 import { fromBoard, registerAppIpc } from "./appIpc.ts";
 import {
   BoardNotShown,
@@ -184,7 +185,18 @@ function start(): void {
   }
 
   const workspaces = handleWorkspaces({ isFromApp, activate });
-  const links = handleLinks({ isFromApp, bringToFront, window: boardWindow });
+
+  const links = handleLinks({
+    isFromApp,
+    bringToFront,
+    window: boardWindow,
+    onAuthCode: (code) =>
+      void app.whenReady().then(() => {
+        if (!readNow(appState.quitting)) {
+          forkInMain(Effect.flatMap(Account, (account) => account.exchangeCode(code)));
+        }
+      }),
+  });
 
   const setMenu = Effect.gen(function* () {
     const updates = yield* Updates;

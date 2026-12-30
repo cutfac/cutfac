@@ -6,6 +6,33 @@ import { SCHEME } from "./boardPages.ts";
 /** A link longer than this is turned away whole, rather than read in part. */
 const MAX_LINK = 16_384;
 
+export const MAX_AUTH_CODE = 256;
+
+export const parseAuthLink = (url: string): Option.Option<string> => {
+  // oxlint-disable-next-line no-control-regex -- reject controls before URL normalization
+  if (url.length > MAX_LINK || url.trim() !== url || /[\x00-\x1f\x7f]/.test(url))
+    return Option.none();
+  const link = URL.parse(url);
+
+  if (
+    link?.protocol !== `${SCHEME}:` ||
+    link.host !== "auth" ||
+    link.username !== "" ||
+    link.password !== "" ||
+    (link.pathname !== "" && link.pathname !== "/")
+  )
+    return Option.none();
+
+  const codes = link.searchParams.getAll("code");
+
+  if (codes.length !== 1) return Option.none();
+
+  return Option.filter(
+    Option.fromNullishOr(codes[0]),
+    (code) => code.length <= MAX_AUTH_CODE && /^[\x21-\x7e]+$/.test(code),
+  );
+};
+
 /** The longest prompt a link may fill in; a longer one is turned away, not cut short. */
 export const MAX_PROMPT = 8_000;
 

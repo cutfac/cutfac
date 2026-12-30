@@ -1,5 +1,6 @@
 import { Context, Data, Effect, Layer, Option, Ref, Schedule, Schema, Stream } from "effect";
 
+import { Account } from "./account.ts";
 import { License } from "./license.ts";
 
 const CHECK_EVERY = "4 hours";
@@ -64,11 +65,13 @@ export interface UpdateNotices {
 export const startUpdates = Effect.fn("updates.start")(function* (notices: UpdateNotices) {
   const feed = yield* UpdateFeed;
   const license = yield* License;
+  const account = yield* Effect.serviceOption(Account);
 
   if (!feed.enabled) {
     return Updates.of({
       enabled: false,
       checkNow: Effect.void,
+      recheckHeld: Effect.void,
       status: Effect.succeed(UpdateStatus.Idle()),
       install: Effect.succeedNone,
     });
@@ -123,10 +126,17 @@ export const startUpdates = Effect.fn("updates.start")(function* (notices: Updat
    * it for a renewal. A version with no release date is taken.
    */
   const take = Effect.fnUntraced(function* (found: FoundUpdate, shown: boolean) {
-    const covered = yield* Option.match(found.releasedAt, {
-      onNone: () => Effect.succeed(true),
-      onSome: license.covers,
+    const accountPaid = yield* Option.match(account, {
+      onNone: () => Effect.succeed(false),
+      onSome: (a) => a.isPaid,
     });
+
+    const covered =
+      accountPaid ||
+      (yield* Option.match(found.releasedAt, {
+        onNone: () => Effect.succeed(true),
+        onSome: license.covers,
+      }));
 
     if (!covered) {
       const updatesEnded = Option.getOrElse(yield* license.updatesEnd, () => 0);
@@ -174,7 +184,11 @@ export const startUpdates = Effect.fn("updates.start")(function* (notices: Updat
     UpdateStatus.$is("Ready")(now) ? Option.some(feed.quitAndInstall) : Option.none(),
   );
 
-  return Updates.of({ enabled: true, checkNow, status: Ref.get(status), install });
+  const recheckHeld = Effect.flatMap(Ref.get(status), (now) =>
+    UpdateStatus.$is("Held")(now) ? Effect.ignore(inBackground) : Effect.void,
+  );
+
+  return Updates.of({ enabled: true, checkNow, recheckHeld, status: Ref.get(status), install });
 });
 
 export class Updates extends Context.Service<
@@ -182,6 +196,7 @@ export class Updates extends Context.Service<
   {
     readonly enabled: boolean;
     readonly checkNow: Effect.Effect<void>;
+    readonly recheckHeld: Effect.Effect<void>;
     readonly status: Effect.Effect<UpdateStatus>;
     /**
      * What installs the version that is ready and opens the app again, once one is: the last step

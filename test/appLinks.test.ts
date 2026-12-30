@@ -2,7 +2,42 @@ import { describe, expect, test } from "bun:test";
 
 import { Option } from "effect";
 
-import { MAX_PROMPT, parseAppLink } from "../electron/appLinks.ts";
+import { MAX_PROMPT, parseAppLink, parseAuthLink } from "../electron/appLinks.ts";
+
+describe("parseAuthLink", () => {
+  test("accepts visible ASCII codes up to 256 characters on either callback path", () => {
+    const max = "x".repeat(256);
+    expect(parseAuthLink("cutfac://auth?code=a%2Bb")).toEqual(Option.some("a+b"));
+    expect(parseAuthLink(`cutfac://auth/?code=${max}`)).toEqual(Option.some(max));
+
+    for (const code of [`${max}x`, "", "%20", "a+b", "a%00b", "a%0A", "한"]) {
+      expect(parseAuthLink(`cutfac://auth?code=${code}`)).toEqual(Option.none());
+    }
+  });
+  test("keeps callbacks separate from board pages and new video links", () => {
+    for (const url of [
+      "cutfac://app/?code=x",
+      "cutfac://auth/callback?code=x",
+      "https://auth?code=x",
+      "cutfac://new?prompt=Hi",
+      "cutfac://new?prompt=Hi&code=x",
+      "cutfac://auth",
+      " cutfac://auth?code=abc",
+      "cutfac://auth?code=abc ",
+      "cutfac://auth?code=a\tbc",
+      "cutfac://auth?code=abc&other=\u0001",
+      "cutfac://auth?code=abc&other=\u007f",
+      "cutfac://user@auth?code=abc",
+      "cutfac://auth?code=a&code=b",
+      "not a link",
+      `cutfac://auth?code=x&pad=${"x".repeat(16384)}`,
+    ]) {
+      expect(parseAuthLink(url)).toEqual(Option.none());
+    }
+
+    expect(parseAppLink("cutfac://auth?code=abc")).toEqual(Option.none());
+  });
+});
 
 const link = (prompt: string, rest = "") =>
   `cutfac://new?prompt=${encodeURIComponent(prompt)}${rest}`;

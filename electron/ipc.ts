@@ -89,6 +89,16 @@ export const NEW_VIDEO_LINK_WAITING_CHANNEL = "cutfac:new-video-link-waiting";
 /** What waits for the user, for the Dock badge and a notification when an agent asks. */
 export const ATTENTION_CHANNEL = "cutfac:attention";
 
+export const ACCOUNT_GET_CHANNEL = "cutfac:account-get";
+
+export const ACCOUNT_SIGN_IN_CHANNEL = "cutfac:account-sign-in";
+
+export const ACCOUNT_REFRESH_CHANNEL = "cutfac:account-refresh";
+
+export const ACCOUNT_SIGN_OUT_CHANNEL = "cutfac:account-sign-out";
+
+export const ACCOUNT_CHANGE_CHANNEL = "cutfac:account-change";
+
 /** Check a license key from the board's dialog and keep it to unlock the paid plan. */
 export const SET_LICENSE_KEY_CHANNEL = "cutfac:set-license-key";
 

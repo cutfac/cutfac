@@ -4,6 +4,7 @@ import { contextBridge, ipcRenderer, type IpcRendererEvent } from "electron";
 
 import type { AgentName } from "../src/core/schema.ts";
 import type {
+  AccountState,
   AppCommand,
   ApprovalPrompt,
   ControlShow,
@@ -20,6 +21,11 @@ import type {
 } from "../web/src/desktop.ts";
 import {
   ACCESS_GRANTED_CHANNEL,
+  ACCOUNT_GET_CHANNEL,
+  ACCOUNT_SIGN_IN_CHANNEL,
+  ACCOUNT_REFRESH_CHANNEL,
+  ACCOUNT_SIGN_OUT_CHANNEL,
+  ACCOUNT_CHANGE_CHANNEL,
   CONNECTIONS_CHANNEL,
   SET_CONNECTION_CHANNEL,
   CHOOSE_CONNECTIONS_CHANNEL,
@@ -104,6 +110,32 @@ import {
   UPDATE_RENEW_CHANNEL,
   TAKE_NEW_VIDEO_LINK_CHANNEL,
 } from "./ipc.ts";
+
+const decodeAccount = Schema.decodeUnknownOption(
+  Schema.Struct({
+    signedIn: Schema.Boolean,
+    user: Schema.NullOr(
+      Schema.Struct({
+        id: Schema.NonEmptyString,
+        email: Schema.NonEmptyString,
+        name: Schema.String,
+        avatarUrl: Schema.NullOr(Schema.String),
+        plan: Schema.Literals(["free", "pro"]),
+      }),
+    ),
+    status: Schema.Literals(["signed-out", "signing-in", "signed-in", "refreshing"]),
+    error: Schema.optionalKey(Schema.String),
+  }),
+  { onExcessProperty: "error" },
+);
+
+const invokeAccount = async (channel: string): Promise<AccountState> => {
+  const state = decodeAccount(await ipcRenderer.invoke(channel));
+
+  if (!isSome(state)) throw new Error("Invalid account state");
+
+  return state.value;
+};
 
 const SYSTEM_NAMES: Partial<Record<NodeJS.Platform, string>> = {
   darwin: "macOS",
@@ -375,6 +407,25 @@ const bridge = {
     return () => {
       ipcRenderer.removeListener(NEW_VIDEO_LINK_CHANNEL, ask);
     };
+  },
+  account: {
+    get: () => invokeAccount(ACCOUNT_GET_CHANNEL),
+    signIn: () => invokeAccount(ACCOUNT_SIGN_IN_CHANNEL),
+    refresh: () => invokeAccount(ACCOUNT_REFRESH_CHANNEL),
+    signOut: () => invokeAccount(ACCOUNT_SIGN_OUT_CHANNEL),
+    onChange: (listener) => {
+      const forward = (_event: IpcRendererEvent, raw: AccountState) => {
+        const state = decodeAccount(raw);
+
+        if (isSome(state)) listener(state.value);
+      };
+
+      ipcRenderer.on(ACCOUNT_CHANGE_CHANNEL, forward);
+
+      return () => {
+        ipcRenderer.removeListener(ACCOUNT_CHANGE_CHANNEL, forward);
+      };
+    },
   },
   setLicenseKey: (key) => ipcRenderer.invoke(SET_LICENSE_KEY_CHANNEL, key),
   onQuitting: (listener) => {

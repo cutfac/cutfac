@@ -104,6 +104,40 @@ function expectPricingLink(message: string) {
 }
 
 describe("paid plan", () => {
+  it.effect("Pro without a key unlocks the desktop plan through the last day of grace", () =>
+    Effect.gen(function* () {
+      const pro = {
+        id: "1",
+        email: "user@example.com",
+        name: "",
+        avatarUrl: null,
+        plan: "pro",
+        verifiedAt: NOW,
+        expiresAt: NOW + DAY,
+      };
+
+      yield* TestClock.setTime(NOW);
+      expect(yield* planOf(Option.some(JSON.stringify({ account: pro })), "a\n")).toEqual({
+        edition: "desktop",
+        paid: true,
+      });
+      expect(
+        yield* paidIn(JSON.stringify({ account: { ...pro, verifiedAt: NOW - 7 * DAY } })),
+      ).toBe(true);
+
+      for (const account of [
+        { ...pro, plan: "free" },
+        { ...pro, expiresAt: NOW },
+        { ...pro, verifiedAt: NOW - 7 * DAY - 1 },
+        { ...pro, verifiedAt: NOW + DAY + 1 },
+      ]) {
+        expect(yield* paidIn(JSON.stringify({ account }))).toBe(false);
+        expect(
+          yield* paidIn(JSON.stringify({ account, licenseKey: "KEY-1", license: savedPlan })),
+        ).toBe(true);
+      }
+    }),
+  );
   it.effect("a grant unlocks the paid plan until it runs out", () =>
     Effect.gen(function* () {
       const ending = signed(NOW - DAY, NOW + 3 * DAY);

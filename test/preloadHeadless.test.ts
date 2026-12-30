@@ -2,6 +2,11 @@ import { afterAll, beforeAll, beforeEach, expect, mock, test } from "bun:test";
 import { EventEmitter } from "node:events";
 
 import {
+  ACCOUNT_CHANGE_CHANNEL,
+  ACCOUNT_GET_CHANNEL,
+  ACCOUNT_REFRESH_CHANNEL,
+  ACCOUNT_SIGN_IN_CHANNEL,
+  ACCOUNT_SIGN_OUT_CHANNEL,
   APPROVAL_REQUESTS_CHANNEL,
   CHOOSE_CONNECTIONS_CHANNEL,
   CONNECTIONS_CHANNEL,
@@ -18,16 +23,26 @@ import {
   SET_CONNECTION_CHANNEL,
   SET_EXTERNAL_ACCESS_CHANNEL,
 } from "../electron/ipc.ts";
-import type { ControlShow, CutfacDesktop, ExternalAccessSnapshot } from "../web/src/desktop.ts";
+import type {
+  AccountState,
+  ControlShow,
+  CutfacDesktop,
+  ExternalAccessSnapshot,
+} from "../web/src/desktop.ts";
 
 const ipcRenderer = Object.assign(new EventEmitter(), {
   invoke: mock(
-    async (_channel: string, ..._args: unknown[]): Promise<ExternalAccessSnapshot | void> => {},
+    async (
+      _channel: string,
+      ..._args: unknown[]
+    ): Promise<ExternalAccessSnapshot | AccountState | void> => {},
   ),
   send: mock((_channel: string, ..._args: unknown[]) => {}),
 });
 
 let headless: NonNullable<CutfacDesktop["headless"]>;
+
+let account: CutfacDesktop["account"];
 
 const electron = require.resolve("electron");
 
@@ -41,6 +56,8 @@ beforeAll(async () => {
   const contextBridge = {
     exposeInMainWorld(key: string, desktop: CutfacDesktop) {
       if (key === "cutfacDesktop" && desktop.headless) headless = desktop.headless;
+
+      if (key === "cutfacDesktop") account = desktop.account;
     },
   };
 
@@ -65,6 +82,36 @@ afterAll(() => {
   delete require.cache[electron];
   // Keep the real module lazy: importing it downloads Electron on CI.
   mock.module("electron", () => original ?? import(`${electron}?original`));
+});
+
+const signedOut = { signedIn: false, user: null, status: "signed-out" } as const;
+
+const leaked = { ...signedOut, token: "private" };
+
+test("account calls reject replies carrying private fields", async () => {
+  for (const invoke of [account.get, account.signIn, account.refresh, account.signOut]) {
+    ipcRenderer.invoke.mockResolvedValueOnce(leaked);
+    await expect(invoke()).rejects.toThrow("Invalid account state");
+  }
+
+  expect(ipcRenderer.invoke.mock.calls).toEqual([
+    [ACCOUNT_GET_CHANNEL],
+    [ACCOUNT_SIGN_IN_CHANNEL],
+    [ACCOUNT_REFRESH_CHANNEL],
+    [ACCOUNT_SIGN_OUT_CHANNEL],
+  ]);
+  ipcRenderer.invoke.mockResolvedValueOnce(signedOut);
+  expect(await account.get()).toEqual(signedOut);
+});
+
+test("account events drop private fields by rejecting the entire event", () => {
+  const listener = mock();
+  const stop = account.onChange(listener);
+  ipcRenderer.emit(ACCOUNT_CHANGE_CHANNEL, {}, leaked);
+  ipcRenderer.emit(ACCOUNT_CHANGE_CHANNEL, {}, signedOut);
+  stop();
+  ipcRenderer.emit(ACCOUNT_CHANGE_CHANNEL, {}, signedOut);
+  expect(listener.mock.calls).toEqual([[signedOut]]);
 });
 
 test("show acknowledges the delivered token only after forwarding to a mounted listener", () => {

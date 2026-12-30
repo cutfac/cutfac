@@ -2,7 +2,7 @@ import { Option, Schema } from "effect";
 import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 
 import { api, onWorkspaceChange, type AgentChoice, type AgentStatus, type Plan } from "./api.ts";
-import { desktop } from "./desktop.ts";
+import { desktop, type AccountState, type CutfacAccount, type CutfacDesktop } from "./desktop.ts";
 import { failedAfter, LiveState, shownOf } from "./lib/live.ts";
 import { modelPreferences } from "./lib/model-preferences.ts";
 import type { ModelPicks, PickModel } from "./lib/models.ts";
@@ -110,6 +110,50 @@ export function usePlan(): Live<Plan> {
   useEffect(() => desktop?.onLicenseChange(() => reload()), []);
 
   return plan;
+}
+
+interface LoadedAccount {
+  client: CutfacAccount;
+  state: AccountState;
+}
+
+/** The Cutfac account, loaded on mount and kept current through the desktop app. */
+export function useAccount(
+  desktopApi: CutfacDesktop | undefined = desktop,
+): AccountState | undefined {
+  const [loaded, setLoaded] = useState<LoadedAccount>();
+
+  useEffect(() => {
+    const client = desktopApi?.account;
+
+    if (client === undefined) return;
+
+    let active = true;
+    let received = false;
+
+    const update = (state: AccountState) => {
+      if (!active) return;
+      received = true;
+      setLoaded({ client, state });
+    };
+
+    const unsubscribe = client.onChange(update);
+    client.get().then(
+      (state) => {
+        if (active && !received) setLoaded({ client, state });
+      },
+      () => undefined,
+    );
+
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [desktopApi]);
+
+  if (loaded === undefined) return undefined;
+
+  return loaded.client === desktopApi?.account ? loaded.state : undefined;
 }
 
 // The last list read, so a page that opens shows the agents at once while it checks again.

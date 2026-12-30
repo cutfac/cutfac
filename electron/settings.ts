@@ -20,7 +20,7 @@ import { readAppFile, writeAppFile } from "../src/core/appData.ts";
 import { PLATFORMS, PURPOSES } from "../src/core/brief.ts";
 import { fileKey } from "../src/core/fileName.ts";
 import { AgentName, Delivery } from "../src/core/schema.ts";
-import { LicenseRecord, savedLicenseOf } from "../src/license.ts";
+import { LicenseRecord, type SavedAccount, savedLicenseOf } from "../src/license.ts";
 import type { OnboardingDraft as Draft, OnboardingStep } from "../web/src/desktop.ts";
 import { LOCALES, type Locale } from "../web/src/i18n/locale.ts";
 import { ONBOARDING_STEPS } from "./boardPages.ts";
@@ -59,6 +59,7 @@ interface Saved {
   autoCorrectDictation: boolean;
   licenseKey: string | undefined;
   license: typeof LicenseRecord.Encoded | undefined;
+  account: typeof SavedAccount.Encoded | undefined;
   /** This Mac's activation of a perpetual license, which the app sends with each check. */
   licenseActivation: string | undefined;
   window: WindowPlace;

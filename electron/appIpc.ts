@@ -3,10 +3,15 @@ import { ipcMain } from "electron";
 
 import { Delivery } from "../src/core/schema.ts";
 import { LOCALES } from "../web/src/i18n/locale.ts";
+import { Account } from "./account.ts";
 import { isFromApp } from "./boardWindow.ts";
 import { pickSource } from "./dialogs.ts";
 import { Downloads } from "./downloads.ts";
 import {
+  ACCOUNT_GET_CHANNEL,
+  ACCOUNT_SIGN_IN_CHANNEL,
+  ACCOUNT_REFRESH_CHANNEL,
+  ACCOUNT_SIGN_OUT_CHANNEL,
   CANCEL_DOWNLOAD_CHANNEL,
   CHOOSE_DOWNLOAD_CHANNEL,
   DOWNLOAD_FILE_CHANNEL,
@@ -117,6 +122,15 @@ export function registerAppIpc(host: AppIpcHost): void {
   );
   answer(PICK_PATH_CHANNEL, isFromApp, ANY_INPUT, () =>
     Effect.map(pickSource(boardWindow(), messages().chooseSource), Option.getOrUndefined),
+  );
+  const empty = { schema: Schema.Undefined, what: "input" };
+  answer(ACCOUNT_GET_CHANNEL, fromBoard, empty, () => Account.use((account) => account.get));
+  answer(ACCOUNT_SIGN_IN_CHANNEL, fromBoard, empty, () => Account.use((account) => account.signIn));
+  answer(ACCOUNT_REFRESH_CHANNEL, fromBoard, empty, () =>
+    Account.use((account) => account.refresh),
+  );
+  answer(ACCOUNT_SIGN_OUT_CHANNEL, fromBoard, empty, () =>
+    Account.use((account) => account.signOut),
   );
   answer(SET_LICENSE_KEY_CHANNEL, isFromApp, LICENSE_KEY, (key) =>
     Effect.flatMap(License, (license) => license.setKey(key)),
