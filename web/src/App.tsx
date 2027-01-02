@@ -62,6 +62,7 @@ const routeResetKey = (view: string, id: string | undefined) => `${view}/${id ??
 export function App() {
   const [view, id] = useHashRoute();
   const onboarding = desktop?.onboarding;
+  const onWelcome = onboarding !== undefined && view === "welcome";
 
   // The dev build's Dev Panel; the bridge has its tools in that window alone.
   if (desktop?.dev !== undefined && view === "dev")
@@ -84,6 +85,7 @@ export function App() {
       {desktop?.headless && <ExternalAccessApproval />}
       <UpdateToasts />
       <QuittingOverlay />
+      {desktop ? <DesktopLicense desktop={desktop} closeOnSignIn={onWelcome} /> : null}
     </>
   );
 }
@@ -227,7 +229,6 @@ function Shell({ view, id }: { view: string; id: string | undefined }) {
       </SidebarInset>
       <NewVideoLinks />
       <CommandPalette editing={editing} />
-      {desktop ? <DesktopLicense desktop={desktop} /> : null}
       <AnnouncementDialog />
     </SidebarProvider>
   );

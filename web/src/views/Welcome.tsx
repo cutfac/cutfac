@@ -1,5 +1,5 @@
 import { ArrowRightIcon, LanguagesIcon } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useEffectEvent, useState } from "react";
 import { toast } from "sonner";
 
 import { AccessStep } from "@/components/onboarding/access-step";
@@ -11,7 +11,13 @@ import { Button } from "@/components/ui/button";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 
 import type { AgentName } from "../api.ts";
-import type { CutfacOnboarding, OnboardingStep } from "../desktop.ts";
+import {
+  desktop,
+  type AccountState,
+  type CutfacDesktop,
+  type CutfacOnboarding,
+  type OnboardingStep,
+} from "../desktop.ts";
 import { href } from "../hooks.ts";
 import {
   isLocale,
@@ -194,15 +200,118 @@ function Greeting({
           ))}
         </p>
       </header>
-      <div className="flex w-full max-w-64 flex-col gap-1.5">
-        <Button size="lg" className="w-full" disabled={skip.busy} onClick={onStart}>
-          {t.start}
-          <ArrowRightIcon data-icon="inline-end" />
-        </Button>
-        <SkipButton skip={skip} welcome />
+      <div className="flex w-full flex-col items-center gap-3">
+        <div className="flex w-full max-w-64 flex-col gap-1.5">
+          <Button size="lg" className="w-full" disabled={skip.busy} onClick={onStart}>
+            {t.start}
+            <ArrowRightIcon data-icon="inline-end" />
+          </Button>
+          <SkipButton skip={skip} welcome />
+        </div>
+        {desktop === undefined ? null : (
+          <WelcomeAccount desktopApi={desktop} disabled={skip.busy} />
+        )}
       </div>
       <LanguagePicker />
     </div>
+  );
+}
+
+interface WelcomeAccountState {
+  account: AccountState;
+  signedInHere: boolean;
+  pendingSignIn: boolean;
+}
+
+function WelcomeAccount({
+  desktopApi,
+  disabled,
+}: {
+  desktopApi: CutfacDesktop;
+  disabled: boolean;
+}) {
+  const t = useMessages().onboarding.welcome;
+  const [state, setState] = useState<WelcomeAccountState>();
+
+  const notifySignedIn = useEffectEvent((email: string) => {
+    toast.success(t.signedInToast(email));
+  });
+
+  useEffect(() => {
+    let active = true;
+    let received = false;
+    let previousSignedIn: boolean | undefined;
+
+    const apply = (next: AccountState) => {
+      if (
+        next.status === "signing-in" ||
+        (next.status === "refreshing" && previousSignedIn === false)
+      ) {
+        if (previousSignedIn === undefined) previousSignedIn = false;
+
+        setState((prev) => ({
+          account: next,
+          signedInHere: (prev?.signedInHere ?? false) && next.signedIn,
+          pendingSignIn: true,
+        }));
+
+        return;
+      }
+
+      const confirmed = next.signedIn && next.user !== null && next.status === "signed-in";
+      const justSignedIn = previousSignedIn === false && confirmed;
+      previousSignedIn = next.signedIn;
+
+      if (justSignedIn && next.user !== null) notifySignedIn(next.user.email);
+
+      setState((prev) => ({
+        account: next,
+        signedInHere: justSignedIn || ((prev?.signedInHere ?? false) && next.signedIn),
+        pendingSignIn: false,
+      }));
+    };
+
+    const unsubscribe = desktopApi.account.onChange((next) => {
+      if (!active) return;
+      received = true;
+      apply(next);
+    });
+
+    void desktopApi.account.get().then(
+      (next) => {
+        if (active && !received) apply(next);
+      },
+      () => undefined,
+    );
+
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [desktopApi]);
+
+  if (state === undefined) return null;
+
+  const signedInUser = state.account.signedIn && !state.pendingSignIn ? state.account.user : null;
+
+  if (signedInUser !== null && signedInUser.plan === "pro" && !state.signedInHere) return null;
+
+  return (
+    <p className="max-w-full truncate text-xs text-muted-foreground">
+      {signedInUser === null ? <>{t.haveAccount} </> : null}
+      <button
+        type="button"
+        disabled={disabled}
+        onClick={() => desktopApi.requestLicenseKey()}
+        className={
+          signedInUser === null
+            ? "font-medium text-foreground underline-offset-4 hover:underline focus-visible:underline focus-visible:outline-none"
+            : "underline-offset-4 hover:text-foreground hover:underline focus-visible:text-foreground focus-visible:underline focus-visible:outline-none"
+        }
+      >
+        {signedInUser === null ? t.signIn : t.signedInAs(signedInUser.email)}
+      </button>
+    </p>
   );
 }
 

@@ -108,6 +108,7 @@ export const settingsEn = {
     planPro: "Pro",
     planFree: "Free",
     licenseSection: "License key",
+    haveLicenseKey: "Have a license key?",
   },
   license: {
     title: "License key",

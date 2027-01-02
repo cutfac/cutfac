@@ -21,6 +21,10 @@ export const onboardingEn = {
       "Point at any moment to change it, and try a few versions side by side.",
     ],
     start: "Get started",
+    haveAccount: "Already have an account?",
+    signIn: "Sign in",
+    signedInAs: (email: string) => `Signed in as ${email}`,
+    signedInToast: (email: string) => `Signed in as ${email}.`,
   },
   agent: {
     draftTitle: "What would you like to make?",

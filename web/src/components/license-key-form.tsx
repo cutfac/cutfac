@@ -1,13 +1,16 @@
-import { useState, type SubmitEvent } from "react";
+import { ChevronRightIcon } from "lucide-react";
+import { useEffect, useRef, useState, type SubmitEvent } from "react";
 import { toast } from "sonner";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { DialogClose, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Field, FieldDescription, FieldError, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Separator } from "@/components/ui/separator";
 import { Spinner } from "@/components/ui/spinner";
+import { cn } from "@/lib/utils";
 
 import type { AccountState, CutfacDesktop } from "../desktop.ts";
 import { useAccount } from "../hooks.ts";
@@ -71,11 +74,7 @@ function accountErrorText(error: string, errors: Messages["account"]["errors"]):
 export function LicenseKeyForm({ desktop, saved, onSaved }: LicenseKeyFormProps) {
   const t = useMessages();
   const account = useAccount(desktop);
-  const [key, setKey] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<"invalid" | "unchanged" | null>(null);
   const [pending, setPending] = useState<AccountAction | null>(null);
-  const ready = key.trim() !== "" && !busy;
 
   const user = account?.signedIn ? account.user : null;
   const accountError = account?.error;
@@ -102,31 +101,6 @@ export function LicenseKeyForm({ desktop, saved, onSaved }: LicenseKeyFormProps)
 
   function handleSignOut() {
     runAccount("signOut", () => desktop.account.signOut());
-  }
-
-  function submit(event: SubmitEvent) {
-    event.preventDefault();
-
-    if (!ready) return;
-
-    setBusy(true);
-    setError(null);
-    desktop
-      .setLicenseKey(key)
-      .then((check) => {
-        if (check === "invalid" || check === "unchanged") {
-          setError(check);
-
-          return;
-        }
-
-        onSaved();
-
-        if (check === "granted") toast.success(t.license.granted);
-        else toast.warning(t.license[check]);
-      })
-      .catch(sendFailed)
-      .finally(() => setBusy(false));
   }
 
   return (
@@ -171,7 +145,7 @@ export function LicenseKeyForm({ desktop, saved, onSaved }: LicenseKeyFormProps)
                   variant="outline"
                   size="sm"
                   onClick={handleRefresh}
-                  disabled={refreshing || signingOut}
+                  disabled={refreshing || signingOut || signingIn}
                 >
                   {refreshing ? <Spinner data-icon="inline-start" /> : null}
                   {refreshing ? t.account.refreshing : t.account.refresh}
@@ -195,7 +169,91 @@ export function LicenseKeyForm({ desktop, saved, onSaved }: LicenseKeyFormProps)
           )}
         </section>
         <Separator />
-        <form onSubmit={submit} className="grid gap-4">
+        <LegacyLicenseSection
+          key={user?.id ?? ""}
+          desktop={desktop}
+          saved={saved}
+          signedIn={user !== null}
+          onSaved={onSaved}
+        />
+      </div>
+    </>
+  );
+}
+
+function LegacyLicenseSection({
+  desktop,
+  saved,
+  signedIn,
+  onSaved,
+}: {
+  desktop: CutfacDesktop;
+  saved: boolean;
+  signedIn: boolean;
+  onSaved: () => void;
+}) {
+  const t = useMessages();
+  const [key, setKey] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<"invalid" | "unchanged" | null>(null);
+  const [licenseChosen, setLicenseChosen] = useState<boolean | undefined>(undefined);
+  const mounted = useRef(true);
+  const ready = key.trim() !== "" && !busy;
+  const licenseOpen = licenseChosen ?? (saved || error !== null);
+
+  useEffect(() => {
+    mounted.current = true;
+
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+
+  function submit(event: SubmitEvent) {
+    event.preventDefault();
+
+    if (!ready) return;
+
+    setBusy(true);
+    setError(null);
+    desktop
+      .setLicenseKey(key)
+      .then((check) => {
+        if (!mounted.current) return;
+
+        if (check === "invalid" || check === "unchanged") {
+          setError(check);
+          setLicenseChosen(true);
+
+          return;
+        }
+
+        onSaved();
+
+        if (check === "granted") toast.success(t.license.granted);
+        else toast.warning(t.license[check]);
+      })
+      .catch((cause) => {
+        if (mounted.current) sendFailed(cause);
+      })
+      .finally(() => {
+        if (mounted.current) setBusy(false);
+      });
+  }
+
+  return (
+    <Collapsible open={licenseOpen} onOpenChange={setLicenseChosen}>
+      <CollapsibleTrigger
+        render={<Button type="button" variant="quiet" size="xs" className="-ml-2" />}
+      >
+        <ChevronRightIcon
+          data-icon="inline-start"
+          className={cn("transition-transform", licenseOpen && "rotate-90")}
+        />
+        {t.account.haveLicenseKey}
+      </CollapsibleTrigger>
+      <CollapsibleContent>
+        <form onSubmit={submit} className="mt-3 grid gap-4">
           <Field data-invalid={error !== null}>
             <div className="grid gap-1">
               <FieldLabel htmlFor="license-key">{t.account.licenseSection}</FieldLabel>
@@ -238,17 +296,13 @@ export function LicenseKeyForm({ desktop, saved, onSaved }: LicenseKeyFormProps)
             <DialogClose render={<Button type="button" variant="outline" />}>
               {t.common.cancel}
             </DialogClose>
-            <Button
-              type="submit"
-              variant={user === null ? "secondary" : "default"}
-              disabled={!ready}
-            >
+            <Button type="submit" variant={signedIn ? "default" : "secondary"} disabled={!ready}>
               {busy ? <Spinner data-icon="inline-start" /> : null}
               {busy ? t.license.checking : t.license.save}
             </Button>
           </DialogFooter>
         </form>
-      </div>
-    </>
+      </CollapsibleContent>
+    </Collapsible>
   );
 }

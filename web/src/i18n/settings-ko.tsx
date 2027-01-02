@@ -109,6 +109,7 @@ export const settingsKo: SettingsMessages = {
     planPro: "Pro",
     planFree: "무료",
     licenseSection: "라이선스 키",
+    haveLicenseKey: "라이선스 키가 있으신가요?",
   },
   license: {
     title: "라이선스 키",

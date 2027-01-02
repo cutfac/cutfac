@@ -14,13 +14,17 @@ installFakeWindow();
 
 type Headless = NonNullable<CutfacDesktop["headless"]>;
 
-interface TestDesktop extends Pick<CutfacDesktop, "onLicenseChange" | "onQuitting" | "followUp"> {
+interface TestDesktop extends Pick<
+  CutfacDesktop,
+  "onLicenseChange" | "onLicenseKeyRequest" | "onQuitting" | "followUp"
+> {
   headless?: Partial<Headless>;
 }
 
 const desktop: TestDesktop = {
   followUp: () => null,
   onLicenseChange: () => () => {},
+  onLicenseKeyRequest: () => () => {},
   onQuitting: () => () => {},
 };
 

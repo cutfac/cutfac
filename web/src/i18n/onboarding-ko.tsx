@@ -15,6 +15,10 @@ export const onboardingKo: OnboardingMessages = {
       "고치고 싶은 순간을 가리키고, 여러 버전을 나란히 비교해 보세요.",
     ],
     start: "시작하기",
+    haveAccount: "이미 계정이 있으신가요?",
+    signIn: "로그인",
+    signedInAs: (email) => `${email} 계정으로 로그인됨`,
+    signedInToast: (email) => `${email} 계정으로 로그인했어요.`,
   },
   agent: {
     draftTitle: "어떤 영상을 만들까요?",
